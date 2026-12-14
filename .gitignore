@@ -1,0 +1,26 @@
+/docs/
+/AGENTS.md
+/.venv/
+# Python
+__pycache__/
+*.py[cod]
+
+# IDE
+.idea/
+
+# Virtual Environment
+.venv/
+venv/
+
+# Environment Variables
+.env
+.env.*
+!.env.example
+
+# Cache
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Logs
+*.log
