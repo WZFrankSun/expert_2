@@ -3,5 +3,9 @@ name = "export-2"
 version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
+    "jsonschema>=4,<5",
+    "mcp>=1.26,<2",
     "requests>=2.34.2",
+    "starlette<1",
+    "uvicorn<1",
 ]

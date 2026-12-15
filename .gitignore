@@ -24,3 +24,6 @@ venv/
 
 # Logs
 *.log
+
+# Local MCP execution records
+/.mcp_data/

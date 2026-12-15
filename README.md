@@ -65,3 +65,33 @@ python test_modify_price.py      # 默认 TO_STEP=1 只拿价; 改 2/3 才真改
 - 回查有限次（默认 3 次 × 2s），绝不无限轮询；改价提交即真实生效，
   `TO_STEP` 默认 1（只拿价）防误改，改 2/3 前核对脚本顶部 SKU/站点/目标价。
 - 外部接口配额服务端已限流；同事侧不要并发猛打同店改价。
+
+## 6. MCP Server
+
+MCP 服务位于 `mcp_server/`。它通过现有刊登 HTTP 接口查价、提交和回查，暴露
+`get_amazon_listing_price`、`update_amazon_listing_price` 两个 Tool。
+
+```powershell
+uv sync --locked
+uv run --no-sync python -m unittest discover -s mcp_server/tests -v
+uv run --no-sync python -m mcp_server
+```
+
+测试使用模拟刊登服务。以下配置由运行环境提供，测试凭证通过约定渠道交付。
+
+| 配置 | 用途 |
+|---|---|
+| `SP_BASE_URL`、`SP_API_KEY` | 刊登 HTTP 服务配置 |
+| `MCP_CLIENT_ID`、`MCP_CLIENT_TOKEN` | 固定的平台 Client 标识和 Bearer 凭证 |
+| `MCP_READ_ENABLED`、`MCP_WRITE_ENABLED` | 分别开放查询和改价，默认均为 `false` |
+| `MCP_ALLOWED_SHOPS`、`MCP_ALLOWED_MARKETPLACES` | 逗号分隔的店铺别名和站点码，如 `H4-A1`、`GB` |
+| `MCP_BIND_HOST`、`MCP_PORT` | 默认 `127.0.0.1` 与 `8012`，可通过环境配置覆盖 |
+| `MCP_ALLOWED_HOSTS`、`MCP_ALLOWED_ORIGINS` | 逗号分隔的允许 Host 与 Origin。局域网联调配置实际访问的 `IP:端口`，浏览器来源按实际 Origin 配置 |
+| `MCP_DB_PATH` | SQLite 路径，默认 `.mcp_data/pricing.sqlite3`。每个数据库启动一个服务实例 |
+
+客户端使用 Streamable HTTP 连接 `/mcp`，携带 `Authorization: Bearer <测试凭证>`。
+查询需要店铺别名、Seller SKU 和站点。正式改价另须请求编号、确认记录、确认人、目标价字符串，
+并显式设置 `dry_run=false`。运营确认后才发送正式请求。
+请求受理后，用原 `request_id` 调用查询 Tool，直到读到目标价及预查币种。
+
+局域网联调先按对方可访问的主机地址和端口配置读权限。确认测试标的、目标价和真实改价授权后再开启写权限。联调结束后关闭临时入口，正式部署使用 HTTPS。
