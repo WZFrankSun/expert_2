@@ -1,0 +1,118 @@
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock
+
+from starlette.testclient import TestClient
+
+from mcp_server.server import build_app
+from mcp_server.service import PricingService
+from mcp_server.settings import load_settings
+from mcp_server.store import ExecutionStore
+from test_update import quote
+
+
+_HEADERS = {"Authorization": "Bearer fixture-token", "Accept": "application/json, text/event-stream"}
+_TARGET = {"shop": "H4-A1", "seller_sku": "DEMO-SKU", "marketplace": "FR"}
+
+
+def rpc(method, params=None, request_id=1):
+    message = {"jsonrpc": "2.0", "method": method}
+    if method != "notifications/initialized":
+        message["id"] = request_id
+    if params is not None:
+        message["params"] = params
+    return message
+
+
+class ListenerSettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.environ = {
+            "SP_BASE_URL": "https://upstream.invalid",
+            "SP_API_KEY": "fixture-only",
+            "MCP_CLIENT_ID": "monitor-platform",
+            "MCP_CLIENT_TOKEN": "fixture-token",
+        }
+
+    def test_default_listener_matches_local_workbuddy_port(self):
+        settings = load_settings(self.environ)
+        self.assertEqual((settings.bind_host, settings.port), ("127.0.0.1", 8012))
+        self.assertIn("127.0.0.1:8012", settings.allowed_hosts)
+        self.assertIn("http://127.0.0.1:8012", settings.allowed_origins)
+
+    def test_environment_can_override_bind_address_and_port(self):
+        settings = load_settings(self.environ | {"MCP_BIND_HOST": "::1", "MCP_PORT": "8020"})
+        self.assertEqual((settings.bind_host, settings.port), ("::1", 8020))
+        self.assertIn("[::1]:8020", settings.allowed_hosts)
+        self.assertIn("http://localhost:8020", settings.allowed_origins)
+
+
+class McpTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        path = root / "state.sqlite3"
+        self.settings = load_settings({
+            "SP_BASE_URL": "https://upstream.invalid",
+            "SP_API_KEY": "fixture-only",
+            "MCP_CLIENT_ID": "monitor-platform",
+            "MCP_CLIENT_TOKEN": "fixture-token",
+            "MCP_DB_PATH": str(path),
+            "MCP_ALLOWED_HOSTS": "testserver",
+            "MCP_ALLOWED_ORIGINS": "http://testserver",
+            "MCP_ALLOWED_SHOPS": "H4-A1",
+            "MCP_ALLOWED_MARKETPLACES": "FR,UK",
+            "MCP_READ_ENABLED": "true",
+            "MCP_WRITE_ENABLED": "true",
+        })
+        self.http = Mock()
+        self.store = ExecutionStore(path)
+        self.app = build_app(self.settings, PricingService(self.http, self.store))
+        self.client = self.enterContext(TestClient(self.app))
+
+    def send(self, method, params=None, **extra_headers):
+        return self.client.post("/mcp", headers=_HEADERS | extra_headers, json=rpc(method, params))
+
+    def call(self, tool, args):
+        response = self.send("tools/call", {"name": tool, "arguments": args})
+        self.assertEqual(response.status_code, 200)
+        result = response.json()["result"]
+        data = result["structuredContent"]
+        self.assertEqual(json.loads(result["content"][0]["text"]), data)
+        return data
+
+    def test_auth_and_origin_reject_before_upstream_call(self):
+        message = rpc("tools/list")
+        unauthorized = self.client.post("/mcp", json=message)
+        self.assertEqual(unauthorized.status_code, 401)
+        self.assertEqual(self.send("tools/list", Origin="https://elsewhere.invalid").status_code, 403)
+        self.assertGreaterEqual(self.send("tools/list", Host="elsewhere.invalid").status_code, 400)
+        self.http.get_item.assert_not_called()
+        self.http.modify_price.assert_not_called()
+
+    def test_mcp_exchange_confirms_one_update(self):
+        started = self.send("initialize", {
+            "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "tests", "version": "1"},
+        })
+        self.assertEqual(started.status_code, 200)
+        self.assertEqual(self.send("notifications/initialized").status_code, 202)
+        advertised = self.send("tools/list").json()["result"]["tools"]
+        self.assertEqual({tool["name"] for tool in advertised},
+                         {"get_amazon_listing_price", "update_amazon_listing_price"})
+        self.http.get_item.side_effect = [quote("49.99"), quote("49.99"), quote("42.99")]
+        self.http.modify_price.return_value = {"status": "ACCEPTED", "submissionId": "s1"}
+        query = self.call("get_amazon_listing_price", _TARGET)
+        self.assertEqual(query["data"]["current_price"], "49.99")
+        args = _TARGET | {"request_id": "r", "approval_id": "a", "operator_id": "o",
+                          "new_price": "42.99", "dry_run": False}
+        submitted = self.call("update_amazon_listing_price", args)
+        self.assertEqual(submitted["data"]["execution_status"], "SUBMITTED")
+        self.assertEqual(self.call("update_amazon_listing_price", args), submitted)
+        confirmed = self.call("get_amazon_listing_price", _TARGET | {"request_id": "r"})
+        self.assertEqual(confirmed["data"]["execution_status"], "CONFIRMED")
+        self.http.modify_price.assert_called_once()
+
+    def test_same_database_cannot_have_two_serving_processes(self):
+        with self.assertRaises(RuntimeError):
+            with ExecutionStore(self.settings.db_path).serving():
+                self.fail("a second runtime must not recover active reservations")

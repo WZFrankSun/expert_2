@@ -1,0 +1,177 @@
+import json
+import sqlite3
+from contextlib import closing, contextmanager
+from dataclasses import astuple, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from .contract import Target, ToolResult
+
+
+_ACTIVE = {"PRECHECK", "SUBMITTING", "SUBMITTED", "UNKNOWN"}
+
+
+@dataclass(frozen=True)
+class ExecutionRecord:
+    client_id: str
+    request_id: str
+    fingerprint: str
+    target: Target
+    status: str
+    result: ToolResult
+    retry_precheck: bool
+
+
+@dataclass(frozen=True)
+class Claim:
+    kind: str
+    record: ExecutionRecord | None = None
+
+
+def _record(row: sqlite3.Row) -> ExecutionRecord:
+    return ExecutionRecord(
+        row["client_id"], row["request_id"], row["fingerprint"],
+        Target(row["shop"], row["shop_code"], row["seller_sku"],
+               row["marketplace"], row["marketplace_id"]),
+        row["status"], json.loads(row["result"]), bool(row["retry_precheck"]),
+    )
+
+
+class ExecutionStore:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as db, db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS executions (
+                    client_id TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                    shop TEXT NOT NULL, shop_code TEXT NOT NULL, seller_sku TEXT NOT NULL,
+                    marketplace TEXT NOT NULL, marketplace_id TEXT NOT NULL,
+                    status TEXT NOT NULL, result TEXT NOT NULL, occupied INTEGER NOT NULL,
+                    retry_precheck INTEGER NOT NULL, updated_at TEXT NOT NULL,
+                    PRIMARY KEY (client_id, request_id)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS active_target
+                    ON executions (shop_code, seller_sku, marketplace_id) WHERE occupied = 1;
+                CREATE TABLE IF NOT EXISTS execution_events (
+                    id INTEGER PRIMARY KEY,
+                    client_id TEXT NOT NULL, request_id TEXT NOT NULL, status TEXT NOT NULL,
+                    result TEXT NOT NULL, event_at TEXT NOT NULL
+                );
+            """)
+
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=5)
+        db.row_factory = sqlite3.Row
+        return db
+
+    @contextmanager
+    def serving(self):
+        # A separate database holds the process lease without blocking execution records.
+        with closing(sqlite3.connect(self.path.with_name(self.path.name + ".owner"), timeout=0)) as owner:
+            try:
+                owner.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError as exc:
+                raise RuntimeError("The pricing database is already in use or unavailable") from exc
+            yield
+
+    @staticmethod
+    def _find(db: sqlite3.Connection, client_id: str, request_id: str) -> sqlite3.Row | None:
+        return db.execute(
+            "SELECT * FROM executions WHERE client_id = ? AND request_id = ?",
+            (client_id, request_id),
+        ).fetchone()
+
+    @staticmethod
+    def _audit(db, client_id, request_id, status, result, when):
+        db.execute(
+            "INSERT INTO execution_events (client_id, request_id, status, result, event_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (client_id, request_id, status, result, when),
+        )
+
+    def get(self, client_id: str, request_id: str) -> ExecutionRecord | None:
+        with closing(self._connect()) as db:
+            row = self._find(db, client_id, request_id)
+            return _record(row) if row is not None else None
+
+    def claim(
+        self, client_id: str, request_id: str, fingerprint: str, target: Target, initial: ToolResult,
+    ) -> Claim:
+        when = datetime.now(UTC).isoformat()
+        payload = json.dumps(initial, ensure_ascii=False)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self._find(db, client_id, request_id)
+            if row is not None:
+                record = _record(row)
+                if record.fingerprint != fingerprint:
+                    return Claim("conflict")
+                if not record.retry_precheck:
+                    return Claim("replay", record)
+            active = db.execute(
+                "SELECT 1 FROM executions WHERE shop_code = ? AND seller_sku = ? "
+                "AND marketplace_id = ? AND occupied = 1",
+                (target.shop_code, target.seller_sku, target.marketplace_id),
+            ).fetchone()
+            if active is not None:
+                return Claim("busy")
+            if row is None:
+                db.execute(
+                    "INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PRECHECK', ?, 1, 0, ?)",
+                    (client_id, request_id, fingerprint, *astuple(target), payload, when),
+                )
+            else:
+                db.execute(
+                    "UPDATE executions SET result = ?, occupied = 1, retry_precheck = 0, updated_at = ? "
+                    "WHERE client_id = ? AND request_id = ?",
+                    (payload, when, client_id, request_id),
+                )
+            self._audit(db, client_id, request_id, "PRECHECK", payload, when)
+            return Claim("claimed", _record(self._find(db, client_id, request_id)))
+
+    def _put(self, db, client_id, request_id, expected_status, status, result, retry_precheck) -> bool:
+        when = datetime.now(UTC).isoformat()
+        payload = json.dumps(result, ensure_ascii=False)
+        changed = db.execute(
+            "UPDATE executions SET status = ?, result = ?, occupied = ?, retry_precheck = ?, updated_at = ? "
+            "WHERE client_id = ? AND request_id = ? AND status = ? AND occupied = 1",
+            (status, payload, int(status in _ACTIVE and not retry_precheck), int(retry_precheck),
+             when, client_id, request_id, expected_status),
+        ).rowcount
+        if changed:
+            self._audit(db, client_id, request_id, status, payload, when)
+        return bool(changed)
+
+    def put_result(
+        self,
+        client_id: str,
+        request_id: str,
+        expected_status: str,
+        status: str,
+        result: ToolResult,
+        *,
+        retry_precheck: bool = False,
+    ) -> bool:
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return self._put(db, client_id, request_id, expected_status, status, result, retry_precheck)
+
+    def recover_on_start(self) -> None:
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT * FROM executions WHERE occupied = 1 AND status IN ('PRECHECK', 'SUBMITTING')",
+            ).fetchall()
+            for row in rows:
+                record = _record(row)
+                was_submitting = record.status == "SUBMITTING"
+                status = "UNKNOWN" if was_submitting else "PRECHECK"
+                result: ToolResult = {
+                    "ok": False,
+                    "code": "PRICE_UPDATE_UNKNOWN" if was_submitting else "UPSTREAM_READ_FAILED",
+                    "message": "服务重启前的提交结果待核对" if was_submitting else "预查中断，可沿用请求编号重试",
+                    "retryable": not was_submitting,
+                    "data": {**record.result["data"], "execution_status": status},
+                }
+                self._put(db, record.client_id, record.request_id, record.status, status, result, not was_submitting)

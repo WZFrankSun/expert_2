@@ -1,0 +1,273 @@
+import hashlib
+import json
+import re
+from dataclasses import astuple, dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from .contract import Target, TargetError, ToolResult, normalize_issues, resolve_target
+from .listing import ListingSnapshot, listing_data, read_listing
+from .sp_http import SpHttpClient, UpstreamError
+from .store import ExecutionRecord, ExecutionStore
+
+
+_MINOR_UNITS = dict.fromkeys(("EUR", "GBP", "PLN", "SEK", "TRY", "USD", "CAD", "MXN"), 2) | {"JPY": 0}
+_OUTCOMES = {
+    "VALIDATED": ("PRICE_UPDATE_VALIDATED", "试运行校验通过"),
+    "NO_CHANGE": ("PRICE_ALREADY_AT_TARGET", "当前价已等于目标价"),
+    "PRECHECK": ("PRICE_UPDATE_IN_PROGRESS", "正在查询改价前价格"),
+    "SUBMITTING": ("PRICE_UPDATE_IN_PROGRESS", "正在提交改价"),
+    "SUBMITTED": ("PRICE_UPDATE_SUBMITTED", "已受理，等待回查"),
+    "UNKNOWN": ("PRICE_UPDATE_UNKNOWN", "提交结果未知，请用原请求编号回查"),
+    "CONFIRMED": ("PRICE_UPDATE_CONFIRMED", "已回查确认目标价"),
+    "REJECTED": ("PRICE_UPDATE_REJECTED", "改价请求被拒绝"),
+    "FAILED": ("PRICE_UPDATE_FAILED", "改价执行失败"),
+}
+
+
+@dataclass(frozen=True)
+class ClientAccess:
+    client_id: str
+    can_read: bool
+    can_write: bool
+    allowed_shops: frozenset[str]
+    allowed_marketplaces: frozenset[str]
+
+
+def tool_result(
+    code: str,
+    message: str,
+    *,
+    ok: bool = False,
+    retryable: bool = False,
+    data: dict[str, object] | None = None,
+) -> ToolResult:
+    return {"ok": ok, "code": code, "message": message, "retryable": retryable, "data": data or {}}
+
+
+def _execution(status: str, data: dict[str, object], error: ToolResult | None = None) -> ToolResult:
+    code, message = _OUTCOMES[status]
+    result = error or tool_result(code, message, ok=status not in {"UNKNOWN", "REJECTED", "FAILED"})
+    return {**result, "data": {**data, **result["data"], "execution_status": status}}
+
+
+def _is_identifier(value: object, max_len: int | None = None) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and (max_len is None or len(value) <= max_len)
+
+
+def _amount(raw: str) -> Decimal:
+    if not isinstance(raw, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
+        raise ValueError("金额应为正的十进制字符串")
+    amount = Decimal(raw)
+    if amount <= 0:
+        raise ValueError("金额必须大于零")
+    return amount
+
+
+def _money(amount: Decimal) -> str:
+    text = format(amount, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _authorized_target(access: ClientAccess, shop: str, sku: str, marketplace: str, *, write: bool) -> Target:
+    if not (access.can_write if write else access.can_read):
+        raise TargetError("FORBIDDEN", "调用方没有该操作权限")
+    target = resolve_target(shop, sku, marketplace)
+    if target.shop not in access.allowed_shops or target.marketplace not in access.allowed_marketplaces:
+        raise TargetError("FORBIDDEN", "店铺或站点超出调用方授权范围")
+    return target
+
+
+def _read_error(error: UpstreamError) -> ToolResult:
+    status = error.http_status
+    code, message = {
+        401: ("UPSTREAM_AUTH_FAILED", "刊登服务鉴权失败"),
+        403: ("UPSTREAM_FORBIDDEN", "刊登服务拒绝当前权限"),
+        429: ("UPSTREAM_RATE_LIMITED", "刊登服务暂时限流"),
+    }.get(status, ("UPSTREAM_READ_FAILED", "暂时无法读取刊登报价"))
+    return tool_result(
+        code, message, retryable=status is None or status == 429 or status >= 500,
+        data={"upstream_http_status": status} if status is not None else {},
+    )
+
+
+def _usable_quote(snapshot: ListingSnapshot) -> ToolResult | None:
+    if snapshot.price is None or snapshot.currency is None:
+        return tool_result("PRICE_NOT_AVAILABLE", "无法读取目标站点的 B2C 价格和币种", data=listing_data(snapshot))
+    return None
+
+
+def _target_data(target: Target, request_id: str, approval_id: str, operator_id: str, price: Decimal) -> dict:
+    return {
+        "request_id": request_id, "approval_id": approval_id, "operator_id": operator_id,
+        "shop": target.shop, "seller_sku": target.seller_sku, "marketplace": target.marketplace,
+        "old_price": None, "new_price": _money(price), "currency": None, "product_type": None,
+        "amazon_submission_id": None, "submitted_at": None,
+    }
+
+
+class PricingService:
+    def __init__(self, http: SpHttpClient, store: ExecutionStore):
+        self.http = http
+        self.store = store
+
+    def get_price(
+        self, access: ClientAccess, *, shop: str, seller_sku: str, marketplace: str,
+        request_id: str | None = None,
+    ) -> ToolResult:
+        try:
+            target = _authorized_target(access, shop, seller_sku, marketplace, write=False)
+        except TargetError as error:
+            return tool_result(error.code, str(error))
+        if request_id is not None:
+            if not _is_identifier(request_id, 128):
+                return tool_result("INVALID_ARGUMENT", "请求编号无效")
+            return self._verify(access.client_id, request_id, target)
+        try:
+            snapshot = read_listing(self.http, target)
+        except UpstreamError as error:
+            return _read_error(error)
+        return _usable_quote(snapshot) or tool_result(
+            "PRICE_QUERY_SUCCESS", "已读取当前报价", ok=True, data=listing_data(snapshot),
+        )
+
+    def update_price(
+        self, access: ClientAccess, *, shop: str, seller_sku: str, marketplace: str,
+        request_id: str, approval_id: str, operator_id: str, new_price: str,
+        expected_current_price: str | None = None, reason: str | None = None, dry_run: bool = True,
+    ) -> ToolResult:
+        try:
+            target = _authorized_target(access, shop, seller_sku, marketplace, write=True)
+            if not (_is_identifier(approval_id) and _is_identifier(operator_id)):
+                return tool_result("APPROVAL_REQUIRED", "缺少运营确认记录或操作人")
+            if not _is_identifier(request_id, 128) or type(dry_run) is not bool:
+                return tool_result("INVALID_ARGUMENT", "请求编号或试运行标记无效")
+            price = _amount(new_price)
+            expected = _amount(expected_current_price) if expected_current_price is not None else None
+        except TargetError as error:
+            return tool_result(error.code, str(error))
+        except ValueError as error:
+            return tool_result("INVALID_ARGUMENT", str(error))
+
+        data = _target_data(target, request_id, approval_id, operator_id, price)
+        if reason is not None:
+            data["reason"] = reason
+        if not dry_run:
+            fingerprint = hashlib.sha256(json.dumps((
+                astuple(target), approval_id, operator_id, _money(price),
+                _money(expected) if expected is not None else None, reason,
+            ), ensure_ascii=False).encode()).hexdigest()
+            claim = self.store.claim(access.client_id, request_id, fingerprint, target, _execution("PRECHECK", data))
+            if claim.kind == "conflict":
+                return tool_result("REQUEST_ID_CONFLICT", "请求编号已用于其他参数")
+            if claim.kind == "busy":
+                return tool_result("LISTING_BUSY", "该标的已有在途调价", retryable=True)
+            if claim.kind == "replay" and claim.record is not None:
+                return claim.record.result
+
+        status, preview = self._precheck(target, price, expected, data, dry_run)
+        if dry_run:
+            return preview
+        if status != "SUBMITTING":
+            self.store.put_result(
+                access.client_id, request_id, "PRECHECK", status, preview,
+                retry_precheck=status == "PRECHECK",
+            )
+            return preview
+        if not self.store.put_result(access.client_id, request_id, "PRECHECK", "SUBMITTING", preview):
+            return self._receipt(access.client_id, request_id)
+        status, result = self._submit(target, price, preview["data"])
+        if not self.store.put_result(access.client_id, request_id, "SUBMITTING", status, result):
+            return self._receipt(access.client_id, request_id)
+        return result
+
+    def _precheck(self, target, price, expected, data, dry_run) -> tuple[str, ToolResult]:
+        try:
+            snapshot = read_listing(self.http, target)
+        except UpstreamError as error:
+            issue = _read_error(error)
+            status = "PRECHECK" if issue["retryable"] else "FAILED"
+            return status, _execution(status, data, issue)
+        data = {**data, **listing_data(snapshot),
+                "old_price": _money(snapshot.price) if snapshot.price is not None else None}
+        if missing := _usable_quote(snapshot):
+            return "REJECTED", _execution("REJECTED", data, missing)
+        units = _MINOR_UNITS.get(snapshot.currency)
+        if units is None or len(_money(price).partition(".")[2]) > units:
+            error = tool_result("INVALID_ARGUMENT", "目标金额超出报价币种精度或币种暂未支持")
+            return "REJECTED", _execution("REJECTED", data, error)
+        if expected is not None and snapshot.price != expected:
+            error = tool_result("PRICE_CHANGED_SINCE_APPROVAL", "现价已变化，请重新确认")
+            return "REJECTED", _execution("REJECTED", data, error)
+        status = "VALIDATED" if dry_run else "NO_CHANGE" if snapshot.price == price else "SUBMITTING"
+        return status, _execution(status, data)
+
+    def _submit(self, target, price, data) -> tuple[str, ToolResult]:
+        try:
+            response = self.http.modify_price(target, price)
+        except UpstreamError as error:
+            if error.data and error.data.get("status") == "INVALID":
+                response = error.data
+            else:
+                data = {**data, "upstream_http_status": error.http_status}
+                if error.known_not_submitted:
+                    issue = _read_error(error) if error.http_status == 401 else None
+                    return "FAILED", _execution("FAILED", data, issue)
+                return "UNKNOWN", _execution("UNKNOWN", data)
+        issues = normalize_issues(response.get("issues"))
+        data = {**data, "submission_issues": list(issues)}
+        if response.get("status") == "INVALID":
+            return "REJECTED", _execution("REJECTED", data)
+        submission_id = response.get("submissionId")
+        if response.get("status") == "ACCEPTED" and _is_identifier(submission_id):
+            data.update(amazon_submission_id=submission_id, submitted_at=datetime.now(UTC).isoformat())
+            return "SUBMITTED", _execution("SUBMITTED", data)
+        return "UNKNOWN", _execution("UNKNOWN", data)
+
+    def _receipt(self, client_id: str, request_id: str) -> ToolResult:
+        record = self.store.get(client_id, request_id)
+        if record is None:
+            return tool_result("REQUEST_NOT_FOUND", "没有找到该请求")
+        return record.result
+
+    def _verify(self, client_id: str, request_id: str, target: Target) -> ToolResult:
+        record = self.store.get(client_id, request_id)
+        if record is None:
+            return tool_result("REQUEST_NOT_FOUND", "没有找到该请求")
+        if record.target != target:
+            return tool_result("REQUEST_ID_CONFLICT", "回查标的与原请求不符")
+        if record.status not in {"UNKNOWN", "SUBMITTED"}:
+            return {**record.result, "ok": True}
+        try:
+            snapshot = read_listing(self.http, target)
+        except UpstreamError as error:
+            return _execution(record.status, record.result["data"], _read_error(error))
+        status = self._verified_status(record, snapshot)
+        observed = listing_data(snapshot)
+        data = {**record.result["data"], **observed, "currency": record.result["data"]["currency"]}
+        if observed["currency"] != data["currency"]:
+            data["observed_currency"] = observed["currency"]
+        else:
+            data.pop("observed_currency", None)
+        result = {**_execution(status, data), "ok": True}
+        if not self.store.put_result(client_id, request_id, record.status, status, result):
+            return {**self._receipt(client_id, request_id), "ok": True}
+        return result
+
+    @staticmethod
+    def _verified_status(record: ExecutionRecord, snapshot: ListingSnapshot) -> str:
+        data = record.result["data"]
+        submission = data.get("amazon_submission_id")
+        if submission and any(
+            issue.get("severity") == "ERROR" and issue.get("submissionId") == submission
+            and any(
+                {"our_price", "purchasable_offer"}.intersection(re.split(r"[./\[\]]+", name))
+                for name in issue.get("attributeNames", [])
+            )
+            for issue in snapshot.issues
+        ):
+            return "REJECTED"
+        if snapshot.price is not None and snapshot.currency is not None and snapshot.currency == data.get("currency"):
+            if snapshot.price == Decimal(data["new_price"]):
+                return "CONFIRMED"
+        return record.status
