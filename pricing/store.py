@@ -164,23 +164,24 @@ class ExecutionStore:
             if request_conflict(db, client_id, request_id, fingerprint):
                 return Claim("conflict")
             row = self._find(db, client_id, request_id)
-            if row is not None:
-                record = _record(row)
-                if not record.retry_precheck:
-                    return Claim("replay", record)
-                # Older workers could publish FAILED while leaving a retryable PRECHECK.
-                # Standalone MCP databases may not have a workflow table.
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pricing_tasks'").fetchone():
-                    task = db.execute(
-                        "SELECT outcome FROM pricing_tasks WHERE client_id = ? AND request_id = ?",
-                        (client_id, request_id),
-                    ).fetchone()
-                    outcome = json.loads(task["outcome"]) if task else None
-                    if outcome and outcome.get("status") == "FAILED":
-                        failure = {**record.result, "code": outcome["code"], "message": outcome["message"]}
-                        if not self.close_precheck(db, client_id, request_id, fingerprint, target, failure):
-                            raise RuntimeError("Cannot close inconsistent precheck")
-                        return Claim("replay", _record(self._find(db, client_id, request_id)))
+            record = _record(row) if row is not None else None
+            if record and not record.retry_precheck:
+                return Claim("replay", record)
+            # Check the durable workflow outcome even if execution history is missing.
+            # Standalone MCP databases may not have a workflow table.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pricing_tasks'").fetchone():
+                task = db.execute(
+                    "SELECT outcome FROM pricing_tasks WHERE client_id = ? AND request_id = ?",
+                    (client_id, request_id),
+                ).fetchone()
+                outcome = json.loads(task["outcome"]) if task else None
+                if outcome and outcome.get("status") == "CANCELLED":
+                    return Claim("cancelled")
+                if record and outcome and outcome.get("status") == "FAILED":
+                    failure = {**record.result, "code": outcome["code"], "message": outcome["message"]}
+                    if not self.close_precheck(db, client_id, request_id, fingerprint, target, failure):
+                        raise RuntimeError("Cannot close inconsistent precheck")
+                    return Claim("replay", _record(self._find(db, client_id, request_id)))
             if guard is not None and not guard.allows(db, client_id, request_id):
                 return Claim("deferred")
             active = db.execute(
@@ -211,6 +212,67 @@ class ExecutionStore:
                 )
             self._audit(db, client_id, request_id, "PRECHECK", payload, when)
             return Claim("claimed", _record(self._find(db, client_id, request_id)))
+
+    @staticmethod
+    def cancellation_status(db: sqlite3.Connection, client_id: str, task: PricingTask) -> str:
+        """Accept only a pristine waiter or a proven precheck under the writer lock."""
+        _, target, fingerprint = task.normalized()
+        owner = client_id, task.request_id
+        if request_conflict(db, *owner, fingerprint) or not task.approval_id.strip():
+            return "UNVERIFIED"
+        row = ExecutionStore._find(db, *owner)
+        ledger = db.execute("SELECT * FROM approval_executions WHERE client_id=? AND request_id=?", owner).fetchone()
+        history = db.execute("""
+            SELECT count(*), count(*) FILTER (WHERE status<>'PRECHECK')
+            FROM execution_events WHERE client_id=? AND request_id=?
+        """, owner).fetchone()
+        if row is None:
+            return "WAITING" if not ledger and not history[0] else "UNVERIFIED"
+        if row["status"] != "PRECHECK":
+            return row["status"] if row["status"] in _ACTIVE | {"FAILED", "REJECTED", "CONFIRMED", "NO_CHANGE"} else "UNVERIFIED"
+        record = _record(row)
+        data = record.result["data"]
+        if (not ledger or record.target != target or record.submission_t0 is not None
+                or not history[0] or history[1] or row["occupied"] + row["retry_precheck"] != 1
+                or data.get("execution_status") != "PRECHECK" or data.get("request_id") != task.request_id
+                or data.get("amazon_submission_id") or data.get("submitted_at")
+                or ledger["stage"] != "PRECHECK" or ledger["consumption"] != "LOCKED" or ledger["pending"] != 1
+                or ledger["evidence"] not in {"CLAIM", "RETRY"} or ledger["fingerprint"] != fingerprint
+                or ledger["approval_id"] != task.approval_id or ledger["shop_code"] != target.shop_code
+                or ledger["marketplace_id"] != target.marketplace_id or ledger["seller_sku"] != target.seller_sku):
+            return "UNVERIFIED"
+        return "PRECHECK_RETRY" if record.retry_precheck else "PRECHECK"
+
+    @staticmethod
+    def cancel_precheck(db: sqlite3.Connection, client_id: str, task: PricingTask, outcome: dict) -> None:
+        """Persist a replayable receipt even when neither entry has started a GET."""
+        _, target, fingerprint = task.normalized()
+        owner = client_id, task.request_id
+        row = ExecutionStore._find(db, *owner)
+        data = _record(row).result["data"] if row else {}
+        for key in ("old_price", "currency"):
+            outcome[key] = data.get(key)
+        result = {
+            "ok": False, "retryable": False, "code": outcome["code"], "message": outcome["message"],
+            "data": {**data, "request_id": task.request_id, "approval_id": task.approval_id,
+                     "operator_id": task.operator_id, "shop": task.shop, "seller_sku": task.seller_sku,
+                     "marketplace": task.marketplace, "new_price": task.new_price, "execution_status": "CANCELLED"},
+        }
+        payload = json.dumps(result, ensure_ascii=False)
+        when = outcome["cancelled_at"]
+        if row is None:
+            db.execute("INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CANCELLED', ?, 0, 0, ?, NULL)",
+                       (*owner, fingerprint, *astuple(target), payload, when))
+            approval.register(db, target, task.approval_id, fingerprint, owner, when, claimed=False)
+        else:
+            changed = db.execute("""
+                UPDATE executions SET status='CANCELLED', result=?, occupied=0, retry_precheck=0, updated_at=?
+                WHERE client_id=? AND request_id=? AND status='PRECHECK' AND submission_t0 IS NULL
+            """, (payload, when, *owner))
+            if changed.rowcount != 1:
+                raise RuntimeError("Precheck changed during cancellation")
+            approval.record_evidence(db, *owner, "NOT_SENT", "PRECHECK_CANCELLED")
+        ExecutionStore._audit(db, *owner, "CANCELLED", payload, when)
 
     @staticmethod
     def close_precheck(

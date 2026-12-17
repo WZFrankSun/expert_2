@@ -51,7 +51,7 @@ def check_approval(
           AND (a.request_id IS NULL OR a.fingerprint<>e.fingerprint OR NOT (
                    (e.status IN ('PRECHECK','SUBMITTING','UNKNOWN') AND a.stage=e.status)
                    OR (e.status IN ('SUBMITTED','CONFIRMED','REJECTED') AND a.stage='SENT')
-                   OR (e.status IN ('FAILED','NO_CHANGE','REJECTED') AND a.stage='NOT_SENT'))
+                   OR (e.status IN ('FAILED','NO_CHANGE','REJECTED','CANCELLED') AND a.stage='NOT_SENT'))
                OR a.shop_code<>e.shop_code OR a.marketplace_id<>e.marketplace_id
                OR a.seller_sku<>e.seller_sku
                OR a.consumption NOT IN ('AVAILABLE', 'CONSUMED', 'LOCKED')
@@ -61,7 +61,7 @@ def check_approval(
                OR (a.stage='SENT' AND a.consumption<>'CONSUMED')
                OR (a.stage='NOT_SENT' AND (a.consumption<>'AVAILABLE'
                    OR a.evidence NOT IN ('PRECHECK_FAILED','PRECHECK_REJECTED','PRECHECK_NO_CHANGE',
-                                         'PRECHECK_EXHAUSTED','NEVER_CLAIMED','UPSTREAM_NOT_DISPATCHED'))))
+                                         'PRECHECK_CANCELLED','PRECHECK_EXHAUSTED','NEVER_CLAIMED','UPSTREAM_NOT_DISPATCHED'))))
         LIMIT 1
     """, product).fetchone()
     if inconsistent:
@@ -96,7 +96,7 @@ def classify(previous: str, status: str, known_not_submitted: bool) -> tuple[str
         return "PRECHECK", "RETRY"
     if status == "SUBMITTING":
         return "SUBMITTING", "BEFORE_POST"
-    if previous == "PRECHECK" and status in {"FAILED", "NO_CHANGE", "REJECTED"}:
+    if previous == "PRECHECK" and status in {"FAILED", "NO_CHANGE", "REJECTED", "CANCELLED"}:
         return "NOT_SENT", "PRECHECK_" + status
     if previous == "SUBMITTING" and status == "FAILED" and known_not_submitted:
         return "NOT_SENT", "UPSTREAM_NOT_DISPATCHED"
@@ -136,7 +136,7 @@ def _valid_history(history: list[str], status: str) -> bool:
     if not history or history[-1] != status:
         return False
     allowed = {
-        "PRECHECK": {"PRECHECK", "NO_CHANGE", "FAILED", "REJECTED", "SUBMITTING"},
+        "PRECHECK": {"PRECHECK", "NO_CHANGE", "FAILED", "REJECTED", "SUBMITTING", "CANCELLED"},
         "SUBMITTING": {"UNKNOWN", "SUBMITTED", "FAILED", "REJECTED"},
         "UNKNOWN": {"UNKNOWN", "CONFIRMED", "REJECTED"},
         "SUBMITTED": {"SUBMITTED", "CONFIRMED", "REJECTED"},
@@ -161,7 +161,7 @@ def review_inventory(db: sqlite3.Connection) -> list[tuple[int, str, str]]:
             "SELECT approval_id, fingerprint, stage, evidence FROM approval_executions WHERE client_id=? AND request_id=?",
             owner,
         ).fetchone()
-        if entry and entry[3] == "NEVER_CLAIMED" and history == ["FAILED"] and status == "FAILED":
+        if entry and entry[3] == "NEVER_CLAIMED" and history == [status] and status in {"FAILED", "CANCELLED"}:
             continue
         if not _valid_history(history, status):
             reason = "INCOMPLETE_HISTORY"

@@ -20,9 +20,13 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("health", help="Check the background worker heartbeat")
     listing = commands.add_parser("list", help="List tasks for the configured client")
-    listing.add_argument("kind", choices=("unknown", "unfinished", "failed", "isolated", "resolved"))
+    listing.add_argument("kind", choices=("unknown", "unfinished", "failed", "isolated", "resolved", "cancelled"))
     listing.add_argument("--older-than", type=float, default=0, metavar="SECONDS")
     commands.add_parser("history", help="Show task events").add_argument("request_id")
+    cancel = commands.add_parser("cancel", help="Cancel unsubmitted tasks")
+    cancel.add_argument("request_ids", nargs="+")
+    cancel.add_argument("--operator", required=True)
+    cancel.add_argument("--reason", required=True)
     for action in ("pause", "resume"):
         commands.add_parser(action, help=f"{action.capitalize()} automatic MQ submissions").add_argument(
             "--operator", required=True,
@@ -54,6 +58,8 @@ def main(argv: list[str] | None = None) -> int:
         admin = TaskAdmin(service, settings.access, can_resend=settings.callback_url is not None)
         if args.action == "health":
             result = admin.health()
+        elif args.action == "cancel":
+            result = admin.cancel(args.request_ids, args.operator, args.reason)
         elif args.action == "list":
             result = admin.tasks(args.kind, older_than=args.older_than)
         elif args.action == "history":
@@ -73,6 +79,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Operation failed ({type(exc).__name__})", file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.action == "cancel":
+        return int(any(row["operation_result"] not in {"CANCELLED", "ALREADY_CANCELLED"} for row in result))
     return int(args.action == "health" and not result["healthy"])
 
 

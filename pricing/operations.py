@@ -59,7 +59,7 @@ class TaskAdmin:
         return {**dict(row), **controls, "healthy": healthy}
 
     def tasks(self, kind: str, *, older_than: float = 0) -> list[dict]:
-        if kind not in {"unknown", "unfinished", "failed", "isolated", "resolved"}:
+        if kind not in {"unknown", "unfinished", "failed", "isolated", "resolved", "cancelled"}:
             raise ValueError("Invalid task filter")
         if not isfinite(older_than) or older_than < 0:
             raise ValueError("Age must be a non-negative number of seconds")
@@ -111,6 +111,7 @@ class TaskAdmin:
                     "failed": row["delivery_status"] == "FAILED",
                     "isolated": isolated,
                     "resolved": resolved,
+                    "cancelled": reported == "CANCELLED",
                 }[kind]:
                     continue
                 since = row["created"]
@@ -130,6 +131,16 @@ class TaskAdmin:
                     "last_error": row["delivery_error"], "resends": row["resends"], "fault": row["error_type"],
                 })
         return results
+
+    def cancel(self, request_ids: list[str], actor: str, reason: str) -> list[dict]:
+        actor = _reference(actor)
+        if not reason.strip() or not reason.isprintable():
+            raise ValueError("A printable cancellation reason is required")
+        controls = ControlStore(
+            self.service.store.path, clock=self.clock, callback_enabled=self.can_resend,
+            allowed=lambda shop, market: self.access.can_write and self._allowed(shop, market),
+        )
+        return [controls.cancel_one(self.client, rid, actor, reason.strip()) for rid in request_ids]
 
     def history(self, request_id: str) -> list[dict]:
         with closing(self.store.connect()) as db:

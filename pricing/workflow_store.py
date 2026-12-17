@@ -12,7 +12,7 @@ from .control_store import ControlStore
 from .store import ExecutionStore, check_request
 
 
-_FINAL_RESULTS = {"CONFIRMED", "NO_CHANGE", "FAILED", "REJECTED"}
+_FINAL_RESULTS = {"CANCELLED", "CONFIRMED", "NO_CHANGE", "FAILED", "REJECTED"}
 
 
 @dataclass(frozen=True)
@@ -352,6 +352,20 @@ class WorkflowStore:
                 return False
             return executions._put(db, state.client_id, state.task.request_id,
                                        expected, result["data"]["execution_status"], result, False)
+
+    @staticmethod
+    def save_cancelled(db, state: TaskState, outcome: dict, enabled: bool, now: float) -> None:
+        owner = state.client_id, state.task.request_id
+        changed = db.execute("""
+            UPDATE pricing_tasks SET outcome=?, delivery_status=?, next_attempt_at=?,
+                version=version+1, claim_token=NULL, paused_at=NULL
+            WHERE client_id=? AND request_id=? AND version=? AND stage='PRECHECK'
+                AND submission_t0 IS NULL AND outcome='null'
+        """, (json.dumps(outcome, ensure_ascii=False), "PENDING" if enabled else "DISABLED",
+              now if enabled else None, *owner, state.version))
+        if changed.rowcount != 1:
+            raise RuntimeError("Task changed during cancellation")
+        WorkflowStore.event(db, *owner, now, "OUTCOME", "CANCELLED")
 
     def save_claim(self, lease: WorkLease, state: TaskState, **kwargs) -> bool:
         if (lease.state.client_id != state.client_id or lease.state.task != state.task

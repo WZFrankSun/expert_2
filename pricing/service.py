@@ -19,6 +19,7 @@ from .store import ExecutionRecord, ExecutionStore, SubmissionReceipt
 
 _MINOR_UNITS = dict.fromkeys(("EUR", "GBP", "PLN", "SEK", "TRY", "USD", "CAD", "MXN"), 2) | {"JPY": 0}
 _OUTCOMES = {
+    "CANCELLED": ("CANCELLED_BEFORE_SUBMISSION", "提交前已取消"),
     "VALIDATED": ("PRICE_UPDATE_VALIDATED", "试运行校验通过"),
     "NO_CHANGE": ("PRICE_ALREADY_AT_TARGET", "当前价已等于目标价"),
     "PRECHECK": ("PRICE_UPDATE_IN_PROGRESS", "正在查询改价前价格"),
@@ -53,7 +54,7 @@ def tool_result(
 
 def _execution(status: str, data: dict[str, object], error: ToolResult | None = None) -> ToolResult:
     code, message = _OUTCOMES[status]
-    result = error or tool_result(code, message, ok=status not in {"UNKNOWN", "REJECTED", "FAILED"})
+    result = error or tool_result(code, message, ok=status not in {"CANCELLED", "UNKNOWN", "REJECTED", "FAILED"})
     return {**result, "data": {**data, **result["data"], "execution_status": status}}
 
 
@@ -188,6 +189,8 @@ class PricingService:
                 claim = self.store.claim(
                     access.client_id, request_id, fingerprint, target, _execution("PRECHECK", data), guard=guard,
                 )
+            if claim.kind == "cancelled":
+                return _execution("CANCELLED", data)
             if claim.kind == "deferred":
                 return tool_result("SUBMISSION_DEFERRED", "等待重新预查")
             if claim.kind == "conflict":

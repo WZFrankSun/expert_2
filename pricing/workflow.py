@@ -200,6 +200,9 @@ class PricingWorkflow:
         if result["code"] == "APPROVAL_REVIEW":
             raise ApprovalReviewRequired
         status = _status(result)
+        if status == "CANCELLED":
+            # The cancellation transaction already owns the result and invalidated this lease.
+            return
         if status in _AWAITING_VERIFICATION:
             record = self.service.store.get(state.client_id, state.task.request_id)
             t0 = record.submission_t0 if record is not None else None
