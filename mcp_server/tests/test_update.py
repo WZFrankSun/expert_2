@@ -3,9 +3,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from mcp_server.service import ClientAccess, PricingService
-from mcp_server.sp_http import UpstreamError
-from mcp_server.store import ExecutionStore
+from integrations.sp_http import UpstreamError
+from pricing.service import ClientAccess, PricingService
+from pricing.store import ExecutionStore
 
 
 def quote(price="49.99", currency="EUR", issues=None):

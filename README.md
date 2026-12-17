@@ -1,83 +1,71 @@
-# export_1 — 对外调用 /api/sp 原子接口示例
+# Amazon 清货调价服务
 
-纯对外客户端示例：**只经 HTTP 调刊登系统的两条原子接口**，不 import backend、
-不自己换码、不碰凭证库。依赖仅 `requests`。给同事直接拷走改用。
+本项目通过刊登系统 `/api/sp` 查询和修改单条 Amazon Listing 的 B2C 基础售价。数据平台提供目标价，监控预警平台记录运营确认，刊登系统负责 Amazon 侧鉴权和实际读写。
 
-> 与旧 `export/` 的区别：export 是自包含 SP-API 直连工具（proxy 通道限定）；
-> export_1 调的是我们服务端封装好的规范能力，凭证/限流/审计全在服务端。
-
-## 1. 文件
-
-| 文件 | 作用 |
-|---|---|
-| `config.py` | 连接级常量：服务地址/钥匙 + `SHOPS` 店铺表 + `MARKETPLACES` 站点表 |
-| `sp_atomic_client.py` | `AtomicClient`：X-API-Key 鉴权 + 查详情 + 改价 + 拿价/回查 |
-| `test_query_item.py` | 查详情示例（只读，2 步；店铺/标的在脚本顶部） |
-| `test_modify_price.py` | 改价闭环示例（P1/P2/P3；店铺/标的/目标价/选步/回查在脚本顶部） |
-
-## 2. 配置与选店选站
-
-连接级常量进 `config.py`，示例标的与流水线常量在各脚本顶部，两层不混。
-
-| 常量 | 说明 |
-|---|---|
-| `BASE_URL` / `HTTP_TIMEOUT` | 生产公网 8504；本机联调可改 `http://127.0.0.1:8504` |
-| `API_KEY` | 服务凭证（X-API-Key 头），从环境变量 `SP_API_KEY` 读取，管理员一系统一发、可撤销可轮换 |
-| `SHOPS` | 店铺名 → shop_code（11 家：H1~H5 / S2~S4 / X1~X3），可经 `/api/shop/list` 核对 |
-| `MARKETPLACES` | 站点码 → marketplaceId（15 站，按欧洲/北美/远东分组；另带 `UK`=`GB` 兼容别名） |
-
-```python
-# 脚本顶部精准入参, 不做默认推断:
-SHOP_CODE = cfg.SHOPS["H4-A1"]            # 换店只改键名
-MARKETPLACE_ID = cfg.MARKETPLACES['FR']   # 换站只改站点码
-```
-
-## 3. 接口规格（统一 `{code, msg, data}` 信封，code=0 成功）
-
-| 接口 | 入参 | 返回 data |
+| 使用方式 | 如何开始 | 谁确认调价生效 |
 |---|---|---|
-| `GET /api/sp/listings/{sku}` | query: `shop_code`、`marketplace_id` | `body` = 平台原样 `summaries/attributes/productTypes/issues` |
-| `POST /api/sp/price` | body: `shop_code`、`marketplace_id`、`sku`、`new_price`(>0)、`confirm:true` | `old_price/new_price/submissionId/status/issues` |
+| MCP 直接调用（默认） | 客户端连接 `/mcp`，调用查价或改价工具 | 调用方用原 `request_id` 主动回查，见第 6 节 |
+| 后台异步任务（可选） | 通过 `PricingWorkflow.enqueue()` 保存已确认任务，启用工作流 | 工作流自动回查，可通过 HTTP 回传本轮结果，见第 7 节 |
+| Kafka 任务入口（规划中） | 尚未接入真实消费，`KAFKA_ENABLED` 保持 `false` | 计划复用同一后台工作流 |
 
-- **回查复用查详情**：平台无 submissionId 查询接口；改价异步生效，
-  看 `body.summaries[].status` + `body.issues`(ERROR=被拒) + 现价判定。
-- 改价仅替换 `our_price`，币种/audience/最低价等 offer 其余字段服务端保留；不补库存。
-- 鉴权：仅 `X-API-Key` 服务凭证（无过期续期；仅 /api/sp 路由认，审计记钥匙映射名）；
-  无凭证/无效钥匙 401。（服务端仍双轨：人用原 JWT Bearer 调试不受影响，本示例只走钥匙。）
-- 护栏：`confirm` 非 true 服务端直接拒；改价写操作审计（字段级新旧价）。
+**只有已入队的任务才由后台调度。** 开启工作流不会自动接管普通 MCP 请求。收到 `SUBMITTED` 只表示已受理，读到目标价且币种与预查一致后才能标记 `CONFIRMED`。
 
-## 4. 快速开始
+## 1. 安装与离线测试
 
-```bash
-cd export_1
-pip install requests             # 唯一依赖
-# config.py 的 API_KEY 从环境变量 SP_API_KEY 读取; 换系统找管理员发新钥匙
-python test_query_item.py        # 只读冒烟
-python test_modify_price.py      # 默认 TO_STEP=1 只拿价; 改 2/3 才真改价
+在项目根目录使用 Python 3.14 或更高版本和 uv。首次同步依赖可能需要联网。
+
+```powershell
+uv sync --locked
+uv run --offline --no-sync python -B -m unittest discover -s mcp_server/tests -v
 ```
 
-## 5. 注意
+测试使用模拟刊登响应、临时 SQLite 和本机模拟 HTTP 接收端。根目录的 `test_*.py` 是真实接口示例，请勿用它们代替离线测试。
 
-- **生产 8504 需重启后才有 /api/sp 路由**（接口 2026-12-10 新建，待上线）；
-  联调可把 BASE_URL 指临时端口实例。
-- H1-A1 的 OMS 直回令牌缺 listings 权限（403），示例默认绑 H4-A1。
-- 店铺/站点任何时候精准入参（`SHOPS` / `MARKETPLACES` 表），不给默认推断。
-- 回查有限次（默认 3 次 × 2s），绝不无限轮询；改价提交即真实生效，
-  `TO_STEP` 默认 1（只拿价）防误改，改 2/3 前核对脚本顶部 SKU/站点/目标价。
-- 外部接口配额服务端已限流；同事侧不要并发猛打同店改价。
+## 2. 代码与文档入口
+
+| 位置 | 维护范围 |
+|---|---|
+| `mcp_server/` | 服务启动、配置、鉴权、MCP 工具和本地管理命令 |
+| `pricing/` | `listing.py` 解析报价，`service.py` 执行查价、提交与单次回查，`workflow.py` 调度后台任务，`operations.py` 处理人工核对 |
+| `pricing/store.py`、`pricing/workflow_store.py` | SQLite 执行记录、任务状态、审计与恢复 |
+| `integrations/sp_http.py`、`integrations/result_http.py` | 刊登系统 HTTP 调用、结果回传 |
+| `config.py` | 共用 `SHOPS`、`MARKETPLACES` 映射，`UK` 归一为 `GB` |
+| `sp_atomic_client.py` | 原始 HTTP 客户端示例，独立于 MCP 和后台工作流 |
+
+本 README 随代码维护通用配置和操作说明。内部对接契约、联调记录及本机开发指引由团队单独管理，默认克隆不包含 `docs/` 和 `AGENTS.md`。请勿提交 `.env`、数据库、日志、真实凭证或内部接入地址。
+
+## 3. 刊登系统 HTTP 接口
+
+| 接口 | 入参 | 成功时的 `data` |
+|---|---|---|
+| `GET /api/sp/listings/{sku}` | 路径中的 Seller SKU 按单个路径段编码，查询参数为 `shop_code`、`marketplace_id` | `body` 包含 `summaries`、`attributes`、`issues` 等 |
+| `POST /api/sp/price` | `shop_code`、`marketplace_id`、`sku`、正数 `new_price`、布尔值 `confirm: true` | `old_price`、`new_price`、`submissionId`、`status`、`issues` |
+
+刊登服务使用独立的 `X-API-Key`。先检查 HTTP 200 和整数业务码 `code=0`，再判断业务结果。平台返回的 `msg` 可用于排查，分享前须脱敏。
+
+1. **P1 预查**。从首个匹配站点或未标站点的 `ALL` / `B2C` 报价块读取 `our_price[0].schedule[0].value_with_tax` 和 `currency`。从站点摘要读取商品类型。试运行和已达到目标价时不发送 POST。
+2. **P2 提交**。仅更新 B2C `our_price`，保留其他报价字段。`ACCEPTED` 加有效 `submissionId` 表示受理。提交超时或结果不明时保留原请求编号，避免重复写入。
+3. **P3 回查**。重新 GET 同一 Listing。仅当报价错误明确关联本次提交时判拒，历史问题供诊断。提交编号用于关联回执。
+
+## 4. 原始接口示例
+
+运行前在进程环境中设置已获准的 `SP_BASE_URL` 和 `SP_API_KEY`，核对示例顶部的店铺、Seller SKU 和站点。示例直接调用刊登服务，不经过 MCP 的读写开关、审批校验和幂等记录。
+
+- `test_query_item.py` 查询 Listing 详情和现价。
+- `test_modify_price_h1.py`、`test_modify_price_h4.py` 的仓库默认值为 `TO_STEP=1`，仅读价。**设为 2 或 3 会真实提交改价**，3 还会回查。执行前须获得明确授权并核对目标价。示例回查次数和间隔取自脚本内的 `POLL_TRIES` 和 `POLL_GAP`。
+
+## 5. 运行前检查
+
+- 核对服务地址、调用方、白名单、工作流开关及 SQLite 文件。每个库只运行一个持锁服务实例。已有待执行任务的数据库应与测试环境分开。
+- 初次联调只启用读权限，保持 `MCP_WRITE_ENABLED=false` 和 `WORKFLOW_ENABLED=false`。即使只是 MCP 改价试运行，也需要写权限和审批信息。
+- 查询失败时区分 MCP 鉴权、刊登服务业务码和平台返回的状态。曾出现 H1-A1 的 Listings 权限不足，遇到上游 403 应请刊登系统负责人核实授权，不能据此断定 SKU 已删除。
 
 ## 6. MCP Server
 
 MCP 服务位于 `mcp_server/`。它通过现有刊登 HTTP 接口查价、提交和回查，暴露
 `get_amazon_listing_price`、`update_amazon_listing_price` 两个 Tool。
 
-```powershell
-uv sync --locked
-uv run --no-sync python -m unittest discover -s mcp_server/tests -v
-uv run --no-sync python -m mcp_server
-```
-
-测试使用模拟刊登服务。以下配置由运行环境提供，测试凭证通过约定渠道交付。
+启动前提供 `SP_BASE_URL`、`SP_API_KEY`、`MCP_CLIENT_ID`。启用 MCP 时还须提供 `MCP_CLIENT_TOKEN`。通过运行环境注入配置，凭证通过约定的安全渠道交付。
 
 | 配置 | 用途 |
 |---|---|
@@ -89,9 +77,94 @@ uv run --no-sync python -m mcp_server
 | `MCP_ALLOWED_HOSTS`、`MCP_ALLOWED_ORIGINS` | 逗号分隔的允许 Host 与 Origin。局域网联调配置实际访问的 `IP:端口`，浏览器来源按实际 Origin 配置 |
 | `MCP_DB_PATH` | SQLite 路径，默认 `.mcp_data/pricing.sqlite3`。每个数据库启动一个服务实例 |
 
+配置完成后在项目根目录启动服务。
+
+```powershell
+uv run --no-sync python -m mcp_server
+```
+
 客户端使用 Streamable HTTP 连接 `/mcp`，携带 `Authorization: Bearer <测试凭证>`。
 查询需要店铺别名、Seller SKU 和站点。正式改价另须请求编号、确认记录、确认人、目标价字符串，
 并显式设置 `dry_run=false`。运营确认后才发送正式请求。
-请求受理后，用原 `request_id` 调用查询 Tool，直到读到目标价及预查币种。
+
+普通查价参数示例使用演示 SKU。
+
+```json
+{"shop":"H4-A1","seller_sku":"DEMO-SKU-001","marketplace":"GB"}
+```
+
+`update_amazon_listing_price` 试运行参数示例如下。
+
+```json
+{"shop":"H4-A1","seller_sku":"DEMO-SKU-001","marketplace":"GB","request_id":"REQ-DEMO-001","approval_id":"APR-DEMO-001","operator_id":"OP-DEMO-001","new_price":"42.99","dry_run":true}
+```
+
+查看 `structuredContent.code` 和 `data.execution_status`。`VALIDATED` 表示试运行通过。正式提交后遇到 `SUBMITTED`、`UNKNOWN` 或调用超时，用查询工具传入原店铺、SKU、站点及原 `request_id`，按约定间隔有限回查。`CONFIRMED`、`NO_CHANGE`、`REJECTED`、`FAILED` 可结束跟踪。达到上限仍未确认时保留原编号，转人工核对。
 
 局域网联调先按对方可访问的主机地址和端口配置读权限。确认测试标的、目标价和真实改价授权后再开启写权限。联调结束后关闭临时入口，正式部署使用 HTTPS。
+
+## 7. 模拟异步调价与 HTTP 回传
+
+模拟用例通过 `PricingWorkflow.enqueue` 提交一条已确认任务。在临时 SQLite 和本机模拟 HTTP 服务上验证自动回查、最终结果回传及回执丢失后的重试。
+
+```powershell
+uv run --offline --no-cache --no-sync python -B -m unittest discover -s mcp_server/tests -p 'test_workflow*.py' -v
+```
+
+启动命令仍为 `uv run --no-sync python -m mcp_server`。默认只提供 MCP。以下为环境变量默认值，需由启动环境注入。
+
+```dotenv
+MCP_ENABLED=true
+WORKFLOW_ENABLED=false
+KAFKA_ENABLED=false
+RESULT_CALLBACK_ENABLED=false
+PRECHECK_RETRY_DELAYS=2,5,10
+VERIFY_DELAYS=2,5,10
+VERIFY_MAX_ATTEMPTS=3
+VERIFY_TIMEOUT_SECONDS=60
+RESULT_CALLBACK_URL=
+RESULT_CALLBACK_TOKEN=
+RESULT_RETRY_DELAYS=2,5,10
+RESULT_SUCCESS_CODE=
+RESULT_RETRY_CODES=
+```
+
+- 启用后台处理前核对刊登地址、SQLite 路径和调用方。设置 `WORKFLOW_ENABLED=true` 后会执行该调用方已入队的到期任务，**可能正式改价**。须开启 MCP 读写权限并配置店铺、站点白名单。离线测试请使用上面的模拟命令。
+- 后台与 MCP 共用调价服务。普通 MCP 提交仍按原请求编号主动回查。模拟任务通过 `PricingWorkflow.enqueue` 入队。关闭 MCP 时不注册 /mcp 路由，仍启动 ASGI 进程并使用 MCP_CLIENT_ID 和相同授权配置。两个入口不能同时关闭。真实 Kafka 暂未接入，开启会报错。
+- 间隔单位均为秒。P1 首次失败后默认重试三次，P3 默认最多查三次，受 60 秒调度窗口限制。P1 耗尽后同编号重放只返回失败，重新执行需新编号。P2 结果不明时只回查。
+- HTTP 回传要求启用工作流并设置 RESULT_CALLBACK_ENABLED=true 和 RESULT_CALLBACK_URL，可选独立 Bearer Token。关闭回传时新结果记为 DISABLED，不自动补发。已有 PENDING 记录暂停，重新启用时恢复。正式接收协议待确认。
+- 模拟协议默认按 HTTP 2xx 确认。若接收端约定返回整数业务码，设置 `RESULT_SUCCESS_CODE` 后须同时满足 2xx 和 JSON 顶层整数 `code` 与配置相等。此模式下空响应（含 204）、非法 JSON、超过 64 KiB 或缺失整数码均记为 `INVALID_ACK`。仅 `RESULT_RETRY_CODES` 指定的逗号分隔业务失败码参与重试。超时、连接异常、HTTP 408、429 和 5xx 沿用有限退避。正式成功码、可重试码和去重方式待平台确认。
+
+## 8. 本地异步任务管理
+
+在服务机器上使用与工作流相同的配置和 SQLite 文件。管理命令不会启动后台调度、执行启动恢复或提交改价。查询需要读权限，补发还需要写权限和启用回传。限制本机账号和数据库文件权限，`--operator` 用于审计，不提供身份认证。证据只填非敏感工单编号。
+
+```powershell
+uv run --no-sync python -m mcp_server.admin health
+uv run --no-sync python -m mcp_server.admin list unfinished --older-than 3600
+uv run --no-sync python -m mcp_server.admin list unknown --older-than 3600
+uv run --no-sync python -m mcp_server.admin list isolated
+uv run --no-sync python -m mcp_server.admin list failed
+uv run --no-sync python -m mcp_server.admin history REQ-001
+```
+
+时间字段为 Unix 秒，`--older-than` 单位为秒。健康检查退出码 0 表示正常，1 表示心跳缺失、超过 60 秒、已停或连续异常达到 3 次，2 表示命令失败。后台空闲时约每 5 秒更新心跳。异常隔离和回传失败写入日志。若存储层持续不可用，后台在 2、5、10 秒退避后停止，排查数据库及磁盘，恢复后重启服务。隔离任务保留原记录，重启不会自动重跑。
+
+### 核实未决结果
+
+```powershell
+uv run --no-sync python -m mcp_server.admin recheck REQ-001 --operator ops01
+uv run --no-sync python -m mcp_server.admin list resolved
+uv run --no-sync python -m mcp_server.admin review REQ-001 --operator ops01 --decision CONFIRMED --evidence TICKET-123
+```
+
+`recheck` 只对原执行发起 Listing GET，更新本地执行证据。只有金额与币种匹配，或存在可明确归因于本次提交的报价错误，才结束未决执行并释放占用。原始回传保留在 `original_status`，最新结论见 `execution_status`。`review` 记录与证据相符的 CONFIRMED、REJECTED 或 UNKNOWN，无法强制解锁。尚未约定更正协议，不自动向平台更正历史结论。
+
+### 补发失败回传
+
+```powershell
+uv run --no-sync python -m mcp_server.admin resend REQ-001 --operator ops01
+uv run --no-sync python -m mcp_server.admin history REQ-001
+```
+
+仅允许对 FAILED 回传发起单次补发。命令返回 RESEND_PENDING 代表已排队，需由启用回传的工作流发送。通过 history 查看 RESEND 事件的实际结果。补发只使用原始结果，即使后续人工回查改变了执行结论，也不会把历史 UNKNOWN 替换为新状态。操作前核对平台是否已收件及是否支持去重。

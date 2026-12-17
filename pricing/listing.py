@@ -3,8 +3,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 
+from integrations.sp_http import SpHttpClient
+
 from .contract import Target, normalize_issues
-from .sp_http import SpHttpClient
 
 
 @dataclass(frozen=True)

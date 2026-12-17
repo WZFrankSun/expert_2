@@ -1,0 +1,323 @@
+import logging
+import sqlite3
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+from math import isfinite
+from threading import Lock
+from time import time
+
+from anyio import CancelScope, sleep, to_thread
+
+from integrations.result_http import ResultHttpClient
+
+from .contract import ToolResult
+from .service import ClientAccess, PricingService, is_price_rejection
+from .workflow_store import PricingTask, TaskState, WorkflowStore, read_state
+
+
+_FINAL = {"NO_CHANGE", "CONFIRMED", "REJECTED", "FAILED"}
+_AWAITING_VERIFICATION = {"SUBMITTED", "UNKNOWN"}
+_IDLE_INTERVAL = 0.25
+_FAULT_DELAYS = (2.0, 5.0, 10.0)
+_LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class WorkflowPolicy:
+    verification_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
+    verification_attempts: int = 3
+    verification_timeout: float = 60.0
+    submission_retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
+    delivery_retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
+
+    def __post_init__(self) -> None:
+        if type(self.verification_attempts) is not int or self.verification_attempts < 1:
+            raise ValueError("verification_attempts must be a positive integer")
+        if not isfinite(self.verification_timeout) or self.verification_timeout <= 0:
+            raise ValueError("verification_timeout must be positive and finite")
+        delays = self.verification_delays + self.submission_retry_delays + self.delivery_retry_delays
+        if not self.verification_delays or any(not isfinite(delay) or delay < 0 for delay in delays):
+            raise ValueError("Retry delays must be finite and non-negative, with at least one verification delay")
+
+    def verification_delay(self, attempts: int) -> float:
+        return self.verification_delays[min(attempts, len(self.verification_delays) - 1)]
+
+
+def _status(result: ToolResult) -> str:
+    value = result["data"].get("execution_status")
+    return value if isinstance(value, str) else ""
+
+
+def _observation(data: dict[str, object]) -> dict[str, object] | None:
+    if data.get("current_price") is None or data.get("observed_at") is None:
+        return None
+    return {
+        "actual_price": data["current_price"],
+        "actual_currency": data.get("observed_currency", data.get("currency")),
+        "checked_at": data["observed_at"],
+    }
+
+
+class PricingWorkflow:
+    def __init__(
+        self,
+        service: PricingService,
+        access: ClientAccess,
+        result_client: ResultHttpClient | None = None,
+        *,
+        policy: WorkflowPolicy = WorkflowPolicy(),
+        clock: Callable[[], float] = time,
+    ):
+        self.service = service
+        self.access = access
+        self.store = WorkflowStore(service.store.path)
+        self._result_client = result_client
+        self._policy = policy
+        self._clock = clock
+        self._worker_lock = Lock()
+        self._errors = 0
+        self._progress: float | None = None
+        self._heartbeat_due = 0.0
+
+    def enqueue(self, task: PricingTask) -> TaskState:
+        if not isinstance(task.request_id, str) or not task.request_id.strip() or len(task.request_id) > 128:
+            raise ValueError("请求编号无效")
+        return self.store.enqueue(self.access.client_id, task, self._clock())
+
+    def get(self, request_id: str) -> TaskState | None:
+        return self.store.get(self.access.client_id, request_id)
+
+    async def run(self) -> None:
+        """Run while the caller owns the pricing database's serving lease."""
+        failures = 0
+        try:
+            while True:
+                try:
+                    processed = await to_thread.run_sync(self._poll)
+                except Exception as exc:
+                    # The queue itself or the fault journal is unavailable. Do not retry work indefinitely.
+                    failures += 1
+                    self._errors += 1
+                    _LOG.error("workflow storage failure count=%d error=%s", failures, type(exc).__name__)
+                    if failures > len(_FAULT_DELAYS):
+                        _LOG.critical("workflow suspended until service restart")
+                        return
+                    await sleep(_FAULT_DELAYS[failures - 1])
+                    continue
+                failures = 0
+                if not processed:
+                    await sleep(_IDLE_INTERVAL)
+        finally:
+            with CancelScope(shield=True):
+                try:
+                    await to_thread.run_sync(self._heartbeat, "STOPPED")
+                except Exception as exc:
+                    _LOG.error("workflow stop heartbeat failed error=%s", type(exc).__name__)
+
+    def _heartbeat(self, status: str) -> None:
+        now = self._clock()
+        self.store.heartbeat(self.access.client_id, now, status, self._progress, self._errors)
+        self._heartbeat_due = now + 5.0
+
+    def _poll(self) -> bool:
+        if self._clock() >= self._heartbeat_due:
+            self._heartbeat("RUNNING")
+        worked = self.run_once()
+        if worked:
+            self._heartbeat("RUNNING")
+        return worked
+
+    def run_once(self) -> bool:
+        """Process one due step under the serving lease, without waiting for the next step."""
+        with self._worker_lock:
+            row = self.store.due_row(self.access.client_id, self._clock(), deliver=self._result_client is not None)
+            if row is None:
+                return False
+            try:
+                state = read_state(row)
+                if state.outcome is not None:
+                    self._deliver(state, state.outcome)
+                elif state.verification_deadline is not None:
+                    self._verify(state, state.verification_deadline)
+                else:
+                    self._submit(state)
+            except Exception as exc:
+                self._record_fault(row["request_id"], exc)
+            else:
+                self._errors = 0
+                self._progress = self._clock()
+            return True
+
+    def _record_fault(self, request_id: str, exc: Exception) -> None:
+        self._errors += 1
+        transient = isinstance(exc, (sqlite3.OperationalError, TimeoutError, ConnectionError))
+        status = self.store.fault(
+            self.access.client_id, request_id, self._clock(), type(exc).__name__,
+            _FAULT_DELAYS, transient=transient,
+        )
+        _LOG.error("workflow task error request=%r status=%s error=%s", request_id, status, type(exc).__name__)
+        if self._errors == 3:
+            _LOG.critical("workflow consecutive task errors count=%d", self._errors)
+
+    def _submit(self, state: TaskState) -> None:
+        result = self.service.update_price(self.access, **asdict(state.task), dry_run=False)
+        status = _status(result)
+        if status in _AWAITING_VERIFICATION or status == "SUBMITTING":
+            now = self._clock()
+            deadline = now + self._policy.verification_timeout
+            observed_at = result["data"].get("observed_at")
+            self.store.save(replace(
+                state, verification_deadline=deadline,
+                precheck_observed_at=observed_at if isinstance(observed_at, str) else None,
+                next_attempt_at=min(now + self._policy.verification_delay(0), deadline),
+            ))
+            return
+        if status in _FINAL:
+            self._finish(state, result, status)
+            return
+
+        in_progress = status == "PRECHECK" and not result["retryable"]
+        retry_delays = self._policy.submission_retry_delays
+        if in_progress or result["retryable"]:
+            if state.submission_attempts < len(retry_delays):
+                self.store.save(replace(
+                    state, submission_attempts=state.submission_attempts + 1,
+                    next_attempt_at=self._clock() + retry_delays[state.submission_attempts],
+                ))
+                return
+            if in_progress:
+                self._finish(state, {
+                    **result, "code": "PRICE_UPDATE_UNKNOWN", "message": "并发调价仍在处理，结果待核实",
+                }, "UNKNOWN")
+            else:
+                self._finish(state, result, "FAILED")
+            return
+        self._finish(state, result, "REJECTED")
+
+    def _verify(self, state: TaskState, deadline: float) -> None:
+        task = state.task
+        record = self.service.store.get(self.access.client_id, task.request_id)
+        if record is None:
+            missing = {
+                "ok": False, "code": "REQUEST_NOT_FOUND", "message": "没有找到原调价执行记录",
+                "retryable": False, "data": {},
+            }
+            self._finish(state, missing, "UNKNOWN")
+            return
+        state = self._with_observation(state, record.result)
+        if record.status in _FINAL:
+            self._finish(state, record.result, record.status)
+            return
+        if self._verification_exhausted(state, deadline):
+            self._verification_timeout(state, record.result)
+            return
+        if record.status == "SUBMITTING":
+            self.store.save(replace(state, next_attempt_at=min(self._clock() + _IDLE_INTERVAL, deadline)))
+            return
+
+        # Reserve the attempt before the read so a crash cannot reset the persisted budget.
+        state = replace(state, verification_attempts=state.verification_attempts + 1)
+        self.store.save(state)
+        result = self.service.get_price(
+            self.access, shop=task.shop, seller_sku=task.seller_sku,
+            marketplace=task.marketplace, request_id=task.request_id,
+        )
+        state = self._with_observation(state, result)
+        status = _status(result)
+        if status in _FINAL:
+            self._finish(state, result, status)
+        elif not result["ok"] and not result["retryable"]:
+            self._finish(state, result, "UNKNOWN", fallback_data=record.result["data"])
+        elif self._verification_exhausted(state, deadline):
+            self._verification_timeout(state, result)
+        else:
+            delay = self._policy.verification_delay(state.verification_attempts)
+            self.store.save(replace(state, next_attempt_at=min(self._clock() + delay, deadline)))
+
+    def _verification_exhausted(self, state: TaskState, deadline: float) -> bool:
+        return state.verification_attempts >= self._policy.verification_attempts or self._clock() >= deadline
+
+    def _verification_timeout(self, state: TaskState, result: ToolResult) -> None:
+        self._finish(state, {
+            **result, "code": "PRICE_VERIFICATION_TIMEOUT", "message": "达到回查上限，调价结果待核实",
+        }, "UNKNOWN")
+
+    @staticmethod
+    def _with_observation(state: TaskState, result: ToolResult) -> TaskState:
+        data = result["data"]
+        if data.get("observed_at") != state.precheck_observed_at:
+            observation = _observation(data)
+            if observation is not None:
+                return replace(state, observation=observation)
+        return state
+
+    def _finish(
+        self, state: TaskState, result: ToolResult, status: str, *, fallback_data: dict[str, object] | None = None,
+    ) -> None:
+        data = {**(fallback_data or {}), **result["data"]}
+        task = state.task
+        observation = state.observation
+        if status in {"CONFIRMED", "NO_CHANGE"} or (status == "REJECTED" and data.get("amazon_submission_id")):
+            observation = _observation(data) or observation
+        outcome = {
+            "request_id": task.request_id,
+            "shop": data.get("shop", task.shop),
+            "seller_sku": data.get("seller_sku", task.seller_sku),
+            "marketplace": data.get("marketplace", task.marketplace),
+            "old_price": data.get("old_price"),
+            "target_price": data.get("new_price", task.new_price),
+            "currency": data.get("currency"),
+            "actual_price": None,
+            "actual_currency": None,
+            "checked_at": None,
+            "amazon_submission_id": data.get("amazon_submission_id"),
+            "status": status,
+            "code": result["code"],
+            "message": result["message"],
+            **(observation or {}),
+        }
+        if status == "REJECTED":
+            submission = data.get("amazon_submission_id")
+            reasons = []
+            for issue in data.get("issues" if submission else "submission_issues", []):
+                if submission:
+                    if not is_price_rejection(issue, submission):
+                        continue
+                elif issue.get("severity") not in (None, "ERROR"):
+                    continue
+                reason = {key: issue[key] for key in ("code", "message") if issue.get(key)}
+                if reason:
+                    reasons.append(reason)
+            if reasons:
+                outcome["rejection_reasons"] = reasons
+        # Persist the final result and pending delivery in the same transaction.
+        enabled = self._result_client is not None
+        finished = replace(
+            state, observation=observation, outcome=outcome, delivery_status="PENDING" if enabled else "DISABLED",
+            next_attempt_at=self._clock() if enabled else None,
+        )
+        exhausted = result if status == "FAILED" and result["retryable"] else None
+        if not self.store.save(finished, exhausted=exhausted, event=(self._clock(), "OUTCOME", status, None)):
+            # A concurrent MCP claim won. Read its receipt on the next step instead of publishing a stale failure.
+            self.store.save(replace(state, next_attempt_at=self._clock() + _IDLE_INTERVAL))
+
+    def _deliver(self, state: TaskState, outcome: dict[str, object]) -> None:
+        if self._result_client is None or state.delivery_status not in {"PENDING", "RESEND_PENDING"}:
+            raise ValueError("Invalid pending delivery")
+        manual = state.delivery_status == "RESEND_PENDING"
+        attempt = self._result_client.send(outcome)
+        delays = self._policy.delivery_retry_delays
+        next_attempt = None
+        if attempt.delivered:
+            delivery_status = "DELIVERED"
+        elif not manual and attempt.retryable and state.delivery_attempts < len(delays):
+            delivery_status = "PENDING"
+            next_attempt = self._clock() + delays[state.delivery_attempts]
+        else:
+            delivery_status = "FAILED"
+        self.store.save(replace(
+            state, next_attempt_at=next_attempt, delivery_status=delivery_status,
+            delivery_attempts=state.delivery_attempts + 1, delivery_http_status=attempt.http_status,
+        ), event=(self._clock(), "RESEND" if manual else "DELIVERY", delivery_status, attempt.error))
+        if delivery_status == "FAILED":
+            _LOG.error("result delivery failed request=%r reason=%s", state.task.request_id, attempt.error)

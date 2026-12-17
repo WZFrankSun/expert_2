@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 from hmac import compare_digest
 
+from anyio import create_task_group
 from mcp import types
 from mcp.server import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -12,10 +13,13 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from .service import PricingService
+from integrations.result_http import ResultHttpClient
+from integrations.sp_http import SpHttpClient
+from pricing.service import PricingService
+from pricing.store import ExecutionStore
+from pricing.workflow import PricingWorkflow
+
 from .settings import Settings
-from .sp_http import SpHttpClient
-from .store import ExecutionStore
 from .tools import call_pricing_tool, tool_definitions
 
 
@@ -36,12 +40,24 @@ class _McpEndpoint:
         await self._sessions.handle_request(scope, receive, send)
 
 
-def build_app(settings: Settings, service: PricingService | None = None) -> Starlette:
+def build_app(
+    settings: Settings, service: PricingService | None = None, *, workflow: PricingWorkflow | None = None,
+) -> Starlette:
+    if workflow is not None:
+        if service is not None and service is not workflow.service:
+            raise ValueError("The MCP tools and workflow must share the same PricingService")
+        service = workflow.service
     if service is None:
         service = PricingService(
             SpHttpClient(settings.sp_base_url, settings.sp_api_key),
             ExecutionStore(settings.db_path),
         )
+    if workflow is None and settings.workflow_policy is not None:
+        client = ResultHttpClient(
+            settings.callback_url, token=settings.callback_token,
+            success_code=settings.callback_success_code, retry_codes=settings.callback_retry_codes,
+        ) if settings.callback_url else None
+        workflow = PricingWorkflow(service, settings.access, client, policy=settings.workflow_policy)
     mcp = Server("amazon-clearance-pricing")
 
     @mcp.list_tools()
@@ -67,9 +83,15 @@ def build_app(settings: Settings, service: PricingService | None = None) -> Star
     async def lifespan(_: Starlette):
         with service.store.serving():
             service.store.recover_on_start()
-            async with sessions.run():
-                yield
+            async with sessions.run(), create_task_group() as workers:
+                if workflow is not None:
+                    workers.start_soon(workflow.run)
+                try:
+                    yield
+                finally:
+                    workers.cancel_scope.cancel()
 
-    app = Starlette(routes=[Route("/mcp", _McpEndpoint(sessions, settings.client_token))], lifespan=lifespan)
+    routes = [Route("/mcp", _McpEndpoint(sessions, settings.client_token))] if settings.mcp_enabled else []
+    app = Starlette(routes=routes, lifespan=lifespan)
     app.router.redirect_slashes = False
     return app

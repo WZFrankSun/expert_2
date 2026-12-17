@@ -2,8 +2,8 @@ import unittest
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from mcp_server.contract import resolve_target
-from mcp_server.listing import listing_data, parse_listing
+from pricing.contract import resolve_target
+from pricing.listing import listing_data, parse_listing
 
 
 class ListingTests(unittest.TestCase):

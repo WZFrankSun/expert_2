@@ -7,9 +7,9 @@ from unittest.mock import Mock
 from starlette.testclient import TestClient
 
 from mcp_server.server import build_app
-from mcp_server.service import PricingService
 from mcp_server.settings import load_settings
-from mcp_server.store import ExecutionStore
+from pricing.service import PricingService
+from pricing.store import ExecutionStore
 from test_update import quote
 
 
@@ -40,6 +40,35 @@ class ListenerSettingsTests(unittest.TestCase):
         self.assertEqual((settings.bind_host, settings.port), ("127.0.0.1", 8012))
         self.assertIn("127.0.0.1:8012", settings.allowed_hosts)
         self.assertIn("http://127.0.0.1:8012", settings.allowed_origins)
+
+    def test_optional_worker_flags_and_policy(self):
+        default = load_settings(self.environ)
+        self.assertTrue(default.mcp_enabled)
+        self.assertIsNone(default.workflow_policy)
+        env = self.environ | {
+            "MCP_ENABLED": "false", "WORKFLOW_ENABLED": "true", "MCP_READ_ENABLED": "true",
+            "MCP_WRITE_ENABLED": "true", "MCP_ALLOWED_SHOPS": "H4-A1", "MCP_ALLOWED_MARKETPLACES": "FR",
+            "PRECHECK_RETRY_DELAYS": "1, 4", "VERIFY_DELAYS": "1,2", "VERIFY_MAX_ATTEMPTS": "4",
+            "VERIFY_TIMEOUT_SECONDS": "25", "RESULT_RETRY_DELAYS": "0.5",
+        }
+        del env["MCP_CLIENT_TOKEN"]
+        settings = load_settings(env)
+        self.assertIsNone(settings.callback_url)
+        policy = settings.workflow_policy
+        self.assertEqual(policy.submission_retry_delays, (1, 4))
+        self.assertEqual(policy.verification_delays, (1, 2))
+        self.assertEqual(policy.verification_attempts, 4)
+        self.assertEqual(policy.verification_timeout, 25)
+        self.assertEqual(policy.delivery_retry_delays, (0.5,))
+        for key, value in (
+            ("KAFKA_ENABLED", "true"), ("MCP_READ_ENABLED", "false"), ("RESULT_CALLBACK_ENABLED", "true"),
+            ("VERIFY_TIMEOUT_SECONDS", "nan"), ("VERIFY_MAX_ATTEMPTS", "0"), ("VERIFY_DELAYS", "1,,2"),
+            ("RESULT_RETRY_DELAYS", "-1"), ("WORKFLOW_ENABLED", "false"),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                load_settings(env | {key: value})
+        with self.assertRaises(ValueError):
+            load_settings(self.environ | {"RESULT_CALLBACK_ENABLED": "true"})
 
     def test_environment_can_override_bind_address_and_port(self):
         settings = load_settings(self.environ | {"MCP_BIND_HOST": "::1", "MCP_PORT": "8020"})

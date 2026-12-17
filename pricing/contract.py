@@ -1,5 +1,8 @@
+import hashlib
+import json
 import re
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
+from decimal import Decimal
 from typing import TypedDict
 
 from config import MARKETPLACES, SHOPS
@@ -69,3 +72,28 @@ def normalize_issues(value: object, secret: str | None = None) -> tuple[dict[str
             issue["attributeNames"] = [safe_text(name) for name in attributes if isinstance(name, str)]
         issues.append(issue)
     return tuple(issues)
+
+
+def parse_amount(raw: str) -> Decimal:
+    if not isinstance(raw, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
+        raise ValueError("金额应为正的十进制字符串")
+    amount = Decimal(raw)
+    if amount <= 0:
+        raise ValueError("金额必须大于零")
+    return amount
+
+
+def format_money(amount: Decimal) -> str:
+    text = format(amount, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def request_fingerprint(
+    target: Target, approval_id: str, operator_id: str, price: Decimal,
+    expected: Decimal | None, reason: str | None,
+) -> str:
+    # Preserve the existing executions fingerprint format for stored requests.
+    return hashlib.sha256(json.dumps((
+        astuple(target), approval_id, operator_id, format_money(price),
+        format_money(expected) if expected is not None else None, reason,
+    ), ensure_ascii=False).encode()).hexdigest()

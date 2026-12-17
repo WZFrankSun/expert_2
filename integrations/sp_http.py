@@ -5,7 +5,7 @@ from urllib.parse import quote
 
 import requests
 
-from .contract import Target, normalize_issues
+from pricing.contract import Target, normalize_issues
 
 
 class UpstreamError(Exception):

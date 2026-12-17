@@ -3,7 +3,7 @@ import json
 from jsonschema import Draft202012Validator
 from mcp import types
 
-from .service import ClientAccess, PricingService, tool_result
+from pricing.service import ClientAccess, PricingService, tool_result
 
 
 _QUERY = "get_amazon_listing_price"

@@ -1,4 +1,4 @@
-from mcp_server.sp_http import UpstreamError
+from integrations.sp_http import UpstreamError
 from test_update import PricingCase, quote
 
 
