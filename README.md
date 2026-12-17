@@ -99,6 +99,8 @@ uv run --no-sync python -m mcp_server
 {"shop":"H4-A1","seller_sku":"DEMO-SKU-001","marketplace":"GB","request_id":"REQ-DEMO-001","approval_id":"APR-DEMO-001","operator_id":"OP-DEMO-001","new_price":"42.99","dry_run":true}
 ```
 
+平台为每条调价任务生成唯一的 `request_id`。同一 SQLite 库内，正式改价和异步入队在写事务中共同检查编号归属。另一调用方使用相同编号会被拒绝。原调用方重投须保持业务参数一致，回查、回传和补发沿用原编号。试运行不占用编号。历史跨调用方重号需人工核对，系统不会自动合并或删除记录。
+
 查看 `structuredContent.code` 和 `data.execution_status`。`VALIDATED` 表示试运行通过。正式提交后遇到 `SUBMITTED`、`UNKNOWN` 或调用超时，用查询工具传入原店铺、SKU、站点及原 `request_id`，按约定间隔有限回查。`CONFIRMED`、`NO_CHANGE`、`REJECTED`、`FAILED` 可结束跟踪。达到上限仍未确认时保留原编号，转人工核对。
 
 局域网联调先按对方可访问的主机地址和端口配置读权限。确认测试标的、目标价和真实改价授权后再开启写权限。联调结束后关闭临时入口，正式部署使用 HTTPS。

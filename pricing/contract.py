@@ -1,7 +1,7 @@
 import hashlib
 import json
 import re
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, replace
 from decimal import Decimal
 from typing import TypedDict
 
@@ -97,3 +97,26 @@ def request_fingerprint(
         astuple(target), approval_id, operator_id, format_money(price),
         format_money(expected) if expected is not None else None, reason,
     ), ensure_ascii=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True, kw_only=True)
+class PricingTask:
+    request_id: str
+    shop: str
+    seller_sku: str
+    marketplace: str
+    approval_id: str
+    operator_id: str
+    new_price: str
+    expected_current_price: str | None = None
+    reason: str | None = None
+
+    def normalized(self) -> tuple["PricingTask", Target, str]:
+        target = resolve_target(self.shop, self.seller_sku, self.marketplace)
+        price = parse_amount(self.new_price)
+        expected = parse_amount(self.expected_current_price) if self.expected_current_price is not None else None
+        task = replace(
+            self, marketplace=target.marketplace, new_price=format_money(price),
+            expected_current_price=format_money(expected) if expected is not None else None,
+        )
+        return task, target, request_fingerprint(target, self.approval_id, self.operator_id, price, expected, self.reason)

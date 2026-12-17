@@ -59,6 +59,98 @@ class WorkflowCase(unittest.TestCase):
 
 
 class WorkflowTests(WorkflowCase):
+    def test_conflicting_entries_race_for_same_request(self):
+        barrier = Barrier(2)
+
+        def enqueue():
+            barrier.wait(timeout=5)
+            try:
+                self.workflow.enqueue(self.task)
+            except ValueError as error:
+                self.assertIn("已用于其他", str(error))
+                return False
+            return True
+
+        with ThreadPoolExecutor(1) as pool:
+            queued = pool.submit(enqueue)
+            barrier.wait(timeout=5)
+            other = replace(self.task, new_price="39.99")
+            result = self.pricing.update_price(self.access, **asdict(other), dry_run=False)
+            if queued.result():
+                self.assertEqual(result["code"], "REQUEST_ID_CONFLICT")
+                self.assertIsNone(self.run_step().outcome)
+                expected = self.task.new_price
+            else:
+                self.assertEqual(result["code"], "PRICE_UPDATE_SUBMITTED")
+                self.assertIsNone(self.workflow.get(self.task.request_id))
+                expected = other.new_price
+        self.upstream.modify_price.assert_called_once()
+        self.assertEqual(str(self.upstream.modify_price.call_args.args[1]), expected)
+
+    def test_queue_rejects_conflicting_mcp_before_precheck(self):
+        self.workflow.enqueue(self.task)
+        self.restart()
+        for change in ({"new_price": "39.99"}, {"approval_id": "different"}, {"seller_sku": "other"}):
+            result = self.pricing.update_price(self.access, **asdict(replace(self.task, **change)), dry_run=False)
+            self.assertEqual(result["code"], "REQUEST_ID_CONFLICT")
+        self.upstream.get_item.assert_not_called()
+        self.upstream.modify_price.assert_not_called()
+        self.assertIsNone(self.run_step().outcome)
+        self.upstream.get_item.return_value = quote("42.99")
+        self.run_step(2)
+        self.assertEqual(self.run_step().delivery_status, "DELIVERED")
+        self.upstream.modify_price.assert_called_once()
+        self.assertEqual(str(self.upstream.modify_price.call_args.args[1]), "42.99")
+        self.receiver.post.assert_called_once()
+        self.assertEqual(self.receiver.post.call_args.kwargs["json"]["status"], "CONFIRMED")
+
+    def test_mcp_rejects_conflicting_enqueue_before_callback(self):
+        self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
+        self.restart()
+        with self.assertRaisesRegex(ValueError, "已用于其他"):
+            self.workflow.enqueue(replace(self.task, new_price="39.99"))
+        self.assertIsNone(self.workflow.get(self.task.request_id))
+        self.assertFalse(self.workflow.run_once())
+        self.receiver.post.assert_not_called()
+        self.workflow.enqueue(replace(self.task, new_price="042.990"))
+        self.assertIsNone(self.run_step().outcome)
+        self.upstream.modify_price.assert_called_once()
+
+    def test_request_owner_across_entries(self):
+        other = replace(self.access, client_id="other")
+        self.workflow.enqueue(self.task)
+        self.restart()
+        result = self.pricing.update_price(other, **asdict(self.task), dry_run=False)
+        self.assertEqual(result["code"], "REQUEST_ID_CONFLICT")
+        self.upstream.get_item.assert_not_called()
+        with self.assertRaises(ValueError):
+            PricingWorkflow(self.pricing, other).enqueue(self.task)
+        self.run_step()
+        self.upstream.modify_price.assert_called_once()
+
+    def test_execution_reserves_id_before_queue(self):
+        self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
+        other = replace(self.access, client_id="other")
+        with self.assertRaises(ValueError):
+            PricingWorkflow(self.pricing, other).enqueue(self.task)
+        self.workflow.enqueue(self.task)
+        self.run_step()
+        self.upstream.modify_price.assert_called_once()
+
+    def test_concurrent_request_owners(self):
+        barrier = Barrier(2)
+        def enqueue(client):
+            flow = PricingWorkflow(self.pricing, replace(self.access, client_id=client))
+            barrier.wait(timeout=5)
+            try:
+                flow.enqueue(self.task)
+            except ValueError:
+                return False
+            return True
+
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sum(pool.map(enqueue, ["a", "b"])), 1)
+
     def _concurrent_replay(self):
         barrier = Barrier(12)
 

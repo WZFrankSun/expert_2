@@ -6,34 +6,11 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import time
 
-from .contract import Target, ToolResult, format_money, parse_amount, request_fingerprint, resolve_target
-from .store import ExecutionStore
+from .contract import PricingTask, ToolResult
+from .store import ExecutionStore, request_conflict
 
 
 _FINAL_RESULTS = {"CONFIRMED", "NO_CHANGE", "FAILED", "REJECTED"}
-
-
-@dataclass(frozen=True, kw_only=True)
-class PricingTask:
-    request_id: str
-    shop: str
-    seller_sku: str
-    marketplace: str
-    approval_id: str
-    operator_id: str
-    new_price: str
-    expected_current_price: str | None = None
-    reason: str | None = None
-
-    def normalized(self) -> tuple["PricingTask", Target, str]:
-        target = resolve_target(self.shop, self.seller_sku, self.marketplace)
-        price = parse_amount(self.new_price)
-        expected = parse_amount(self.expected_current_price) if self.expected_current_price is not None else None
-        task = replace(
-            self, marketplace=target.marketplace, new_price=format_money(price),
-            expected_current_price=format_money(expected) if expected is not None else None,
-        )
-        return task, target, request_fingerprint(target, self.approval_id, self.operator_id, price, expected, self.reason)
 
 
 @dataclass(frozen=True)
@@ -91,6 +68,7 @@ class WorkflowStore:
                     delivery_http_status INTEGER,
                     PRIMARY KEY (client_id, request_id)
                 );
+                CREATE INDEX IF NOT EXISTS pricing_tasks_request_id ON pricing_tasks (request_id);
                 CREATE INDEX IF NOT EXISTS due_pricing_tasks
                     ON pricing_tasks (client_id, next_attempt_at) WHERE next_attempt_at IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS workflow_events (
@@ -229,6 +207,9 @@ class WorkflowStore:
         task, _, fingerprint = task.normalized()
         payload = json.dumps(asdict(task), ensure_ascii=False)
         with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if request_conflict(db, client_id, task.request_id, fingerprint):
+                raise ValueError("请求编号已用于其他调用方或调价任务参数")
             inserted = db.execute("""
                 INSERT INTO pricing_tasks (client_id, request_id, task, next_attempt_at) VALUES (?, ?, ?, ?)
                 ON CONFLICT (client_id, request_id) DO NOTHING
@@ -238,11 +219,7 @@ class WorkflowStore:
             row = self.find(db, client_id, task.request_id)
             if row is None:
                 raise RuntimeError("调价任务未写入持久存储")
-            state = read_state(row)
-            _, _, stored_fingerprint = state.task.normalized()
-            if stored_fingerprint != fingerprint:
-                raise ValueError("请求编号已用于其他调价任务参数")
-            return state
+            return read_state(row)
 
     def due_row(self, client_id: str, now: float, *, deliver: bool = True) -> sqlite3.Row | None:
         with closing(self.connect()) as db:

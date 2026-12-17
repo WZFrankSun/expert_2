@@ -5,7 +5,7 @@ from dataclasses import astuple, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .contract import Target, ToolResult
+from .contract import PricingTask, Target, ToolResult
 
 
 _ACTIVE = {"PRECHECK", "SUBMITTING", "SUBMITTED", "UNKNOWN"}
@@ -37,6 +37,29 @@ def _record(row: sqlite3.Row) -> ExecutionRecord:
     )
 
 
+def request_conflict(db: sqlite3.Connection, client_id: str, request_id: str, fingerprint: str) -> bool:
+    """Compare both entries under the writer lock, even before the first precheck."""
+    for table, field in (("executions", "fingerprint"), ("pricing_tasks", "task")):
+        # Standalone stores may not have initialized the other table.
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            continue
+        rows = db.execute(f"SELECT client_id, {field} FROM {table} WHERE request_id = ?", (request_id,))
+        for owner, value in rows:
+            if owner != client_id:
+                return True
+            if table == "pricing_tasks":
+                try:
+                    task = PricingTask(**json.loads(value))
+                    _, _, value = task.normalized()
+                except (TypeError, ValueError, RecursionError):
+                    return True
+                if task.request_id != request_id:
+                    return True
+            if value != fingerprint:
+                return True
+    return False
+
+
 class ExecutionStore:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -51,6 +74,7 @@ class ExecutionStore:
                     retry_precheck INTEGER NOT NULL, updated_at TEXT NOT NULL,
                     PRIMARY KEY (client_id, request_id)
                 );
+                CREATE INDEX IF NOT EXISTS executions_request_id ON executions (request_id);
                 CREATE UNIQUE INDEX IF NOT EXISTS active_target
                     ON executions (shop_code, seller_sku, marketplace_id) WHERE occupied = 1;
                 CREATE TABLE IF NOT EXISTS execution_events (
@@ -102,11 +126,11 @@ class ExecutionStore:
         payload = json.dumps(initial, ensure_ascii=False)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if request_conflict(db, client_id, request_id, fingerprint):
+                return Claim("conflict")
             row = self._find(db, client_id, request_id)
             if row is not None:
                 record = _record(row)
-                if record.fingerprint != fingerprint:
-                    return Claim("conflict")
                 if not record.retry_precheck:
                     return Claim("replay", record)
                 # Older workers could publish FAILED while leaving a retryable PRECHECK.
@@ -148,6 +172,8 @@ class ExecutionStore:
         db: sqlite3.Connection, client_id: str, request_id: str, fingerprint: str, target: Target, result: ToolResult,
     ) -> bool:
         """Close only an unclaimed retry, in the same transaction as the workflow outcome."""
+        if request_conflict(db, client_id, request_id, fingerprint):
+            return False
         when = datetime.now(UTC).isoformat()
         failure = {**result, "retryable": False, "data": {**result["data"], "execution_status": "FAILED"}}
         payload = json.dumps(failure, ensure_ascii=False)
