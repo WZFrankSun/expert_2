@@ -146,9 +146,40 @@ class OperationsTests(WorkflowCase):
             self.admin(allowed_shops=frozenset()).recheck(self.task.request_id, "alice")
         self.upstream.get_item.assert_not_called()
 
-    def test_persistent_store_failure_stops_worker_without_killing_lifespan(self):
+    def test_worker_recovers_after_database_read_only_without_restart(self):
+        self.workflow.enqueue(self.task)
+        self.run_step()
+        self.upstream.get_item.return_value = quote("42.99")
+        delays = []
+        connect = self.workflow.store.connect
+
+        def temporary_outage():
+            db = connect()
+            if len(delays) < 4:
+                db.execute("PRAGMA query_only=ON")
+            return db
+
+        async def exercise():
+            async def advance(delay):
+                delays.append(delay)
+                self.now += delay
+                if delay == 0.25 or len(delays) > 5:
+                    group.cancel_scope.cancel()
+                await anyio.lowlevel.checkpoint()
+
+            async with anyio.create_task_group() as group:
+                with patch("pricing.workflow.sleep", advance):
+                    await self.workflow.run()
+
+        with patch.object(self.workflow.store, "connect", temporary_outage):
+            anyio.run(exercise)
+        self.assertEqual(delays[:4], [2, 5, 10, 30])
+        self.assertEqual(self.workflow.get(self.task.request_id).delivery_status, "DELIVERED")
+        self.upstream.modify_price.assert_called_once()
+
+    def test_unrecoverable_store_failure_stops_worker_without_killing_lifespan(self):
         wait = AsyncMock()
-        with patch.object(self.workflow.store, "due_row", side_effect=sqlite3.OperationalError("locked")), \
+        with patch.object(self.workflow.store, "due_row", side_effect=sqlite3.DatabaseError("corrupt")), \
                 patch("pricing.workflow.sleep", wait), self.assertLogs("pricing.workflow", level="CRITICAL"):
             anyio.run(self.workflow.run)
         self.assertEqual([call.args[0] for call in wait.await_args_list], [2, 5, 10])
@@ -156,6 +187,23 @@ class OperationsTests(WorkflowCase):
         self.assertFalse(health["healthy"])
         self.assertEqual(health["status"], "STOPPED")
         self.assertEqual(health["consecutive_errors"], 4)
+
+    def test_manual_resend_write_failure_recovers_without_resending_again(self):
+        self.workflow.enqueue(self.task)
+        self.run_step()
+        self.upstream.get_item.return_value = quote("42.99")
+        original = self.run_step(2).outcome
+        self.receiver.post.return_value = response(401)
+        self.run_step()
+        self.admin().resend(self.task.request_id, "operator-2")
+        self.receiver.post.return_value = response(204)
+        with patch.object(self.workflow.store, "save", side_effect=sqlite3.OperationalError()):
+            for delay in (0, 2, 5, 10):
+                self.run_step(delay)
+        self.assertEqual(self.run_step(60).delivery_status, "DELIVERED")
+        self.assertEqual([c.kwargs["json"] for c in self.receiver.post.call_args_list], [original, original])
+        self.assertEqual(self.admin().tasks("isolated"), [])
+        self.upstream.modify_price.assert_called_once()
 
     def test_missing_resend_payload_is_isolated_and_never_treated_as_new_task(self):
         self.workflow.enqueue(self.task)

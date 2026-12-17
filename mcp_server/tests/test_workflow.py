@@ -6,7 +6,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from unittest.mock import Mock, patch
 
 import requests
@@ -59,6 +59,276 @@ class WorkflowCase(unittest.TestCase):
 
 
 class WorkflowTests(WorkflowCase):
+    def _concurrent_replay(self):
+        barrier = Barrier(12)
+
+        def replay(index):
+            barrier.wait(timeout=5)
+            if index % 2:
+                self.workflow.enqueue(self.task)
+            else:
+                self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
+
+        with ThreadPoolExecutor(12) as pool:
+            list(pool.map(replay, range(12)))
+
+    def test_double_precheck_write_failure_then_concurrent_replay(self):
+        self.workflow.enqueue(self.task)
+        with patch.object(self.pricing.store, "put_result", side_effect=sqlite3.OperationalError()) as writes:
+            self.run_step()
+        self.assertEqual(writes.call_count, 2)
+        self.upstream.modify_price.assert_not_called()
+        self._concurrent_replay()
+        self.run_step(2)
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertEqual(self.run_step(2).outcome["status"], "CONFIRMED")
+        self.upstream.modify_price.assert_called_once()
+
+    def test_exception_after_post_and_failed_unknown_write_resumes_readback(self):
+        self.workflow.enqueue(self.task)
+        self.upstream.modify_price.side_effect = RuntimeError("decoder failed")
+        with self._fail_transition("UNKNOWN"):
+            self.run_step()
+        self.upstream.get_item.return_value = quote("42.99")
+        self.run_step(2)
+        self.assertEqual(self.run_step(2).outcome["status"], "CONFIRMED")
+        self.upstream.modify_price.assert_called_once()
+
+    def test_terminal_execution_recovers_after_outcome_write_failures(self):
+        self.workflow.enqueue(self.task)
+        self.run_step()
+        self.upstream.get_item.return_value = quote("42.99")
+        save = self.workflow.store.save
+
+        def fail_outcome(state, **kwargs):
+            if state.outcome:
+                raise sqlite3.OperationalError("outcome unavailable")
+            return save(state, **kwargs)
+
+        with patch.object(self.workflow.store, "save", fail_outcome):
+            for delay in (2, 2, 5, 10):
+                state = self.run_step(delay)
+        self.assertIsNone(state.next_attempt_at)
+        self.restart()
+        self._concurrent_replay()
+        self.assertEqual(self.run_step().outcome["status"], "CONFIRMED")
+        self.assertEqual(self.run_step().delivery_status, "DELIVERED")
+        self.assertEqual(self.upstream.get_item.call_count, 2)
+        self.upstream.modify_price.assert_called_once()
+
+    def test_mcp_confirmed_isolated_receipt_recovers_without_restart(self):
+        self._isolate_receipt()
+        self._concurrent_replay()
+        self.upstream.get_item.return_value = quote("42.99")
+        self.pricing.get_price(self.access, shop=self.task.shop, seller_sku=self.task.seller_sku,
+                               marketplace=self.task.marketplace, request_id=self.task.request_id)
+        self.assertEqual(self.run_step(60).outcome["status"], "CONFIRMED")
+        self.assertEqual(self.run_step().delivery_status, "DELIVERED")
+        self.assertEqual(self.upstream.get_item.call_count, 2)
+        self.upstream.modify_price.assert_called_once()
+
+    def test_isolated_final_results_reuse_receipts_without_another_listing_call(self):
+        for status, response_body in (
+            ("NO_CHANGE", None),
+            ("REJECTED", {"status": "INVALID"}),
+            ("FAILED", UpstreamError("unauthorized", http_status=401, known_not_submitted=True)),
+        ):
+            with self.subTest(status=status):
+                self.task = replace(self.task, request_id=status)
+                self.upstream.get_item.return_value = quote("42.99" if status == "NO_CHANGE" else "49.99")
+                self.upstream.modify_price.side_effect = [response_body]
+                self.workflow.enqueue(self.task)
+                with patch.object(self.workflow.store, "save", side_effect=sqlite3.OperationalError()):
+                    for delay in (0, 2, 5, 10):
+                        self.run_step(delay)
+                self.restart()
+                self.assertEqual(self.run_step().outcome["status"], status)
+                self.assertEqual(self.run_step().delivery_status, "DELIVERED")
+        self.assertEqual(self.upstream.get_item.call_count, 3)
+        self.assertEqual(self.upstream.modify_price.call_count, 2)
+
+    def test_receipt_write_outage_recovers_in_same_process(self):
+        self._isolate_receipt()
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertIsNone(self.run_step(60).outcome)
+        self.assertEqual(self.run_step(2).outcome["status"], "CONFIRMED")
+        self.assertEqual(self.run_step().delivery_status, "DELIVERED")
+        self.upstream.modify_price.assert_called_once()
+
+    def test_recovered_task_gets_fresh_fault_budget(self):
+        self._isolate_receipt()
+        self.restart()
+        with patch.object(self.workflow.store, "save", side_effect=sqlite3.OperationalError()):
+            for delay, expected in ((0, 2), (2, 5), (5, 10)):
+                self.assertEqual(self.run_step(delay).next_attempt_at, self.now + expected)
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertEqual(self.run_step(10).outcome["status"], "CONFIRMED")
+        self.upstream.modify_price.assert_called_once()
+
+    def test_successful_step_resets_consecutive_storage_errors(self):
+        self.workflow.enqueue(self.task)
+        with patch.object(self.workflow.store, "save", side_effect=sqlite3.OperationalError()):
+            self.run_step()
+        self.run_step(2)
+        with patch.object(self.workflow.store, "save", side_effect=sqlite3.OperationalError()):
+            self.assertEqual(self.run_step(2).next_attempt_at, self.now + 2)
+        self.upstream.modify_price.assert_called_once()
+
+    def test_delivery_write_outage_restarts_only_original_callback(self):
+        self.workflow.enqueue(self.task)
+        self.run_step()
+        self.upstream.get_item.return_value = quote("42.99")
+        original = self.run_step(2).outcome
+        with patch.object(self.workflow.store, "save", side_effect=sqlite3.OperationalError()):
+            for delay in (0, 2, 5, 10):
+                state = self.run_step(delay)
+        self.assertIsNone(state.next_attempt_at)
+        self.receiver.post.assert_called_once()
+        self.restart()
+        self._concurrent_replay()
+        self.assertEqual(self.run_step().delivery_status, "DELIVERED")
+        self.assertEqual([c.kwargs["json"] for c in self.receiver.post.call_args_list], [original, original])
+        self.assertEqual(self.upstream.get_item.call_count, 2)
+        self.upstream.modify_price.assert_called_once()
+
+    def _fail_transition(self, status):
+        save = self.pricing.store.put_result
+
+        def fail(*args, **kwargs):
+            if args[3] == status:
+                raise sqlite3.OperationalError("simulated write failure")
+            return save(*args, **kwargs)
+
+        return patch.object(self.pricing.store, "put_result", fail)
+
+    def _assert_restart_verifies_once(self):
+        self.now += 120
+        self.restart()
+        self.upstream.get_item.return_value = quote("42.99")
+        for delay in (0, 2, 2):
+            state = self.run_step(delay)
+            if state.outcome:
+                break
+        self.assertEqual(state.outcome["status"], "CONFIRMED")
+        self.assertEqual(self.run_step().delivery_status, "DELIVERED")
+        self.restart()
+        self.workflow.enqueue(self.task)
+        self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
+        self.assertFalse(self.workflow.run_once())
+        self.assertEqual(self.upstream.get_item.call_count, 2)
+        self.upstream.modify_price.assert_called_once()
+        self.receiver.post.assert_called_once()
+
+    def _isolate_receipt(self):
+        self.workflow.enqueue(self.task)
+        with self._fail_transition("SUBMITTED"):
+            for delay in (0, 2, 5, 10):
+                state = self.run_step(delay)
+        self.assertIsNone(state.next_attempt_at)
+        self.assertIsNone(state.outcome)
+
+    def test_isolated_receipt_restarts_in_readback_only(self):
+        self._isolate_receipt()
+        self._assert_restart_verifies_once()
+
+    def test_corrupt_isolated_receipt_stays_isolated(self):
+        self._isolate_receipt()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE pricing_tasks SET task='broken'")
+        self.restart()
+        self.assertFalse(self.workflow.run_once())
+        self.upstream.modify_price.assert_called_once()
+        self.upstream.get_item.assert_called_once()
+        self.receiver.post.assert_not_called()
+
+    def test_legacy_deadline_during_submitting_is_not_a_p3_timeout(self):
+        self.workflow.enqueue(self.task)
+        with self._fail_transition("SUBMITTED"):
+            self.run_step()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE pricing_tasks SET verification_deadline=?", (self.now + 60,))
+        self._assert_restart_verifies_once()
+
+    def test_pending_submission_restart_after_timeout_gets_full_window(self):
+        self.workflow.enqueue(self.task)
+
+        def accepted(*args, **kwargs):
+            self.run_step()
+            return {"status": "ACCEPTED", "submissionId": "s1"}
+
+        self.upstream.modify_price.side_effect = accepted
+        with self._fail_transition("SUBMITTED"), self.assertRaises(sqlite3.OperationalError):
+            self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
+        self._assert_restart_verifies_once()
+
+    def test_orphan_precheck_retries_without_restart(self):
+        self.workflow.enqueue(self.task)
+        with self._fail_transition("SUBMITTING"):
+            self.run_step()
+        self.upstream.modify_price.assert_not_called()
+        state = self.run_step(2)
+        self.assertIsNotNone(state.verification_deadline)
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertEqual(self.run_step(2).outcome["status"], "CONFIRMED")
+        self.upstream.modify_price.assert_called_once()
+
+    def test_active_mcp_precheck_outlasts_retry_budget(self):
+        started, release = Event(), Event()
+
+        def precheck(*args, **kwargs):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return quote("49.99")
+
+        self.upstream.get_item.side_effect = precheck
+        with ThreadPoolExecutor(1) as pool:
+            owner = pool.submit(self.pricing.update_price, self.access, **asdict(self.task), dry_run=False)
+            try:
+                self.assertTrue(started.wait(5))
+                self.workflow.enqueue(self.task)
+                for delay in (0, 2, 5, 10):
+                    self.assertIsNone(self.run_step(delay).outcome)
+                self.receiver.post.assert_not_called()
+            finally:
+                release.set()
+            self.assertEqual(owner.result()["data"]["execution_status"], "SUBMITTED")
+        self.upstream.get_item.side_effect = None
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertIsNone(self.run_step(10).outcome)
+        self.assertEqual(self.run_step(2).outcome["status"], "CONFIRMED")
+        self.upstream.modify_price.assert_called_once()
+
+    def test_accepted_receipt_write_failure_still_verifies(self):
+        self._verify_after_write_failures(1)
+
+    def test_receipt_write_recovers_on_next_worker_step(self):
+        self._verify_after_write_failures(2)
+
+    def _verify_after_write_failures(self, count):
+        self.workflow.enqueue(self.task)
+        save = self.pricing.store.put_result
+        failures = []
+
+        def interrupt_write(*args, **kwargs):
+            if args[3] == "SUBMITTED" and len(failures) < count:
+                failures.append(True)
+                raise sqlite3.OperationalError("temporary write failure")
+            return save(*args, **kwargs)
+
+        with patch.object(self.pricing.store, "put_result", interrupt_write):
+            self.run_step()
+        self.assertEqual(len(failures), count)
+        self.upstream.get_item.return_value = quote("42.99")
+        for _ in range(3):
+            state = self.run_step(2)
+            if state.outcome:
+                break
+        self.assertEqual(self.upstream.get_item.call_count, 2)
+        self.assertEqual(state.outcome["status"], "CONFIRMED")
+        self.restart()
+        self.assertEqual(self.run_step().delivery_status, "DELIVERED")
+        self.upstream.modify_price.assert_called_once()
+
     def test_confirmed_requires_target_amount_and_original_currency(self):
         self.upstream.get_item.side_effect = [quote("49.99"), quote("49.99"), quote("42.99", "GBP"), quote("42.99")]
         self.workflow.enqueue(self.task)
@@ -151,7 +421,9 @@ class WorkflowTests(WorkflowCase):
                 release.set()
             self.assertEqual(submission.result(timeout=5.0)["data"]["execution_status"], "SUBMITTED")
         self.upstream.get_item.return_value = quote("42.99")
-        self.assertEqual(self.run_step(after=0.25).outcome["status"], "CONFIRMED")
+        scheduled = self.run_step(after=0.25)
+        self.assertEqual(scheduled.verification_deadline, self.now + self.policy.verification_timeout)
+        self.assertEqual(self.run_step(after=2).outcome["status"], "CONFIRMED")
         self.upstream.modify_price.assert_called_once()
 
     def test_deadline_survives_restart_and_does_not_report_precheck_as_actual_price(self):
