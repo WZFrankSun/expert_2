@@ -1,5 +1,9 @@
 """SQLite adapter for immutable notifications and their separate delivery history."""
+import logging
 import sqlite3
+from dataclasses import dataclass
+from threading import RLock
+from uuid import uuid4
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from hashlib import sha256
@@ -9,7 +13,20 @@ from time import time
 from .notices import NoticeEvent, SaveReceipt
 
 
+@dataclass(frozen=True)
+class NoticeLease:
+    event: NoticeEvent
+    token: str
+    version: int
+    attempt: int
+    manual: bool
+
+
 class NoticeStore:
+    # Single serving process. Keep live requests pinned even after their crash lease expires.
+    active: set[str] = set()
+    lock = RLock()
+
     def __init__(self, path: Path, *, clock: Callable[[], float] = time):
         self.path = path
         self.clock = clock
@@ -81,3 +98,53 @@ class NoticeStore:
         with self.transaction() as db:
             return dict(db.execute("""SELECT status, COUNT(*) FROM exception_notices
                                       WHERE source_id=? AND status <> 'SENT' GROUP BY status""", (source_id,)))
+
+    def claim_due(self, source_id: str, now: float) -> NoticeLease | None:
+        with self.lock, self.transaction() as db:
+            rows = db.execute("""SELECT * FROM exception_notices WHERE source_id=? AND
+                ((status='PENDING' AND due<=?) OR (status='SENDING' AND expires<=?))
+                ORDER BY COALESCE(due, expires), event_id""", (source_id, now, now))
+            for row in rows:
+                if row["lease"] in self.active:
+                    continue
+                manual = row["manual_actor"] is not None
+                event_id = row["event_id"]
+                try:
+                    event = self._event(row)
+                except (ValueError, KeyError, TypeError, OverflowError):
+                    self._fail(db, event_id, now, "INVALID_RECORD")
+                    continue
+                if row["status"] == "SENDING":
+                    self._audit(db, event_id, now, "EXPIRED", row["manual_actor"])
+                    if manual or row["attempts"] >= 4:
+                        self._fail(db, event_id, now, "LEASE_EXPIRED")
+                        continue
+                attempt = row["manual_attempts" if manual else "attempts"] + 1
+                token = uuid4().hex
+                db.execute("""UPDATE exception_notices SET status='SENDING', lease=?, expires=?, due=NULL,
+                              attempts=attempts+?, manual_attempts=manual_attempts+?, last_attempt=?,
+                              version=version+1 WHERE event_id=?""",
+                           (token, now + 30, int(not manual), int(manual), now, event_id))
+                self._audit(db, event_id, now, "SENDING", row["manual_actor"])
+                return NoticeLease(event, token, row["version"] + 1, attempt, manual)
+        return None
+
+    def _fail(self, db, event_id, now, reason):
+        db.execute("""UPDATE exception_notices SET status='FAILED', error=?, lease=NULL,
+                      expires=NULL, due=NULL, version=version+1 WHERE event_id=?""", (reason, event_id))
+        self._audit(db, event_id, now, "FAILED", error=reason)
+        logging.getLogger(__name__).error("Notice isolated: %s", reason)
+
+    def finish(self, lease: NoticeLease, now: float, error: str | None, due: float | None) -> bool:
+        state = "PENDING" if due is not None else ("FAILED" if error else "SENT")
+        with self.transaction() as db:
+            row = db.execute("""SELECT manual_actor FROM exception_notices WHERE event_id=?
+                                AND status='SENDING' AND lease=? AND version=?""",
+                             (lease.event.event_id, lease.token, lease.version)).fetchone()
+            if row is None:
+                return False
+            db.execute("""UPDATE exception_notices SET status=?, error=?, due=?, lease=NULL,
+                          expires=NULL, version=version+1 WHERE event_id=?""",
+                       (state, error, due, lease.event.event_id))
+            self._audit(db, lease.event.event_id, now, state, row["manual_actor"], error)
+        return True

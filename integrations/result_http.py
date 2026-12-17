@@ -12,6 +12,7 @@ class DeliveryAttempt:
     retryable: bool
     http_status: int | None = None
     error: str | None = None
+    retry_at: float | None = None
 
 
 class ResultHttpClient:
