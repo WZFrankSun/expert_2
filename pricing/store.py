@@ -202,11 +202,12 @@ class ExecutionStore:
             if never_claimed and approval_id:
                 approval.register(db, target, approval_id, fingerprint, (client_id, request_id), when, claimed=False)
             else:
-                approval.transition(db, client_id, request_id, "PRECHECK", "FAILED", when)
+                approval.record_evidence(db, client_id, request_id, "NOT_SENT", "PRECHECK_EXHAUSTED")
             ExecutionStore._audit(db, client_id, request_id, "FAILED", payload, when)
         return bool(changed)
 
-    def _put(self, db, client_id, request_id, expected_status, status, result, retry_precheck) -> bool:
+    def _put(self, db, client_id, request_id, expected_status, status, result, retry_precheck,
+             known_not_submitted=False) -> bool:
         when = datetime.now(UTC).isoformat()
         payload = json.dumps(result, ensure_ascii=False)
         changed = db.execute(
@@ -216,7 +217,8 @@ class ExecutionStore:
              when, client_id, request_id, expected_status),
         ).rowcount
         if changed:
-            approval.transition(db, client_id, request_id, expected_status, status, when)
+            stage, evidence = approval.classify(expected_status, status, known_not_submitted)
+            approval.record_evidence(db, client_id, request_id, stage, evidence)
             self._audit(db, client_id, request_id, status, payload, when)
         return bool(changed)
 
@@ -229,10 +231,12 @@ class ExecutionStore:
         result: ToolResult,
         *,
         retry_precheck: bool = False,
+        known_not_submitted: bool = False,
     ) -> bool:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            return self._put(db, client_id, request_id, expected_status, status, result, retry_precheck)
+            return self._put(db, client_id, request_id, expected_status, status, result, retry_precheck,
+                             known_not_submitted)
 
     def recover_on_start(self) -> None:
         with closing(self._connect()) as db, db:

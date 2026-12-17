@@ -108,7 +108,7 @@ class PricingService:
         self.store = store
         self._release_lock = Lock()
         self._pending_releases: dict[tuple[str, str], ToolResult] = {}
-        self._pending_receipts: dict[tuple[str, str], tuple[str, ToolResult]] = {}
+        self._pending_receipts: dict[tuple[str, str], tuple[str, ToolResult, bool]] = {}
 
     def _release_interrupted(self, client_id: str, request_id: str, result: ToolResult) -> None:
         # Called under the claim lock. Never let a delayed cleanup release a new P1 owner.
@@ -123,7 +123,8 @@ class PricingService:
         key = (client_id, request_id)
         pending = self._pending_receipts.get(key)
         if pending is not None:
-            self.store.put_result(client_id, request_id, "SUBMITTING", *pending)
+            self.store.put_result(client_id, request_id, "SUBMITTING", pending[0], pending[1],
+                                  known_not_submitted=pending[2])
             self._pending_receipts.pop(key, None)
 
     def get_price(
@@ -210,16 +211,19 @@ class PricingService:
         if status != "SUBMITTING":
             return preview
         try:
-            status, result = self._submit(target, price, preview["data"])
+            status, result, not_sent = self._submit(target, price, preview["data"])
         except Exception:
             # Once P2 started, even an unexpected client/decoder error requires readback only.
-            self._pending_receipts[access.client_id, request_id] = ("UNKNOWN", _execution("UNKNOWN", preview["data"]))
+            self._pending_receipts[access.client_id, request_id] = (
+                "UNKNOWN", _execution("UNKNOWN", preview["data"]), False,
+            )
             self.flush_receipt(access.client_id, request_id)
             raise
         try:
-            saved = self.store.put_result(access.client_id, request_id, "SUBMITTING", status, result)
+            saved = self.store.put_result(access.client_id, request_id, "SUBMITTING", status, result,
+                                          known_not_submitted=not_sent)
         except sqlite3.OperationalError:
-            self._pending_receipts[access.client_id, request_id] = (status, result)
+            self._pending_receipts[access.client_id, request_id] = (status, result, not_sent)
             self.flush_receipt(access.client_id, request_id)
             return self._receipt(access.client_id, request_id)
         if not saved:
@@ -247,7 +251,8 @@ class PricingService:
         status = "VALIDATED" if dry_run else "NO_CHANGE" if snapshot.price == price else "SUBMITTING"
         return status, _execution(status, data)
 
-    def _submit(self, target, price, data) -> tuple[str, ToolResult]:
+    def _submit(self, target, price, data) -> tuple[str, ToolResult, bool]:
+        """Only explicit pre-dispatch evidence permits reusing the approval."""
         try:
             response = self.http.modify_price(target, price)
         except UpstreamError as error:
@@ -257,17 +262,17 @@ class PricingService:
                 data = {**data, "upstream_http_status": error.http_status}
                 if error.known_not_submitted:
                     issue = _read_error(error) if error.http_status == 401 else None
-                    return "FAILED", _execution("FAILED", data, issue)
-                return "UNKNOWN", _execution("UNKNOWN", data)
+                    return "FAILED", _execution("FAILED", data, issue), True
+                return "UNKNOWN", _execution("UNKNOWN", data), False
         issues = normalize_issues(response.get("issues"))
         data = {**data, "submission_issues": list(issues)}
         if response.get("status") == "INVALID":
-            return "REJECTED", _execution("REJECTED", data)
+            return "REJECTED", _execution("REJECTED", data), False
         submission_id = response.get("submissionId")
         if response.get("status") == "ACCEPTED" and _is_identifier(submission_id):
             data.update(amazon_submission_id=submission_id, submitted_at=datetime.now(UTC).isoformat())
-            return "SUBMITTED", _execution("SUBMITTED", data)
-        return "UNKNOWN", _execution("UNKNOWN", data)
+            return "SUBMITTED", _execution("SUBMITTED", data), False
+        return "UNKNOWN", _execution("UNKNOWN", data), False
 
     def _receipt(self, client_id: str, request_id: str) -> ToolResult:
         record = self.store.get(client_id, request_id)
