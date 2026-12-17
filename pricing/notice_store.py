@@ -148,3 +148,42 @@ class NoticeStore:
                        (state, error, due, lease.event.event_id))
             self._audit(db, lease.event.event_id, now, state, row["manual_actor"], error)
         return True
+
+    def status(self, source_id: str, event_id: str) -> dict:
+        with self.transaction() as db:
+            row = db.execute("""SELECT event_id, status, attempts, manual_attempts, manual_actor,
+                                due, last_attempt, error FROM exception_notices
+                                WHERE source_id=? AND event_id=?""", (source_id, event_id)).fetchone()
+            if row is None:
+                raise ValueError("Notice not found")
+            return dict(row)
+
+    def failed(self, source_id: str) -> list[dict]:
+        with self.transaction() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT event_id, status, attempts, manual_attempts, manual_actor, last_attempt, error
+                FROM exception_notices WHERE source_id=? AND status='FAILED' ORDER BY last_attempt, event_id
+            """, (source_id,))]
+
+    def history(self, source_id: str, event_id: str) -> list[dict]:
+        with self.transaction() as db:
+            rows = db.execute("""SELECT h.event_id, h.at, h.action, h.actor, h.error
+                                 FROM exception_notice_events h JOIN exception_notices n USING(event_id)
+                                 WHERE n.source_id=? AND n.event_id=? ORDER BY h.id""", (source_id, event_id))
+            result = [dict(row) for row in rows]
+            if not result:
+                raise ValueError("Notice not found")
+            return result
+
+    def request_resend(self, source_id: str, event_id: str, actor: str) -> None:
+        with self.transaction() as db:
+            row = db.execute("""SELECT * FROM exception_notices
+                                WHERE source_id=? AND event_id=? AND status='FAILED'""",
+                             (source_id, event_id)).fetchone()
+            if row is None:
+                raise ValueError("No matching failed notice")
+            self._event(row)
+            now = self.clock()
+            db.execute("""UPDATE exception_notices SET status='PENDING', manual_actor=?, due=?,
+                          version=version+1 WHERE event_id=?""", (actor, now, event_id))
+            self._audit(db, event_id, now, "RESEND_PENDING", actor)

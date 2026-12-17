@@ -5,13 +5,35 @@ import json
 import os
 import sqlite3
 import sys
+from pathlib import Path
 
 from integrations.sp_http import SpHttpClient
+from pricing.notice_admin import NoticeAdmin
+from pricing.notice_store import NoticeStore
 from pricing.operations import TaskAdmin
 from pricing.service import PricingService
 from pricing.store import ExecutionStore
 
 from .settings import load_settings
+
+
+NOTICE_ACTIONS = ("exception-status", "exception-history", "exception-failed", "exception-resend")
+
+
+def _notice_command(args: argparse.Namespace) -> dict | list:
+    path = Path(os.environ.get("MCP_DB_PATH", ".mcp_data/pricing.sqlite3").strip())
+    if not path.is_file():
+        raise ValueError("Check MCP_DB_PATH: existing database required")
+    source = os.environ.get("NOTICE_SOURCE_ID", os.environ.get("KAFKA_SOURCE_ID", "")).strip()
+    admin = NoticeAdmin(NoticeStore(path), source)
+    if args.action == "exception-failed":
+        return admin.failed()
+    if args.action == "exception-status":
+        return admin.status(args.event_id)
+    if args.action == "exception-history":
+        return admin.history(args.event_id)
+    admin.resend(args.event_id, args.operator)
+    return {"event_id": args.event_id, "action": "RESEND_PENDING"}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -33,8 +55,17 @@ def main(argv: list[str] | None = None) -> int:
         if action == "review":
             command.add_argument("--decision", choices=("UNKNOWN", "CONFIRMED", "REJECTED"), required=True)
             command.add_argument("--evidence", required=True, help="Non-sensitive ticket or evidence identifier")
+    for action in NOTICE_ACTIONS:
+        command = commands.add_parser(action)
+        if action != "exception-failed":
+            command.add_argument("event_id")
+        if action == "exception-resend":
+            command.add_argument("--operator", required=True)
     args = parser.parse_args(argv)
     try:
+        if args.action in NOTICE_ACTIONS:
+            print(json.dumps(_notice_command(args), ensure_ascii=False, indent=2))
+            return 0
         settings = load_settings(os.environ)
         if not settings.db_path.is_file():
             raise ValueError("Check MCP_DB_PATH: existing database required")
