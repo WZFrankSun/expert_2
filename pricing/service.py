@@ -1,13 +1,14 @@
-import hashlib
-import json
 import re
-from dataclasses import astuple, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from .contract import Target, TargetError, ToolResult, normalize_issues, resolve_target
+from integrations.sp_http import SpHttpClient, UpstreamError
+
+from .contract import (
+    Target, TargetError, ToolResult, format_money, normalize_issues, parse_amount, request_fingerprint, resolve_target,
+)
 from .listing import ListingSnapshot, listing_data, read_listing
-from .sp_http import SpHttpClient, UpstreamError
 from .store import ExecutionRecord, ExecutionStore
 
 
@@ -55,20 +56,6 @@ def _is_identifier(value: object, max_len: int | None = None) -> bool:
     return isinstance(value, str) and bool(value.strip()) and (max_len is None or len(value) <= max_len)
 
 
-def _amount(raw: str) -> Decimal:
-    if not isinstance(raw, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
-        raise ValueError("金额应为正的十进制字符串")
-    amount = Decimal(raw)
-    if amount <= 0:
-        raise ValueError("金额必须大于零")
-    return amount
-
-
-def _money(amount: Decimal) -> str:
-    text = format(amount, "f")
-    return text.rstrip("0").rstrip(".") if "." in text else text
-
-
 def _authorized_target(access: ClientAccess, shop: str, sku: str, marketplace: str, *, write: bool) -> Target:
     if not (access.can_write if write else access.can_read):
         raise TargetError("FORBIDDEN", "调用方没有该操作权限")
@@ -101,9 +88,16 @@ def _target_data(target: Target, request_id: str, approval_id: str, operator_id:
     return {
         "request_id": request_id, "approval_id": approval_id, "operator_id": operator_id,
         "shop": target.shop, "seller_sku": target.seller_sku, "marketplace": target.marketplace,
-        "old_price": None, "new_price": _money(price), "currency": None, "product_type": None,
+        "old_price": None, "new_price": format_money(price), "currency": None, "product_type": None,
         "amazon_submission_id": None, "submitted_at": None,
     }
+
+
+def is_price_rejection(issue: dict, submission: object) -> bool:
+    return bool(submission) and issue.get("severity") == "ERROR" and issue.get("submissionId") == submission and any(
+        {"our_price", "purchasable_offer"}.intersection(re.split(r"[./\[\]]+", name))
+        for name in issue.get("attributeNames", [])
+    )
 
 
 class PricingService:
@@ -142,8 +136,8 @@ class PricingService:
                 return tool_result("APPROVAL_REQUIRED", "缺少运营确认记录或操作人")
             if not _is_identifier(request_id, 128) or type(dry_run) is not bool:
                 return tool_result("INVALID_ARGUMENT", "请求编号或试运行标记无效")
-            price = _amount(new_price)
-            expected = _amount(expected_current_price) if expected_current_price is not None else None
+            price = parse_amount(new_price)
+            expected = parse_amount(expected_current_price) if expected_current_price is not None else None
         except TargetError as error:
             return tool_result(error.code, str(error))
         except ValueError as error:
@@ -153,10 +147,7 @@ class PricingService:
         if reason is not None:
             data["reason"] = reason
         if not dry_run:
-            fingerprint = hashlib.sha256(json.dumps((
-                astuple(target), approval_id, operator_id, _money(price),
-                _money(expected) if expected is not None else None, reason,
-            ), ensure_ascii=False).encode()).hexdigest()
+            fingerprint = request_fingerprint(target, approval_id, operator_id, price, expected, reason)
             claim = self.store.claim(access.client_id, request_id, fingerprint, target, _execution("PRECHECK", data))
             if claim.kind == "conflict":
                 return tool_result("REQUEST_ID_CONFLICT", "请求编号已用于其他参数")
@@ -165,7 +156,17 @@ class PricingService:
             if claim.kind == "replay" and claim.record is not None:
                 return claim.record.result
 
-        status, preview = self._precheck(target, price, expected, data, dry_run)
+        try:
+            status, preview = self._precheck(target, price, expected, data, dry_run)
+        except Exception:
+            # Only the owner of the P1 claim may release it on an unexpected read failure.
+            if not dry_run:
+                self.store.put_result(
+                    access.client_id, request_id, "PRECHECK", "PRECHECK",
+                    _execution("PRECHECK", data, tool_result("UPSTREAM_READ_FAILED", "预查中断", retryable=True)),
+                    retry_precheck=True,
+                )
+            raise
         if dry_run:
             return preview
         if status != "SUBMITTING":
@@ -176,7 +177,14 @@ class PricingService:
             return preview
         if not self.store.put_result(access.client_id, request_id, "PRECHECK", "SUBMITTING", preview):
             return self._receipt(access.client_id, request_id)
-        status, result = self._submit(target, price, preview["data"])
+        try:
+            status, result = self._submit(target, price, preview["data"])
+        except Exception:
+            # Once P2 started, even an unexpected client/decoder error requires readback only.
+            self.store.put_result(
+                access.client_id, request_id, "SUBMITTING", "UNKNOWN", _execution("UNKNOWN", preview["data"]),
+            )
+            raise
         if not self.store.put_result(access.client_id, request_id, "SUBMITTING", status, result):
             return self._receipt(access.client_id, request_id)
         return result
@@ -189,11 +197,11 @@ class PricingService:
             status = "PRECHECK" if issue["retryable"] else "FAILED"
             return status, _execution(status, data, issue)
         data = {**data, **listing_data(snapshot),
-                "old_price": _money(snapshot.price) if snapshot.price is not None else None}
+                "old_price": format_money(snapshot.price) if snapshot.price is not None else None}
         if missing := _usable_quote(snapshot):
             return "REJECTED", _execution("REJECTED", data, missing)
         units = _MINOR_UNITS.get(snapshot.currency)
-        if units is None or len(_money(price).partition(".")[2]) > units:
+        if units is None or len(format_money(price).partition(".")[2]) > units:
             error = tool_result("INVALID_ARGUMENT", "目标金额超出报价币种精度或币种暂未支持")
             return "REJECTED", _execution("REJECTED", data, error)
         if expected is not None and snapshot.price != expected:
@@ -258,14 +266,7 @@ class PricingService:
     def _verified_status(record: ExecutionRecord, snapshot: ListingSnapshot) -> str:
         data = record.result["data"]
         submission = data.get("amazon_submission_id")
-        if submission and any(
-            issue.get("severity") == "ERROR" and issue.get("submissionId") == submission
-            and any(
-                {"our_price", "purchasable_offer"}.intersection(re.split(r"[./\[\]]+", name))
-                for name in issue.get("attributeNames", [])
-            )
-            for issue in snapshot.issues
-        ):
+        if any(is_price_rejection(issue, submission) for issue in snapshot.issues):
             return "REJECTED"
         if snapshot.price is not None and snapshot.currency is not None and snapshot.currency == data.get("currency"):
             if snapshot.price == Decimal(data["new_price"]):

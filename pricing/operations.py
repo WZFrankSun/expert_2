@@ -1,0 +1,191 @@
+"""Local operations on persisted asynchronous tasks. Never submit a price change."""
+
+import sqlite3
+from collections.abc import Callable
+from contextlib import closing
+from math import isfinite
+from time import time
+
+from .service import ClientAccess, PricingService
+from .workflow_store import TaskState, WorkflowStore, read_state
+
+
+def _reference(value: str) -> str:
+    if not value.strip() or len(value) > 128 or not value.isprintable():
+        raise ValueError("A printable operator or evidence reference is required")
+    return value.strip()
+
+
+class TaskAdmin:
+    def __init__(
+        self, service: PricingService, access: ClientAccess, *, can_resend: bool = False, clock: Callable[[], float] = time,
+    ):
+        if not access.can_read:
+            raise PermissionError("Read permission required")
+        self.service = service
+        self.store = WorkflowStore(service.store.path)
+        self.access = access
+        self.client = access.client_id
+        self.can_resend = can_resend
+        self.clock = clock
+
+    def _allowed(self, shop: str, market: str) -> bool:
+        if not isinstance(shop, str) or not isinstance(market, str):
+            return False
+        return shop in self.access.allowed_shops and ("GB" if market == "UK" else market) in self.access.allowed_marketplaces
+
+    def _task(self, db: sqlite3.Connection, request_id: str) -> TaskState:
+        row = self.store.find(db, self.client, request_id)
+        if row is None:
+            raise ValueError("Task not found")
+        state = read_state(row)
+        if not self._allowed(state.task.shop, state.task.marketplace):
+            raise PermissionError("Task outside allowed shops or marketplaces")
+        return state
+
+    def health(self) -> dict:
+        with closing(self.store.connect()) as db:
+            row = db.execute("SELECT * FROM workflow_health WHERE client_id=?", (self.client,)).fetchone()
+        if row is None:
+            return {"healthy": False, "status": "NO_HEARTBEAT"}
+        fresh = 0 <= self.clock() - row["heartbeat_at"] <= 60
+        return {**dict(row), "healthy": fresh and row["status"] == "RUNNING" and row["consecutive_errors"] < 3}
+
+    def tasks(self, kind: str, *, older_than: float = 0) -> list[dict]:
+        if kind not in {"unknown", "unfinished", "failed", "isolated", "resolved"}:
+            raise ValueError("Invalid task filter")
+        if not isfinite(older_than) or older_than < 0:
+            raise ValueError("Age must be a non-negative number of seconds")
+        now = self.clock()
+        results = []
+        with closing(self.store.connect()) as db:
+            rows = db.execute("""
+                SELECT t.*, e.status AS execution, e.shop, e.marketplace, e.seller_sku,
+                    coalesce(start.event_at, (SELECT unixepoch(min(event_at)) FROM execution_events x
+                        WHERE x.client_id=t.client_id AND x.request_id=t.request_id)) AS created,
+                    final.event_at AS finished,
+                    last.event_at AS delivered_at, last.detail AS delivery_error,
+                    fault.status AS fault_status, fault.detail AS error_type, fault.event_at AS fault_at,
+                    (SELECT count(*) FROM workflow_events w WHERE w.client_id=t.client_id
+                        AND w.request_id=t.request_id AND w.kind='RESEND') AS resends
+                FROM pricing_tasks t
+                LEFT JOIN executions e USING(client_id, request_id)
+                LEFT JOIN workflow_events start ON start.client_id=t.client_id AND start.request_id=t.request_id
+                    AND start.kind='ENQUEUE'
+                LEFT JOIN workflow_events final ON final.client_id=t.client_id AND final.request_id=t.request_id
+                    AND final.kind='OUTCOME'
+                LEFT JOIN workflow_events last ON last.id=(SELECT max(id) FROM workflow_events w
+                    WHERE w.client_id=t.client_id AND w.request_id=t.request_id AND w.kind IN ('DELIVERY','RESEND'))
+                LEFT JOIN workflow_events fault ON fault.id=(SELECT max(id) FROM workflow_events w
+                    WHERE w.client_id=t.client_id AND w.request_id=t.request_id AND w.kind='FAULT')
+                WHERE t.client_id=? AND (? != 'failed' OR t.delivery_status='FAILED')
+                    AND (? != 'isolated' OR fault.status='ISOLATED')
+                ORDER BY created, t.request_id
+            """, (self.client, kind, kind))
+            for row in rows:
+                isolated = row["fault_status"] == "ISOLATED"
+                try:
+                    state = read_state(row)
+                    task = state.task
+                    shop, market, sku = task.shop, task.marketplace, task.seller_sku
+                    reported = (state.outcome or {}).get("status")
+                except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    if not isolated or kind != "isolated":
+                        continue
+                    shop, market, sku = row["shop"], row["marketplace"], row["seller_sku"]
+                    reported = None
+                if not self._allowed(shop, market) and not (kind == "isolated" and shop is None):
+                    continue
+                resolved = reported == "UNKNOWN" and row["execution"] in {"CONFIRMED", "REJECTED"}
+                pending = reported == "UNKNOWN" and not resolved
+                if not {
+                    "unknown": pending or (not reported and row["execution"] == "UNKNOWN"),
+                    "unfinished": not reported or pending or row["delivery_status"] in {"PENDING", "RESEND_PENDING"},
+                    "failed": row["delivery_status"] == "FAILED",
+                    "isolated": isolated,
+                    "resolved": resolved,
+                }[kind]:
+                    continue
+                since = row["created"]
+                if kind == "isolated":
+                    since = row["fault_at"]
+                elif kind == "failed" and row["delivered_at"] is not None:
+                    since = row["delivered_at"]
+                elif kind == "unknown" and row["finished"] is not None:
+                    since = row["finished"]
+                if older_than and (since is None or now - since < older_than):
+                    continue
+                results.append({
+                    "request_id": row["request_id"], "shop": shop, "marketplace": market, "seller_sku": sku,
+                    "since": since, "execution_status": row["execution"], "original_status": reported,
+                    "delivery_status": row["delivery_status"], "delivery_attempts": row["delivery_attempts"],
+                    "last_delivery_at": row["delivered_at"], "http_status": row["delivery_http_status"],
+                    "last_error": row["delivery_error"], "resends": row["resends"], "fault": row["error_type"],
+                })
+        return results
+
+    def history(self, request_id: str) -> list[dict]:
+        with closing(self.store.connect()) as db:
+            self._task(db, request_id)
+            return [dict(row) for row in db.execute("""
+                SELECT event_at, kind, status, detail, actor FROM workflow_events
+                WHERE client_id=? AND request_id=? ORDER BY id
+            """, (self.client, request_id))]
+
+    def resend(self, request_id: str, actor: str) -> None:
+        if not self.can_resend or not self.access.can_write:
+            raise PermissionError("Enabled callback and write permission required")
+        actor = _reference(actor)
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            state = self._task(db, request_id)
+            if state.delivery_status != "FAILED" or not state.outcome:
+                raise ValueError("Only failed deliveries with saved results may be resent")
+            now = self.clock()
+            db.execute("""
+                UPDATE pricing_tasks SET delivery_status='RESEND_PENDING', next_attempt_at=?
+                WHERE client_id=? AND request_id=? AND delivery_status='FAILED'
+            """, (now, self.client, request_id))
+            self.store.event(db, self.client, request_id, now, "REQUEST_RESEND", "PENDING", actor=actor)
+
+    def recheck(self, request_id: str, actor: str) -> dict:
+        actor = _reference(actor)
+        with closing(self.store.connect()) as db, db:
+            state = self._task(db, request_id)
+            record = self.service.store.get(self.client, request_id)
+            if not record or record.status not in {"SUBMITTED", "UNKNOWN"}:
+                raise ValueError("Only an unresolved execution can be checked")
+            if record.fingerprint != state.task.normalized()[2]:
+                raise ValueError("Execution does not match the stored task")
+            self.store.event(db, self.client, request_id, self.clock(), "REQUEST_RECHECK", record.status, actor=actor)
+        # A GET through the normal verification path is the only way to change the execution here.
+        task = state.task
+        result = self.service.get_price(
+            self.access, shop=task.shop, marketplace=task.marketplace, seller_sku=task.seller_sku, request_id=request_id,
+        )
+        data = result["data"]
+        status = data.get("execution_status", record.status)
+        with closing(self.store.connect()) as db, db:
+            self.store.event(db, self.client, request_id, self.clock(), "RECHECK", status, result["code"], actor)
+        return {
+            "status": status, "code": result["code"], "current_price": data.get("current_price") if result["ok"] else None,
+            "currency": data.get("observed_currency", data.get("currency")) if result["ok"] else None,
+            "target_price": task.new_price, "target_currency": record.result["data"]["currency"],
+        }
+
+    def review(self, request_id: str, actor: str, decision: str, evidence: str) -> None:
+        """Record a human review, never force-unlock an unresolved listing."""
+        actor, evidence = _reference(actor), _reference(evidence)
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            state = self._task(db, request_id)
+            if (state.outcome or {}).get("status") != "UNKNOWN":
+                raise ValueError("Review requires an UNKNOWN outcome")
+            record = db.execute("SELECT status, fingerprint FROM executions WHERE client_id=? AND request_id=?",
+                                (self.client, request_id)).fetchone()
+            if not record or record["fingerprint"] != state.task.normalized()[2]:
+                raise ValueError("Missing or unrelated execution")
+            supported = record["status"] if record["status"] in {"CONFIRMED", "REJECTED"} else "UNKNOWN"
+            if decision != supported:
+                raise ValueError("Review conflicts with verified evidence")
+            self.store.event(db, self.client, request_id, self.clock(), "REVIEW", decision, evidence, actor)

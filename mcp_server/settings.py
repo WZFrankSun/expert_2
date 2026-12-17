@@ -3,7 +3,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .service import ClientAccess
+from pricing.service import ClientAccess
+from pricing.workflow import WorkflowPolicy
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,12 @@ class Settings:
     sp_base_url: str
     sp_api_key: str = field(repr=False)
     db_path: Path
+    mcp_enabled: bool = True
+    workflow_policy: WorkflowPolicy | None = None
+    callback_url: str | None = None
+    callback_token: str | None = field(default=None, repr=False)
+    callback_success_code: int | None = None
+    callback_retry_codes: frozenset[int] = frozenset()
 
 
 def _required(environ: Mapping[str, str], name: str) -> str:
@@ -26,8 +33,8 @@ def _required(environ: Mapping[str, str], name: str) -> str:
     return value
 
 
-def _enabled(environ: Mapping[str, str], name: str) -> bool:
-    value = environ.get(name, "false").strip().lower()
+def _enabled(environ: Mapping[str, str], name: str, default: str = "false") -> bool:
+    value = environ.get(name, default).strip().lower()
     if value not in {"true", "false"}:
         raise ValueError(f"{name} must be true or false")
     return value == "true"
@@ -35,6 +42,30 @@ def _enabled(environ: Mapping[str, str], name: str) -> bool:
 
 def _items(environ: Mapping[str, str], name: str, default: str = "") -> tuple[str, ...]:
     return tuple(value.strip() for value in environ.get(name, default).split(",") if value.strip())
+
+
+def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
+    defaults = WorkflowPolicy()
+
+    def delays(name: str, default: tuple[float, ...]) -> tuple[float, ...]:
+        if name not in env:
+            return default
+        try:
+            return tuple(float(value) for value in env[name].split(","))
+        except ValueError:
+            raise ValueError(f"{name} must contain comma-separated seconds") from None
+
+    try:
+        attempts = int(env.get("VERIFY_MAX_ATTEMPTS", str(defaults.verification_attempts)))
+        timeout = float(env.get("VERIFY_TIMEOUT_SECONDS", str(defaults.verification_timeout)))
+    except ValueError:
+        raise ValueError("Invalid VERIFY_MAX_ATTEMPTS or VERIFY_TIMEOUT_SECONDS") from None
+    return WorkflowPolicy(
+        verification_delays=delays("VERIFY_DELAYS", defaults.verification_delays),
+        verification_attempts=attempts, verification_timeout=timeout,
+        submission_retry_delays=delays("PRECHECK_RETRY_DELAYS", defaults.submission_retry_delays),
+        delivery_retry_delays=delays("RESULT_RETRY_DELAYS", defaults.delivery_retry_delays),
+    )
 
 
 def load_settings(environ: Mapping[str, str]) -> Settings:
@@ -50,7 +81,28 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
     origins = _items(environ, "MCP_ALLOWED_ORIGINS", f"http://localhost:{port},http://127.0.0.1:{port}")
     if not hosts:
         raise ValueError("MCP_ALLOWED_HOSTS must name at least one host")
-    token = _required(environ, "MCP_CLIENT_TOKEN")
+    mcp = _enabled(environ, "MCP_ENABLED", "true")
+    workflow = _enabled(environ, "WORKFLOW_ENABLED")
+    callback = _enabled(environ, "RESULT_CALLBACK_ENABLED")
+    if _enabled(environ, "KAFKA_ENABLED"):
+        raise ValueError("KAFKA_ENABLED is not supported yet")
+    if not mcp and not workflow:
+        raise ValueError("Enable MCP_ENABLED or WORKFLOW_ENABLED")
+    if callback and not workflow:
+        raise ValueError("RESULT_CALLBACK_ENABLED requires WORKFLOW_ENABLED")
+    callback_url = _required(environ, "RESULT_CALLBACK_URL") if callback else None
+    callback_token = environ.get("RESULT_CALLBACK_TOKEN", "").strip() if callback else ""
+    success = environ.get("RESULT_SUCCESS_CODE", "").strip() if callback else ""
+    try:
+        success_code = int(success) if success else None
+        retry_codes = frozenset(map(int, _items(environ, "RESULT_RETRY_CODES"))) if callback else frozenset()
+    except ValueError:
+        raise ValueError("Result business codes must be integers") from None
+    if retry_codes and (success_code is None or success_code in retry_codes):
+        raise ValueError("RESULT_RETRY_CODES requires a distinct RESULT_SUCCESS_CODE")
+    if not callback_token.isascii() or any(c.isspace() or not c.isprintable() for c in callback_token):
+        raise ValueError("Invalid RESULT_CALLBACK_TOKEN")
+    token = _required(environ, "MCP_CLIENT_TOKEN") if mcp else ""
     if not token.isascii() or any(char.isspace() or not char.isprintable() for char in token):
         raise ValueError("MCP_CLIENT_TOKEN must be a single printable ASCII token")
 
@@ -66,10 +118,15 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
         frozenset(_items(environ, "MCP_ALLOWED_SHOPS")),
         frozenset("GB" if market == "UK" else market for market in markets),
     )
+    if workflow and not (access.can_read and access.can_write and access.allowed_shops and access.allowed_marketplaces):
+        raise ValueError("WORKFLOW_ENABLED requires read/write permissions and shop/marketplace allowlists")
     db_path = environ.get("MCP_DB_PATH", ".mcp_data/pricing.sqlite3").strip()
     if not db_path:
         raise ValueError("MCP_DB_PATH must name a database file")
     return Settings(
         host, port, hosts, origins, token, access, sp_url,
         _required(environ, "SP_API_KEY"), Path(db_path),
+        mcp_enabled=mcp, workflow_policy=_policy(environ) if workflow else None,
+        callback_url=callback_url, callback_token=callback_token or None,
+        callback_success_code=success_code, callback_retry_codes=retry_codes,
     )

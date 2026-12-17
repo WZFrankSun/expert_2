@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import Mock
 
-from mcp_server.service import ClientAccess, PricingService, tool_result
+from pricing.service import ClientAccess, PricingService, tool_result
 from mcp_server.tools import call_pricing_tool, tool_definitions
 
 

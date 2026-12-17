@@ -5,8 +5,8 @@ from unittest.mock import Mock
 
 import requests
 
-from mcp_server.contract import resolve_target
-from mcp_server.sp_http import SpHttpClient, UpstreamError
+from integrations.sp_http import SpHttpClient, UpstreamError
+from pricing.contract import resolve_target
 
 
 def response(status, content):

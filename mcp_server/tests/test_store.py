@@ -4,8 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
-from mcp_server.contract import resolve_target
-from mcp_server.store import ExecutionStore
+from pricing.contract import resolve_target
+from pricing.store import ExecutionStore
 
 
 def result(status):

@@ -109,6 +109,19 @@ class ExecutionStore:
                     return Claim("conflict")
                 if not record.retry_precheck:
                     return Claim("replay", record)
+                # Older workers could publish FAILED while leaving a retryable PRECHECK.
+                # Standalone MCP databases may not have a workflow table.
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pricing_tasks'").fetchone():
+                    task = db.execute(
+                        "SELECT outcome FROM pricing_tasks WHERE client_id = ? AND request_id = ?",
+                        (client_id, request_id),
+                    ).fetchone()
+                    outcome = json.loads(task["outcome"]) if task else None
+                    if outcome and outcome.get("status") == "FAILED":
+                        failure = {**record.result, "code": outcome["code"], "message": outcome["message"]}
+                        if not self.close_precheck(db, client_id, request_id, fingerprint, target, failure):
+                            raise RuntimeError("Cannot close inconsistent precheck")
+                        return Claim("replay", _record(self._find(db, client_id, request_id)))
             active = db.execute(
                 "SELECT 1 FROM executions WHERE shop_code = ? AND seller_sku = ? "
                 "AND marketplace_id = ? AND occupied = 1",
@@ -129,6 +142,26 @@ class ExecutionStore:
                 )
             self._audit(db, client_id, request_id, "PRECHECK", payload, when)
             return Claim("claimed", _record(self._find(db, client_id, request_id)))
+
+    @staticmethod
+    def close_precheck(
+        db: sqlite3.Connection, client_id: str, request_id: str, fingerprint: str, target: Target, result: ToolResult,
+    ) -> bool:
+        """Close only an unclaimed retry, in the same transaction as the workflow outcome."""
+        when = datetime.now(UTC).isoformat()
+        failure = {**result, "retryable": False, "data": {**result["data"], "execution_status": "FAILED"}}
+        payload = json.dumps(failure, ensure_ascii=False)
+        # LISTING_BUSY can exhaust retries before a first claim creates an execution.
+        changed = db.execute("""
+            INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FAILED', ?, 0, 0, ?)
+            ON CONFLICT(client_id, request_id) DO UPDATE SET
+                status = 'FAILED', result = excluded.result, retry_precheck = 0, updated_at = excluded.updated_at
+            WHERE executions.fingerprint = excluded.fingerprint AND executions.status = 'PRECHECK'
+                AND executions.occupied = 0 AND executions.retry_precheck = 1
+        """, (client_id, request_id, fingerprint, *astuple(target), payload, when)).rowcount
+        if changed:
+            ExecutionStore._audit(db, client_id, request_id, "FAILED", payload, when)
+        return bool(changed)
 
     def _put(self, db, client_id, request_id, expected_status, status, result, retry_precheck) -> bool:
         when = datetime.now(UTC).isoformat()
