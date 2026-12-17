@@ -8,7 +8,7 @@ from time import time
 
 from anyio import CancelScope, sleep, to_thread
 
-from integrations.result_http import ResultHttpClient
+from integrations.result_http import DeliveryAttempt, ResultHttpClient
 
 from .contract import ToolResult
 from .service import ClientAccess, PricingService, is_price_rejection
@@ -19,6 +19,7 @@ _FINAL = {"NO_CHANGE", "CONFIRMED", "REJECTED", "FAILED"}
 _AWAITING_VERIFICATION = {"SUBMITTED", "UNKNOWN"}
 _IDLE_INTERVAL = 0.25
 _FAULT_DELAYS = (2.0, 5.0, 10.0)
+_RECOVERY_INTERVAL = 30.0
 _LOG = logging.getLogger(__name__)
 
 
@@ -70,11 +71,13 @@ class PricingWorkflow:
     ):
         self.service = service
         self.access = access
-        self.store = WorkflowStore(service.store.path)
+        self.store = WorkflowStore(service.store.path, clock=clock)
         self._result_client = result_client
         self._policy = policy
         self._clock = clock
         self._worker_lock = Lock()
+        self._recovery_due = 0.0
+        self._pending_deliveries: dict[str, tuple[int, DeliveryAttempt]] = {}
         self._errors = 0
         self._progress: float | None = None
         self._heartbeat_due = 0.0
@@ -95,11 +98,14 @@ class PricingWorkflow:
                 try:
                     processed = await to_thread.run_sync(self._poll)
                 except Exception as exc:
-                    # The queue itself or the fault journal is unavailable. Do not retry work indefinitely.
+                    # The database may be unavailable even for the fault journal.
                     failures += 1
                     self._errors += 1
                     _LOG.error("workflow storage failure count=%d error=%s", failures, type(exc).__name__)
                     if failures > len(_FAULT_DELAYS):
+                        if isinstance(exc, sqlite3.OperationalError):
+                            await sleep(_RECOVERY_INTERVAL)
+                            continue
                         _LOG.critical("workflow suspended until service restart")
                         return
                     await sleep(_FAULT_DELAYS[failures - 1])
@@ -130,6 +136,10 @@ class PricingWorkflow:
     def run_once(self) -> bool:
         """Process one due step under the serving lease, without waiting for the next step."""
         with self._worker_lock:
+            now = self._clock()
+            if now >= self._recovery_due:
+                self.store.resume_storage_faults(self.access.client_id, now, self._policy.verification_timeout)
+                self._recovery_due = now + _RECOVERY_INTERVAL
             row = self.store.due_row(self.access.client_id, self._clock(), deliver=self._result_client is not None)
             if row is None:
                 return False
@@ -162,7 +172,7 @@ class PricingWorkflow:
     def _submit(self, state: TaskState) -> None:
         result = self.service.update_price(self.access, **asdict(state.task), dry_run=False)
         status = _status(result)
-        if status in _AWAITING_VERIFICATION or status == "SUBMITTING":
+        if status in _AWAITING_VERIFICATION:
             now = self._clock()
             deadline = now + self._policy.verification_timeout
             observed_at = result["data"].get("observed_at")
@@ -176,26 +186,25 @@ class PricingWorkflow:
             self._finish(state, result, status)
             return
 
-        in_progress = status == "PRECHECK" and not result["retryable"]
+        if status == "SUBMITTING" or (status == "PRECHECK" and not result["retryable"]):
+            # Wait for the owner without consuming P1 retries or starting the P3 window.
+            self.store.save(replace(state, next_attempt_at=self._clock() + _IDLE_INTERVAL))
+            return
         retry_delays = self._policy.submission_retry_delays
-        if in_progress or result["retryable"]:
+        if result["retryable"]:
             if state.submission_attempts < len(retry_delays):
                 self.store.save(replace(
                     state, submission_attempts=state.submission_attempts + 1,
                     next_attempt_at=self._clock() + retry_delays[state.submission_attempts],
                 ))
                 return
-            if in_progress:
-                self._finish(state, {
-                    **result, "code": "PRICE_UPDATE_UNKNOWN", "message": "并发调价仍在处理，结果待核实",
-                }, "UNKNOWN")
-            else:
-                self._finish(state, result, "FAILED")
+            self._finish(state, result, "FAILED")
             return
         self._finish(state, result, "REJECTED")
 
     def _verify(self, state: TaskState, deadline: float) -> None:
         task = state.task
+        self.service.flush_receipt(self.access.client_id, task.request_id)
         record = self.service.store.get(self.access.client_id, task.request_id)
         if record is None:
             missing = {
@@ -217,7 +226,7 @@ class PricingWorkflow:
 
         # Reserve the attempt before the read so a crash cannot reset the persisted budget.
         state = replace(state, verification_attempts=state.verification_attempts + 1)
-        self.store.save(state)
+        self.store.save(state, reservation=True)
         result = self.service.get_price(
             self.access, shop=task.shop, seller_sku=task.seller_sku,
             marketplace=task.marketplace, request_id=task.request_id,
@@ -305,7 +314,15 @@ class PricingWorkflow:
         if self._result_client is None or state.delivery_status not in {"PENDING", "RESEND_PENDING"}:
             raise ValueError("Invalid pending delivery")
         manual = state.delivery_status == "RESEND_PENDING"
-        attempt = self._result_client.send(outcome)
+        # A known HTTP response needs only a local write retry. A process restart
+        # loses this cache and can redeliver the original request_id and payload.
+        key = state.task.request_id
+        pending = self._pending_deliveries.get(key)
+        if pending is not None and pending[0] == state.delivery_attempts:
+            attempt = pending[1]
+        else:
+            attempt = self._result_client.send(outcome)
+            self._pending_deliveries[key] = (state.delivery_attempts, attempt)
         delays = self._policy.delivery_retry_delays
         next_attempt = None
         if attempt.delivered:
@@ -319,5 +336,6 @@ class PricingWorkflow:
             state, next_attempt_at=next_attempt, delivery_status=delivery_status,
             delivery_attempts=state.delivery_attempts + 1, delivery_http_status=attempt.http_status,
         ), event=(self._clock(), "RESEND" if manual else "DELIVERY", delivery_status, attempt.error))
+        self._pending_deliveries.pop(key, None)
         if delivery_status == "FAILED":
             _LOG.error("result delivery failed request=%r reason=%s", state.task.request_id, attempt.error)

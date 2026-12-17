@@ -1,11 +1,16 @@
 import json
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from time import time
 
 from .contract import Target, ToolResult, format_money, parse_amount, request_fingerprint, resolve_target
 from .store import ExecutionStore
+
+
+_FINAL_RESULTS = {"CONFIRMED", "NO_CHANGE", "FAILED", "REJECTED"}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -65,8 +70,9 @@ def read_state(row: sqlite3.Row) -> TaskState:
 
 
 class WorkflowStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, clock: Callable[[], float] = time):
         self.path = path
+        self._clock = clock
         with closing(self.connect()) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS pricing_tasks (
@@ -120,6 +126,66 @@ class WorkflowStore:
                     consecutive_errors = excluded.consecutive_errors
             """, (client_id, status, now, progress, errors))
 
+    @staticmethod
+    def _resume_state(row: sqlite3.Row, now: float, timeout: float) -> TaskState | None:
+        state = read_state(row)
+        if state.outcome is not None:
+            # A manual review may have changed the execution since the original callback.
+            outcome = state.outcome
+            if (outcome.get("status") not in _FINAL_RESULTS | {"UNKNOWN"}
+                    or outcome.get("shop") != state.task.shop
+                    or outcome.get("seller_sku") != state.task.seller_sku
+                    or outcome.get("marketplace") != state.task.marketplace):
+                return None
+            return state
+        if state.task.normalized()[2] != row["fingerprint"]:
+            return None
+        data = json.loads(row["result"])["data"]
+        status = row["status"]
+        if data["request_id"] != state.task.request_id or data["execution_status"] != status:
+            return None
+        if status in {"PRECHECK", "SUBMITTING"}:
+            # Rejoin the owner via the idempotent claim, without starting the P3 clock.
+            return state
+        if status in {"SUBMITTED", "UNKNOWN"}:
+            if not row["occupied"] or not isinstance(data.get("observed_at"), str):
+                return None
+        elif status not in _FINAL_RESULTS:
+            return None
+        if state.verification_deadline is not None:
+            return state
+        # _verify consumes terminal receipts before checking the P3 budget.
+        observed = data.get("observed_at")
+        return replace(state, verification_deadline=now + timeout,
+                       precheck_observed_at=observed if isinstance(observed, str) else None)
+
+    def resume_storage_faults(self, client_id: str, now: float, timeout: float) -> None:
+        """Recover the last durable stage without replaying a completed submission."""
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("""
+                SELECT t.*, e.fingerprint, e.result, e.status, e.occupied
+                FROM pricing_tasks t LEFT JOIN executions e USING(client_id, request_id)
+                JOIN workflow_events f ON f.id = (
+                    SELECT max(id) FROM workflow_events w WHERE w.client_id=t.client_id
+                    AND w.request_id=t.request_id AND w.kind='FAULT')
+                WHERE t.client_id=? AND t.next_attempt_at IS NULL
+                  AND t.delivery_status IN ('NOT_READY','PENDING','RESEND_PENDING')
+                  AND f.status='ISOLATED' AND f.detail='OperationalError'
+            """, (client_id,)).fetchall()
+            for row in rows:
+                try:
+                    state = self._resume_state(row, now, timeout)
+                except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+                    continue
+                if state is None:
+                    continue
+                db.execute("""
+                    UPDATE pricing_tasks SET next_attempt_at=?, verification_deadline=?, precheck_observed_at=?
+                    WHERE client_id=? AND request_id=?
+                """, (now, state.verification_deadline, state.precheck_observed_at, client_id, state.task.request_id))
+                self.event(db, client_id, state.task.request_id, now, "FAULT", "RESUMED")
+
     def fault(
         self, client_id: str, request_id: str, now: float, error: str, delays: tuple[float, ...], *, transient: bool,
     ) -> str:
@@ -127,7 +193,11 @@ class WorkflowStore:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             count = db.execute("""
-                SELECT count(*) FROM workflow_events WHERE client_id=? AND request_id=? AND kind='FAULT'
+                SELECT count(*) FROM workflow_events WHERE client_id=?1 AND request_id=?2
+                    AND kind='FAULT' AND status='RETRY' AND id > coalesce((
+                        SELECT max(id) FROM workflow_events WHERE client_id=?1 AND request_id=?2
+                            AND kind='FAULT' AND status='RESUMED'
+                    ), 0)
             """, (client_id, request_id)).fetchone()[0]
             # A P2 client error can leave UNKNOWN before a P3 schedule exists. Resume by
             # request ID, never decode the execution JSON in the fault handler itself.
@@ -185,6 +255,7 @@ class WorkflowStore:
     def save(
         self, state: TaskState, *, exhausted: ToolResult | None = None,
         event: tuple[float, str, str, str | None] | None = None,
+        reservation: bool = False,
     ) -> bool:
         with closing(self.connect()) as db, db:
             if exhausted is not None:
@@ -207,6 +278,15 @@ class WorkflowStore:
             ))
             if cursor.rowcount != 1:
                 raise RuntimeError("Missing pricing task during save")
+            # Reserving a P3 attempt is not a successful step: its HTTP read or
+            # final save may still fail. Preserve the fault budget until then.
+            if not reservation:
+                last = db.execute("""
+                    SELECT status FROM workflow_events
+                    WHERE client_id=? AND request_id=? AND kind='FAULT' ORDER BY id DESC LIMIT 1
+                """, (state.client_id, state.task.request_id)).fetchone()
+                if last and last["status"] == "RETRY":
+                    self.event(db, state.client_id, state.task.request_id, self._clock(), "FAULT", "RESUMED")
             if event is not None:
                 self.event(db, state.client_id, state.task.request_id, *event)
             return True

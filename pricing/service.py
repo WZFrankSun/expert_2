@@ -1,7 +1,9 @@
 import re
+import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from threading import Lock
 
 from integrations.sp_http import SpHttpClient, UpstreamError
 
@@ -104,6 +106,25 @@ class PricingService:
     def __init__(self, http: SpHttpClient, store: ExecutionStore):
         self.http = http
         self.store = store
+        self._release_lock = Lock()
+        self._pending_releases: dict[tuple[str, str], ToolResult] = {}
+        self._pending_receipts: dict[tuple[str, str], tuple[str, ToolResult]] = {}
+
+    def _release_interrupted(self, client_id: str, request_id: str, result: ToolResult) -> None:
+        # Called under the claim lock. Never let a delayed cleanup release a new P1 owner.
+        key = (client_id, request_id)
+        self._pending_releases[key] = result
+        self.store.put_result(client_id, request_id, "PRECHECK", "PRECHECK", result, retry_precheck=True)
+        self._pending_releases.pop(key)
+
+    def flush_receipt(self, client_id: str, request_id: str) -> None:
+        # A failed write leaves SUBMITTING occupied. Only replay the conditional
+        # SQLite write. After process loss startup recovery takes over as UNKNOWN.
+        key = (client_id, request_id)
+        pending = self._pending_receipts.get(key)
+        if pending is not None:
+            self.store.put_result(client_id, request_id, "SUBMITTING", *pending)
+            self._pending_receipts.pop(key, None)
 
     def get_price(
         self, access: ClientAccess, *, shop: str, seller_sku: str, marketplace: str,
@@ -148,44 +169,55 @@ class PricingService:
             data["reason"] = reason
         if not dry_run:
             fingerprint = request_fingerprint(target, approval_id, operator_id, price, expected, reason)
-            claim = self.store.claim(access.client_id, request_id, fingerprint, target, _execution("PRECHECK", data))
+            with self._release_lock:
+                pending = self._pending_releases.get((access.client_id, request_id))
+                if pending is not None:
+                    self._release_interrupted(access.client_id, request_id, pending)
+                claim = self.store.claim(access.client_id, request_id, fingerprint, target, _execution("PRECHECK", data))
             if claim.kind == "conflict":
                 return tool_result("REQUEST_ID_CONFLICT", "请求编号已用于其他参数")
             if claim.kind == "busy":
                 return tool_result("LISTING_BUSY", "该标的已有在途调价", retryable=True)
             if claim.kind == "replay" and claim.record is not None:
+                if claim.record.status == "SUBMITTING":
+                    self.flush_receipt(access.client_id, request_id)
+                    return self._receipt(access.client_id, request_id)
                 return claim.record.result
 
         try:
             status, preview = self._precheck(target, price, expected, data, dry_run)
-        except Exception:
-            # Only the owner of the P1 claim may release it on an unexpected read failure.
-            if not dry_run:
-                self.store.put_result(
-                    access.client_id, request_id, "PRECHECK", "PRECHECK",
-                    _execution("PRECHECK", data, tool_result("UPSTREAM_READ_FAILED", "预查中断", retryable=True)),
-                    retry_precheck=True,
-                )
-            raise
-        if dry_run:
-            return preview
-        if status != "SUBMITTING":
-            self.store.put_result(
+            if dry_run:
+                return preview
+            saved = self.store.put_result(
                 access.client_id, request_id, "PRECHECK", status, preview,
                 retry_precheck=status == "PRECHECK",
             )
-            return preview
-        if not self.store.put_result(access.client_id, request_id, "PRECHECK", "SUBMITTING", preview):
+        except Exception:
+            # Only the P1 owner may release a failed read or transition. The conditional
+            # write cannot roll back a SUBMITTING transition that actually committed.
+            if not dry_run:
+                interrupted = _execution("PRECHECK", data, tool_result("UPSTREAM_READ_FAILED", "预查中断", retryable=True))
+                with self._release_lock:
+                    self._release_interrupted(access.client_id, request_id, interrupted)
+            raise
+        if not saved:
             return self._receipt(access.client_id, request_id)
+        if status != "SUBMITTING":
+            return preview
         try:
             status, result = self._submit(target, price, preview["data"])
         except Exception:
             # Once P2 started, even an unexpected client/decoder error requires readback only.
-            self.store.put_result(
-                access.client_id, request_id, "SUBMITTING", "UNKNOWN", _execution("UNKNOWN", preview["data"]),
-            )
+            self._pending_receipts[access.client_id, request_id] = ("UNKNOWN", _execution("UNKNOWN", preview["data"]))
+            self.flush_receipt(access.client_id, request_id)
             raise
-        if not self.store.put_result(access.client_id, request_id, "SUBMITTING", status, result):
+        try:
+            saved = self.store.put_result(access.client_id, request_id, "SUBMITTING", status, result)
+        except sqlite3.OperationalError:
+            self._pending_receipts[access.client_id, request_id] = (status, result)
+            self.flush_receipt(access.client_id, request_id)
+            return self._receipt(access.client_id, request_id)
+        if not saved:
             return self._receipt(access.client_id, request_id)
         return result
 
@@ -239,6 +271,7 @@ class PricingService:
         return record.result
 
     def _verify(self, client_id: str, request_id: str, target: Target) -> ToolResult:
+        self.flush_receipt(client_id, request_id)
         record = self.store.get(client_id, request_id)
         if record is None:
             return tool_result("REQUEST_NOT_FOUND", "没有找到该请求")

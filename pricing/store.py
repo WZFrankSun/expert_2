@@ -196,6 +196,9 @@ class ExecutionStore:
             rows = db.execute(
                 "SELECT * FROM executions WHERE occupied = 1 AND status IN ('PRECHECK', 'SUBMITTING')",
             ).fetchall()
+            has_tasks = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pricing_tasks'"
+            ).fetchone()
             for row in rows:
                 record = _record(row)
                 was_submitting = record.status == "SUBMITTING"
@@ -208,3 +211,10 @@ class ExecutionStore:
                     "data": {**record.result["data"], "execution_status": status},
                 }
                 self._put(db, record.client_id, record.request_id, record.status, status, result, not was_submitting)
+                if was_submitting and has_tasks:
+                    # Older workers started the P3 clock while P2 was still in flight.
+                    db.execute("""
+                        UPDATE pricing_tasks SET verification_deadline=NULL
+                        WHERE client_id=? AND request_id=? AND delivery_status='NOT_READY'
+                          AND verification_attempts=0 AND verification_deadline IS NOT NULL
+                    """, (record.client_id, record.request_id))
