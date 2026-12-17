@@ -26,6 +26,7 @@ class Record:
     offset: int
     key: bytes | None
     value: bytes | None
+    timestamp_ms: int | None = None
 
 
 def event_id(record: Record) -> str:
