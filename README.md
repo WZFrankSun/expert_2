@@ -6,7 +6,7 @@
 |---|---|---|
 | MCP 直接调用（默认） | 客户端连接 `/mcp`，调用查价或改价工具 | 调用方用原 `request_id` 主动回查，见第 6 节 |
 | 后台异步任务（可选） | 通过 `PricingWorkflow.enqueue()` 保存已确认任务，启用工作流 | 工作流自动回查，可通过 HTTP 回传本轮结果，见第 7 节 |
-| Kafka 任务入口（规划中） | 尚未接入真实消费，`KAFKA_ENABLED` 保持 `false` | 计划复用同一后台工作流 |
+| Kafka 任务入口（默认关闭） | 需先集成 P1 通知模块并完成第 9 节核验 | 与 MCP 共用调价服务及后台工作流 |
 
 **只有已入队的任务才由后台调度。** 开启工作流不会自动接管普通 MCP 请求。收到 `SUBMITTED` 只表示已受理，读到目标价且币种与预查一致后才能标记 `CONFIRMED`。
 
@@ -132,7 +132,7 @@ RESULT_RETRY_CODES=
 ```
 
 - 启用后台处理前核对刊登地址、SQLite 路径和调用方。设置 `WORKFLOW_ENABLED=true` 后会执行该调用方已入队的到期任务，**可能正式改价**。须开启 MCP 读写权限并配置店铺、站点白名单。离线测试请使用上面的模拟命令。
-- 后台与 MCP 共用调价服务。普通 MCP 提交仍按原请求编号主动回查。模拟任务通过 `PricingWorkflow.enqueue` 入队。关闭 MCP 时不注册 /mcp 路由，仍启动 ASGI 进程并使用 MCP_CLIENT_ID 和相同授权配置。两个入口不能同时关闭。真实 Kafka 暂未接入，开启会报错。
+- 后台与 MCP 共用调价服务。普通 MCP 提交仍按原请求编号主动回查。模拟任务通过 `PricingWorkflow.enqueue` 入队。关闭 MCP 时不注册 /mcp 路由，仍启动 ASGI 进程并使用 MCP_CLIENT_ID 和相同授权配置。两个入口不能同时关闭。Kafka 配置、依赖和验收要求见第 9 节。
 - 间隔单位均为秒。P1 首次失败后默认重试三次，P3 默认最多查三次，受 60 秒调度窗口限制。P1 耗尽后同编号重放只返回失败，重新执行需新编号。P2 结果不明时只回查。
 - HTTP 回传要求启用工作流并设置 RESULT_CALLBACK_ENABLED=true 和 RESULT_CALLBACK_URL，可选独立 Bearer Token。关闭回传时新结果记为 DISABLED，不自动补发。已有 PENDING 记录暂停，重新启用时恢复。正式接收协议待确认。
 - 模拟协议默认按 HTTP 2xx 确认。若接收端约定返回整数业务码，设置 `RESULT_SUCCESS_CODE` 后须同时满足 2xx 和 JSON 顶层整数 `code` 与配置相等。此模式下空响应（含 204）、非法 JSON、超过 64 KiB 或缺失整数码均记为 `INVALID_ACK`。仅 `RESULT_RETRY_CODES` 指定的逗号分隔业务失败码参与重试。超时、连接异常、HTTP 408、429 和 5xx 沿用有限退避。正式成功码、可重试码和去重方式待平台确认。
@@ -176,3 +176,53 @@ uv run --no-sync python -m mcp_server.admin history REQ-001
 ```
 
 仅允许对 FAILED 回传发起单次补发。命令返回 RESEND_PENDING 代表已排队，需由启用回传的工作流发送。通过 history 查看 RESEND 事件的实际结果。补发只使用原始结果，即使后续人工回查改变了执行结论，也不会把历史 UNKNOWN 替换为新状态。操作前核对平台是否已收件及是否支持去重。
+
+## 9. Kafka 服务装配与运维
+
+默认保持 `KAFKA_ENABLED=false`。启用工作流可能执行库内已有改价任务。
+本阶段只用模拟刊登服务、临时数据库和隔离消息源验收。真实联调及生产启动另行授权。
+
+### 配置与依赖
+
+- 先集成 P1 的 `pricing.notices`、`notice_store`、`notice_spool` 和 `durable`。服务持有唯一数据库锁并完成一次启动恢复后，Kafka 和后台调价共用同一个工作流。缺少通知实现或持久卷核验失败时不消费，监控保持可访问。正式异常 HTTP 协议尚未确认，默认仅可靠保存并统计积压。测试可注入同一 P1 通知入口及其发送实例。
+- `WORKFLOW_ENABLED=true`，启用 MCP 读写权限并配置授权店铺和站点。按需选择是否开放 MCP 路由。配置 `KAFKA_BOOTSTRAP_SERVERS`、`KAFKA_TOPIC`、`KAFKA_DLQ_TOPIC`、`KAFKA_GROUP_ID`、`KAFKA_SOURCE_ID`、`KAFKA_TOPIC_INSTANCE_ID`。输入与死信 Topic 分开，使用专用消费组。管理方须预建 Topic、禁止自动创建、核验容量和 ACL，DLQ 默认保留 30 天，仅授权人员可读，禁止自动重放。
+- `KAFKA_SECURITY_PROTOCOL` 使用 SSL 或 SASL_SSL。按需指定 `KAFKA_CA_FILE`。SASL_SSL 通过运行环境注入 `KAFKA_SASL_MECHANISM`、`KAFKA_SASL_USERNAME` 和 `KAFKA_SASL_PASSWORD`。明文仅限 `KAFKA_LOCAL_TEST=true` 的本机隔离环境。
+- `NOTICE_SPOOL_DIR` 使用预先配置的私有持久卷绝对路径，卷内 `.volume-id` 必须匹配 `NOTICE_VOLUME_ID`。禁止临时目录兜底。暂存仅用于异常通知，不能替代业务任务入库。
+- `KAFKA_REGISTRATION_FILE` 指向独立受控的 UTF-8 签认记录，格式示例如下。分区号映射到首次批准的下一条位置。运行时只读登记，使用 Broker 已提交位置恢复。新增分区须单独签认。Topic 重建必须更新实例编号和登记，禁止沿用旧身份。
+
+```json
+{"source_id":"dev","topic_instance_id":"v1","topic":"prices","group_id":"pricing-test","offsets":{"0":41,"1":23}}
+```
+
+### 首次部署逐分区初始化
+
+以下命令由 Kafka 管理人员在对应环境使用。停止该组所有实例并禁止自动拉起。核对集群、来源和权限，确认没有活动成员。先只读查询。
+
+```bash
+bin/kafka-consumer-groups.sh --bootstrap-server "$BROKERS" --command-config "$CFG" --group "$GROUP" --describe --state
+bin/kafka-consumer-groups.sh --bootstrap-server "$BROKERS" --command-config "$CFG" --group "$GROUP" --describe
+bin/kafka-get-offsets.sh --bootstrap-server "$BROKERS" --command-config "$CFG" --topic "$TOPIC" --time earliest
+bin/kafka-get-offsets.sh --bootstrap-server "$BROKERS" --command-config "$CFG" --topic "$TOPIC" --time latest
+```
+
+双方逐分区核对积压、审批及历史执行，记录原位置、边界、目标、依据、核验人和时间。
+`P` 是单个分区号。`NEXT` 是下一条应读位置，必须满足 beginning ≤ NEXT ≤ end。只预览当前分区。
+
+```bash
+bin/kafka-consumer-groups.sh --bootstrap-server "$BROKERS" --command-config "$CFG" --group "$GROUP" --reset-offsets --topic "${TOPIC}:${P}" --to-offset "$NEXT" --dry-run
+```
+
+单独取得写入授权后，复核组仍停机、预览分区及新位置完全一致且不会覆盖已有有效位置，再执行并立即回读。禁止将执行命令串入预览脚本。
+
+```bash
+bin/kafka-consumer-groups.sh --bootstrap-server "$BROKERS" --command-config "$CFG" --group "$GROUP" --reset-offsets --topic "${TOPIC}:${P}" --to-offset "$NEXT" --execute
+bin/kafka-consumer-groups.sh --bootstrap-server "$BROKERS" --command-config "$CFG" --group "$GROUP" --describe
+```
+
+确认 CURRENT-OFFSET 等于 NEXT 并保存脱敏回执。逐一重复，全部核验后才启动。部分失败时保持停机，保留成功项。正常重启禁止重置。缺失或越界的分区暂停等人工处理，禁止自动选择 earliest 或 latest。
+
+### 监控、故障与回退
+
+启用 Kafka 时设置 `MONITORING_ENABLED=true` 和独立的 `MONITORING_TOKEN`。仅允许内部授权采集端通过 Bearer 请求头访问 `/health/live`、`/health/ready` 和 `/metrics`。运维必须采集 DEGRADED、UNAVAILABLE、恢复、Lag、暂停与通知积压，结合 Broker 心跳指标告警。部分故障仍返回就绪 200，外部故障不会使存活检查失败。使用 `python -m mcp_server.admin kafka-status` 只读检查最近快照及过期标记。
+
+临时分区故障按 2、5、10、30 秒退避，全库故障暂停并探测恢复。鉴权、持久卷、登记或位置异常需人工核实，纠正后受控重启。停机先停止派发并有界排空，完成写入后释放锁。回退前核对在途提交和 UNKNOWN，先停消费，再按需隔离工作流。仅关闭 Kafka 不会取消已入队任务。禁止清库、回退 Offset 或启动不识别审批锁的旧版写入。
