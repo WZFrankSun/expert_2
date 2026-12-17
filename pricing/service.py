@@ -175,7 +175,7 @@ class PricingService:
                     self._release_interrupted(access.client_id, request_id, pending)
                 claim = self.store.claim(access.client_id, request_id, fingerprint, target, _execution("PRECHECK", data))
             if claim.kind == "conflict":
-                return tool_result("REQUEST_ID_CONFLICT", "请求编号已用于其他参数")
+                return tool_result("REQUEST_ID_CONFLICT", "请求编号已被占用或请求参数不一致")
             if claim.kind == "busy":
                 return tool_result("LISTING_BUSY", "该标的已有在途调价", retryable=True)
             if claim.kind == "replay" and claim.record is not None:
