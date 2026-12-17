@@ -2,12 +2,12 @@ import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from time import time
 
 from .contract import PricingTask, ToolResult
-from .store import ExecutionStore, request_conflict
+from .store import ExecutionStore, check_request
 
 
 _FINAL_RESULTS = {"CONFIRMED", "NO_CHANGE", "FAILED", "REJECTED"}
@@ -27,6 +27,7 @@ class TaskState:
     delivery_status: str
     delivery_attempts: int
     delivery_http_status: int | None
+    newly_enqueued: bool = field(default=False, compare=False)
 
 
 def read_state(row: sqlite3.Row) -> TaskState:
@@ -208,8 +209,7 @@ class WorkflowStore:
         payload = json.dumps(asdict(task), ensure_ascii=False)
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if request_conflict(db, client_id, task.request_id, fingerprint):
-                raise ValueError("请求编号已用于其他调用方或调价任务参数")
+            check_request(db, client_id, task.request_id, fingerprint)
             inserted = db.execute("""
                 INSERT INTO pricing_tasks (client_id, request_id, task, next_attempt_at) VALUES (?, ?, ?, ?)
                 ON CONFLICT (client_id, request_id) DO NOTHING
@@ -219,7 +219,7 @@ class WorkflowStore:
             row = self.find(db, client_id, task.request_id)
             if row is None:
                 raise RuntimeError("调价任务未写入持久存储")
-            return read_state(row)
+            return replace(read_state(row), newly_enqueued=inserted.rowcount == 1)
 
     def due_row(self, client_id: str, now: float, *, deliver: bool = True) -> sqlite3.Row | None:
         with closing(self.connect()) as db:

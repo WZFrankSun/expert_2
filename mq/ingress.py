@@ -1,12 +1,17 @@
 """Kafka isolation boundary. The caller retains ownership of offset commits."""
 
+import asyncio
 import base64
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from time import time
 
-from .contract import InvalidMessage, Record
+from pricing.store import RequestConflict
+from pricing.workflow import PricingWorkflow
+
+from .contract import InvalidMessage, Record, decode
 from .events import EventStore, event_fields
 
 _LOG = logging.getLogger(__name__)
@@ -52,3 +57,29 @@ async def isolate(record: Record, error: InvalidMessage, dlq: Dlq, events: Event
         _LOG.error("kafka_unidentified_message event_id=%s code=%s", fields["event_id"], fields["error_code"])
         return
     await events.persist(record, error, now)
+
+
+class Ingress:
+    """Handle a single delivery, leaving offset ownership with the caller."""
+
+    def __init__(self, workflow: PricingWorkflow, dlq: Dlq, events: EventStore, *, executor: ThreadPoolExecutor):
+        self._workflow = workflow
+        self._dlq = dlq
+        self._events = events
+        self._executor = executor
+
+    async def handle(self, record: Record) -> str:
+        try:
+            task = decode(record)
+        except InvalidMessage as error:
+            await isolate(record, error, self._dlq, self._events)
+            return "ISOLATED"
+
+        try:
+            loop = asyncio.get_running_loop()
+            state = await loop.run_in_executor(self._executor, self._workflow.enqueue, task)
+        except RequestConflict:
+            error = InvalidMessage("REQUEST_ID_CONFLICT", task.request_id)
+            await isolate(record, error, self._dlq, self._events)
+            return "ISOLATED"
+        return "ENQUEUED" if state.newly_enqueued else "DUPLICATE"

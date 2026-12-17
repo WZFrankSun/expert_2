@@ -38,26 +38,46 @@ def _record(row: sqlite3.Row) -> ExecutionRecord:
     )
 
 
-def request_conflict(db: sqlite3.Connection, client_id: str, request_id: str, fingerprint: str) -> bool:
+class RequestConflict(ValueError):
+    """A valid stored identity belongs to a different owner or request."""
+
+
+class InvalidStoredRequest(RuntimeError):
+    """Do not acknowledge a broker record on inconclusive storage evidence."""
+
+
+def check_request(db: sqlite3.Connection, client_id: str, request_id: str, fingerprint: str) -> None:
     """Compare both entries under the writer lock, even before the first precheck."""
+    stored = None
     for table, field in (("executions", "fingerprint"), ("pricing_tasks", "task")):
         # Standalone stores may not have initialized the other table.
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             continue
         rows = db.execute(f"SELECT client_id, {field} FROM {table} WHERE request_id = ?", (request_id,))
         for owner, value in rows:
-            if owner != client_id:
-                return True
             if table == "pricing_tasks":
                 try:
                     task = PricingTask(**json.loads(value))
                     _, _, value = task.normalized()
                 except (TypeError, ValueError, RecursionError):
-                    return True
+                    raise InvalidStoredRequest("Unreadable stored task") from None
                 if task.request_id != request_id:
-                    return True
-            if value != fingerprint:
-                return True
+                    raise InvalidStoredRequest("Inconsistent stored request identity")
+            if not isinstance(value, str) or not value or not owner:
+                raise InvalidStoredRequest("Missing stored request identity")
+            if stored is not None and stored != (owner, value):
+                raise InvalidStoredRequest("Conflicting stored request identities")
+            stored = (owner, value)
+    if stored is not None and stored != (client_id, fingerprint):
+        raise RequestConflict("请求编号已用于其他调用方或调价任务参数")
+
+
+def request_conflict(db: sqlite3.Connection, client_id: str, request_id: str, fingerprint: str) -> bool:
+    # Preserve the conservative MCP and precheck-closure contract.
+    try:
+        check_request(db, client_id, request_id, fingerprint)
+    except (RequestConflict, InvalidStoredRequest):
+        return True
     return False
 
 
