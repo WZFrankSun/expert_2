@@ -21,6 +21,14 @@ class ExecutionRecord:
     status: str
     result: ToolResult
     retry_precheck: bool
+    submission_t0: float | None = None
+
+
+@dataclass(frozen=True)
+class SubmissionReceipt:
+    result: ToolResult
+    event_at: float | None
+    known_not_submitted: bool = False
 
 
 @dataclass(frozen=True)
@@ -34,7 +42,7 @@ def _record(row: sqlite3.Row) -> ExecutionRecord:
         row["client_id"], row["request_id"], row["fingerprint"],
         Target(row["shop"], row["shop_code"], row["seller_sku"],
                row["marketplace"], row["marketplace_id"]),
-        row["status"], json.loads(row["result"]), bool(row["retry_precheck"]),
+        row["status"], json.loads(row["result"]), bool(row["retry_precheck"]), row["submission_t0"],
     )
 
 
@@ -104,6 +112,9 @@ class ExecutionStore:
                     result TEXT NOT NULL, event_at TEXT NOT NULL
                 );
             """)
+            db.execute("BEGIN IMMEDIATE")
+            if not any(row[1] == "submission_t0" for row in db.execute("PRAGMA table_info(executions)")):
+                db.execute("ALTER TABLE executions ADD COLUMN submission_t0 REAL")
             approval.initialize(db)
 
     def _connect(self) -> sqlite3.Connection:
@@ -185,7 +196,7 @@ class ExecutionStore:
             if row is None:
                 approval.register(db, target, approval_id, fingerprint, owner, when)
                 db.execute(
-                    "INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PRECHECK', ?, 1, 0, ?)",
+                    "INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PRECHECK', ?, 1, 0, ?, NULL)",
                     (client_id, request_id, fingerprint, *astuple(target), payload, when),
                 )
             else:
@@ -212,7 +223,7 @@ class ExecutionStore:
         # without binding the approval to a request that never won a claim.
         never_claimed = ExecutionStore._find(db, client_id, request_id) is None
         changed = db.execute("""
-            INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FAILED', ?, 0, 0, ?)
+            INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FAILED', ?, 0, 0, ?, NULL)
             ON CONFLICT(client_id, request_id) DO UPDATE SET
                 status = 'FAILED', result = excluded.result, retry_precheck = 0, updated_at = excluded.updated_at
             WHERE executions.fingerprint = excluded.fingerprint AND executions.status = 'PRECHECK'
@@ -242,6 +253,16 @@ class ExecutionStore:
             self._audit(db, client_id, request_id, status, payload, when)
         return bool(changed)
 
+    def save_receipt(self, client_id: str, request_id: str, receipt: SubmissionReceipt) -> bool:
+        data = receipt.result["data"]
+        status = data["execution_status"]
+        if data["request_id"] != request_id or status not in {"SUBMITTED", "UNKNOWN", "FAILED", "REJECTED"}:
+            raise ValueError("Invalid submission receipt")
+        if (status in {"SUBMITTED", "UNKNOWN"}) != (receipt.event_at is not None):
+            raise ValueError("Invalid submission clock")
+        return self.put_result(client_id, request_id, "SUBMITTING", status, receipt.result,
+                               known_not_submitted=receipt.known_not_submitted, event_at=receipt.event_at)
+
     def put_result(
         self,
         client_id: str,
@@ -252,11 +273,21 @@ class ExecutionStore:
         *,
         retry_precheck: bool = False,
         known_not_submitted: bool = False,
+        event_at: float | None = None,
     ) -> bool:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            return self._put(db, client_id, request_id, expected_status, status, result, retry_precheck,
-                             known_not_submitted)
+            saved = self._put(db, client_id, request_id, expected_status, status, result, retry_precheck,
+                              known_not_submitted)
+            if saved and event_at is not None:
+                db.execute("""UPDATE executions SET submission_t0=?
+                              WHERE client_id=? AND request_id=? AND submission_t0 IS NULL""",
+                           (event_at, client_id, request_id))
+                if any(r[1] == "submission_t0" for r in db.execute("PRAGMA table_info(pricing_tasks)")):
+                    db.execute("""UPDATE pricing_tasks SET submission_t0=?
+                                  WHERE client_id=? AND request_id=? AND submission_t0 IS NULL""",
+                               (event_at, client_id, request_id))
+            return saved
 
     def recover_on_start(self) -> None:
         with closing(self._connect()) as db, db:

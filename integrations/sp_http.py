@@ -1,11 +1,20 @@
 import json
 from contextlib import nullcontext
 from decimal import Decimal, DecimalException
+from time import time
 from urllib.parse import quote
 
 import requests
 
 from pricing.contract import Target, normalize_issues
+
+
+class SubmissionResponse(dict):
+    """Transport timestamp kept out of the public JSON payload."""
+
+    def __init__(self, data, received_at: float):
+        super().__init__(data)
+        self.received_at = received_at
 
 
 class UpstreamError(Exception):
@@ -17,12 +26,14 @@ class UpstreamError(Exception):
         server_code: int | str | None = None,
         data: dict[str, object] | None = None,
         known_not_submitted: bool = False,
+        detected_at: float | None = None,
     ):
         super().__init__(message)
         self.http_status = http_status
         self.server_code = server_code
         self.data = data
         self.known_not_submitted = known_not_submitted
+        self.detected_at = detected_at
 
 
 class SpHttpClient:
@@ -78,16 +89,20 @@ class SpHttpClient:
         payload = fields[:-1] + ', "new_price": ' + format(new_price, "f") + "}"
         try:
             with self._connection() as session:
-                response = session.post(
-                    f"{self.base_url}/api/sp/price",
-                    data=payload,
-                    headers={"X-API-Key": self._api_key, "Content-Type": "application/json"},
-                    timeout=self._post_timeout,
-                    allow_redirects=False,
-                )
+                try:
+                    response = session.post(
+                        f"{self.base_url}/api/sp/price",
+                        data=payload,
+                        headers={"X-API-Key": self._api_key, "Content-Type": "application/json"},
+                        timeout=self._post_timeout,
+                        allow_redirects=False,
+                    )
+                except requests.RequestException:
+                    raise UpstreamError("暂时无法确认刊登服务是否收到改价", detected_at=time()) from None
+                received_at = time()
         except requests.RequestException:
-            raise UpstreamError("暂时无法确认刊登服务是否收到改价") from None
-        return self._unwrap(response)
+            raise UpstreamError("暂时无法确认刊登服务是否收到改价", detected_at=time()) from None
+        return SubmissionResponse(self._unwrap(response), received_at)
 
     def _unwrap(self, response: requests.Response) -> dict[str, object]:
         status = response.status_code

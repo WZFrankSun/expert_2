@@ -194,13 +194,22 @@ class PricingWorkflow:
             raise ApprovalReviewRequired
         status = _status(result)
         if status in _AWAITING_VERIFICATION:
-            now = self._clock()
-            deadline = now + self._policy.verification_timeout
+            record = self.service.store.get(state.client_id, state.task.request_id)
+            t0 = record.submission_t0 if record is not None else None
+            if t0 is None:
+                self._finish(state, {
+                    **result, "code": "SUBMISSION_TIME_UNKNOWN", "message": "提交时间无法核实，需人工确认",
+                }, "UNKNOWN")
+                return
+            deadline = t0 + self._policy.verification_timeout
+            if self._clock() >= deadline:
+                self._verification_timeout(state, result)
+                return
             observed_at = result["data"].get("observed_at")
             self.store.save(replace(
                 state, verification_deadline=deadline,
                 precheck_observed_at=observed_at if isinstance(observed_at, str) else None,
-                next_attempt_at=min(now + self._policy.verification_delay(0), deadline),
+                next_attempt_at=min(t0 + self._policy.verification_delay(0), deadline),
             ))
             return
         if status in _FINAL:

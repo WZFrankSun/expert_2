@@ -30,6 +30,7 @@ class TaskState:
     delivery_http_status: int | None
     newly_enqueued: bool = field(default=False, compare=False)
 
+    submission_t0: float | None = None
     version: int = field(default=0, compare=False)
     token: str | None = field(default=None, compare=False, repr=False)
     stage: str = field(default="PRECHECK", compare=False)
@@ -56,7 +57,7 @@ def read_state(row: sqlite3.Row) -> TaskState:
         row["submission_attempts"], row["verification_attempts"], row["verification_deadline"],
         row["precheck_observed_at"], json.loads(row["observation"]), json.loads(row["outcome"]),
         row["delivery_status"], row["delivery_attempts"], row["delivery_http_status"],
-        version=row["version"], stage=row["stage"],
+        submission_t0=row["submission_t0"], version=row["version"], stage=row["stage"],
     )
     if state.task.request_id != row["request_id"]:
         raise ValueError("Invalid stored request identity")
@@ -124,9 +125,14 @@ class WorkflowStore:
                           ON pricing_tasks(client_id, stage, next_attempt_at, request_id)
                           WHERE claim_token IS NULL AND next_attempt_at IS NOT NULL""")
             # Invalidate outstanding leases on legacy admin, fault and recovery updates.
+            # A receipt adds immutable metadata to the active step, without replacing its owner.
+            previous = db.execute("""SELECT sql FROM sqlite_master WHERE type='trigger'
+                                     AND name='invalidate_work_claim'""").fetchone()
+            if previous and "submission_t0" in previous[0]:
+                db.execute("DROP TRIGGER invalidate_work_claim")
             db.execute("""CREATE TRIGGER IF NOT EXISTS invalidate_work_claim
                 AFTER UPDATE OF task, next_attempt_at, delivery_status, outcome, verification_deadline,
-                                paused_at, paused_seconds, submission_t0 ON pricing_tasks
+                                paused_at, paused_seconds ON pricing_tasks
                 WHEN NEW.version=OLD.version
                 BEGIN
                     UPDATE pricing_tasks SET version=version+1, claim_token=NULL
@@ -182,6 +188,11 @@ class WorkflowStore:
             return None
         if state.verification_deadline is not None:
             return state
+        if status in {"SUBMITTED", "UNKNOWN"}:
+            # Return to _submit for idempotent receipt lookup if the original clock is lost.
+            if row["execution_t0"] is None:
+                return state
+            now = row["execution_t0"]
         # _verify consumes terminal receipts before checking the P3 budget.
         observed = data.get("observed_at")
         return replace(state, verification_deadline=now + timeout,
@@ -192,7 +203,7 @@ class WorkflowStore:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute("""
-                SELECT t.*, e.fingerprint, e.result, e.status, e.occupied
+                SELECT t.*, e.fingerprint, e.result, e.status, e.occupied, e.submission_t0 AS execution_t0
                 FROM pricing_tasks t LEFT JOIN executions e USING(client_id, request_id)
                 JOIN workflow_events f ON f.id = (
                     SELECT max(id) FROM workflow_events w WHERE w.client_id=t.client_id
@@ -264,7 +275,8 @@ class WorkflowStore:
             db.execute("BEGIN IMMEDIATE")
             check_request(db, client_id, task.request_id, fingerprint)
             inserted = db.execute("""
-                INSERT INTO pricing_tasks (client_id, request_id, task, next_attempt_at) VALUES (?, ?, ?, ?)
+                INSERT INTO pricing_tasks (client_id, request_id, task, next_attempt_at, submission_t0)
+                VALUES (?1, ?2, ?3, ?4, (SELECT submission_t0 FROM executions WHERE client_id=?1 AND request_id=?2))
                 ON CONFLICT (client_id, request_id) DO NOTHING
             """, (client_id, task.request_id, payload, now))
             if inserted.rowcount:

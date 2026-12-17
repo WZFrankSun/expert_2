@@ -46,7 +46,7 @@ class WorkflowCase(unittest.TestCase):
         self.restart()
 
     def restart(self):
-        self.pricing = PricingService(self.upstream, ExecutionStore(self.path))
+        self.pricing = PricingService(self.upstream, ExecutionStore(self.path), clock=lambda: self.now)
         with self.pricing.store.serving():
             self.pricing.store.recover_on_start()
         client = ResultHttpClient("http://receiver.invalid/mocked-results", session=self.receiver)
@@ -242,8 +242,11 @@ class WorkflowTests(WorkflowCase):
     def test_receipt_write_outage_recovers_in_same_process(self):
         self._isolate_receipt()
         self.upstream.get_item.return_value = quote("42.99")
-        self.assertIsNone(self.run_step(60).outcome)
-        self.assertEqual(self.run_step(2).outcome["status"], "CONFIRMED")
+        state = self.run_step(60)
+        self.assertEqual(state.outcome["status"], "UNKNOWN")
+        self.assertEqual(state.submission_t0, 100)
+        self.assertEqual(state.verification_attempts, 0)
+        self.upstream.get_item.assert_called_once()
         self.assertEqual(self.run_step().delivery_status, "DELIVERED")
         self.upstream.modify_price.assert_called_once()
 
@@ -254,7 +257,8 @@ class WorkflowTests(WorkflowCase):
             for delay, expected in ((0, 2), (2, 5), (5, 10)):
                 self.assertEqual(self.run_step(delay).next_attempt_at, self.now + expected)
         self.upstream.get_item.return_value = quote("42.99")
-        self.assertEqual(self.run_step(10).outcome["status"], "CONFIRMED")
+        self.assertEqual(self.run_step(10).outcome["status"], "UNKNOWN")
+        self.upstream.get_item.assert_called_once()
         self.upstream.modify_price.assert_called_once()
 
     def test_successful_step_resets_consecutive_storage_errors(self):
@@ -293,7 +297,7 @@ class WorkflowTests(WorkflowCase):
 
         return patch.object(self.pricing.store, "put_result", fail)
 
-    def _assert_restart_verifies_once(self):
+    def _assert_restart_requires_manual_check(self):
         self.now += 120
         self.restart()
         self.upstream.get_item.return_value = quote("42.99")
@@ -301,8 +305,15 @@ class WorkflowTests(WorkflowCase):
             state = self.run_step(delay)
             if state.outcome:
                 break
-        self.assertEqual(state.outcome["status"], "CONFIRMED")
+        self.assertEqual(state.outcome["status"], "UNKNOWN")
+        self.assertEqual(state.outcome["code"], "SUBMISSION_TIME_UNKNOWN")
+        self.assertEqual(state.verification_attempts, 0)
+        self.upstream.get_item.assert_called_once()
         self.assertEqual(self.run_step().delivery_status, "DELIVERED")
+        evidence = self.pricing.get_price(self.access, shop=self.task.shop, seller_sku=self.task.seller_sku,
+                                          marketplace=self.task.marketplace, request_id=self.task.request_id)
+        self.assertEqual(evidence["data"]["execution_status"], "CONFIRMED")
+        self.assertEqual(self.workflow.get(self.task.request_id).outcome, state.outcome)
         self.restart()
         self.workflow.enqueue(self.task)
         self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
@@ -319,9 +330,9 @@ class WorkflowTests(WorkflowCase):
         self.assertIsNone(state.next_attempt_at)
         self.assertIsNone(state.outcome)
 
-    def test_isolated_receipt_restarts_in_readback_only(self):
+    def test_isolated_receipt_restart_retains_manual_readback(self):
         self._isolate_receipt()
-        self._assert_restart_verifies_once()
+        self._assert_restart_requires_manual_check()
 
     def test_corrupt_isolated_receipt_stays_isolated(self):
         self._isolate_receipt()
@@ -339,9 +350,9 @@ class WorkflowTests(WorkflowCase):
             self.run_step()
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE pricing_tasks SET verification_deadline=?", (self.now + 60,))
-        self._assert_restart_verifies_once()
+        self._assert_restart_requires_manual_check()
 
-    def test_pending_submission_restart_after_timeout_gets_full_window(self):
+    def test_pending_submission_restart_cannot_reset_window(self):
         self.workflow.enqueue(self.task)
 
         def accepted(*args, **kwargs):
@@ -351,7 +362,7 @@ class WorkflowTests(WorkflowCase):
         self.upstream.modify_price.side_effect = accepted
         with self._fail_transition("SUBMITTED"), self.assertRaises(sqlite3.OperationalError):
             self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
-        self._assert_restart_verifies_once()
+        self._assert_restart_requires_manual_check()
 
     def test_orphan_precheck_retries_without_restart(self):
         self.workflow.enqueue(self.task)
@@ -460,7 +471,7 @@ class WorkflowTests(WorkflowCase):
         self.assertIsNone(outcome["amazon_submission_id"])
         self.upstream.modify_price.assert_called_once()
 
-    def test_restart_after_submitting_resumes_verification_without_another_post(self):
+    def test_restart_after_submitting_keeps_occupancy_without_another_post(self):
         # A process exit bypasses ordinary Exception handlers, unlike a recoverable IO interruption.
         self.upstream.modify_price.side_effect = SystemExit("simulated process stop")
         self.workflow.enqueue(self.task)
@@ -468,9 +479,12 @@ class WorkflowTests(WorkflowCase):
             self.workflow.run_once()
         self.assertEqual(self.pricing.store.get(self.access.client_id, self.task.request_id).status, "SUBMITTING")
         self.restart()
-        self.assertIsNone(self.run_step().outcome)
-        self.upstream.get_item.return_value = quote("42.99")
-        self.assertEqual(self.run_step(after=2).outcome["status"], "CONFIRMED")
+        state = self.run_step()
+        self.assertEqual(state.outcome["status"], "UNKNOWN")
+        self.assertIsNone(state.verification_deadline)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT occupied FROM executions").fetchone()[0], 1)
+        self.upstream.get_item.assert_called_once()
         self.upstream.modify_price.assert_called_once()
 
     def test_existing_mcp_execution_is_reused_and_confirmed_receipt_survives_restart(self):
@@ -514,7 +528,8 @@ class WorkflowTests(WorkflowCase):
             self.assertEqual(submission.result(timeout=5.0)["data"]["execution_status"], "SUBMITTED")
         self.upstream.get_item.return_value = quote("42.99")
         scheduled = self.run_step(after=0.25)
-        self.assertEqual(scheduled.verification_deadline, self.now + self.policy.verification_timeout)
+        self.assertEqual(scheduled.submission_t0, 102)
+        self.assertEqual(scheduled.verification_deadline, 102 + self.policy.verification_timeout)
         self.assertEqual(self.run_step(after=2).outcome["status"], "CONFIRMED")
         self.upstream.modify_price.assert_called_once()
 
