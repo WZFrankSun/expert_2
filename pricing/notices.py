@@ -58,3 +58,21 @@ class NoticeEvent:
             raise ValueError("Invalid notice")
         data["payload"] = base64.b64decode(data["payload"], validate=True)
         return cls(**data)
+
+
+class NoticeIngress:
+    def __init__(self, store, directory, volume_id: str):
+        from .durable import DurableFiles
+
+        self.store = store
+        self.files = DurableFiles(directory, volume_id)
+
+    def save(self, event: NoticeEvent) -> SaveReceipt:
+        from .notice_spool import save
+
+        return save(self.store, self.files, event)
+
+    def reconcile(self, source_id: str) -> int:
+        from .notice_spool import reconcile
+
+        return reconcile(self.store, self.files, source_id)
