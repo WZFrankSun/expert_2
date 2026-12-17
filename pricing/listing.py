@@ -72,8 +72,9 @@ def parse_listing(target: Target, body: dict[str, object], observed_at: datetime
     )
 
 
-def read_listing(http: SpHttpClient, target: Target) -> ListingSnapshot:
-    return parse_listing(target, http.get_item(target), datetime.now(UTC))
+def read_listing(http: SpHttpClient, target: Target, *, timeout: float | None = None) -> ListingSnapshot:
+    item = http.get_item(target) if timeout is None else http.get_item(target, timeout=timeout)
+    return parse_listing(target, item, datetime.now(UTC))
 
 
 def listing_data(snapshot: ListingSnapshot) -> dict[str, object]:

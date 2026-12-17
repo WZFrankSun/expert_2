@@ -11,6 +11,7 @@ from integrations.sp_http import SpHttpClient, SubmissionResponse, UpstreamError
 from .contract import (
     Target, TargetError, ToolResult, format_money, normalize_issues, parse_amount, request_fingerprint, resolve_target,
 )
+from .verification import verification_guard
 from .listing import ListingSnapshot, listing_data, read_listing
 from .store import ExecutionRecord, ExecutionStore, SubmissionReceipt
 
@@ -143,7 +144,10 @@ class PricingService:
         if request_id is not None:
             if not _is_identifier(request_id, 128):
                 return tool_result("INVALID_ARGUMENT", "请求编号无效")
-            return self._verify(access.client_id, request_id, target)
+            with verification_guard(self.store.path, request_id) as guard:
+                if guard is None:
+                    return tool_result("VERIFICATION_BUSY", "该任务正在回查", retryable=True)
+                return self._verify(access.client_id, request_id, target)
         try:
             snapshot = read_listing(self.http, target)
         except UpstreamError as error:
@@ -293,8 +297,17 @@ class PricingService:
             return tool_result("REQUEST_ID_CONFLICT", "回查标的与原请求不符")
         if record.status not in {"UNKNOWN", "SUBMITTED"}:
             return {**record.result, "ok": True}
+        result = self.observe(record)
+        if not result["ok"]:
+            return result
+        status = result["data"]["execution_status"]
+        if not self.store.put_result(client_id, request_id, record.status, status, result):
+            return {**self._receipt(client_id, request_id), "ok": True}
+        return result
+
+    def observe(self, record: ExecutionRecord, timeout: float | None = None) -> ToolResult:
         try:
-            snapshot = read_listing(self.http, target)
+            snapshot = read_listing(self.http, record.target, timeout=timeout)
         except UpstreamError as error:
             return _execution(record.status, record.result["data"], _read_error(error))
         status = self._verified_status(record, snapshot)
@@ -304,10 +317,7 @@ class PricingService:
             data["observed_currency"] = observed["currency"]
         else:
             data.pop("observed_currency", None)
-        result = {**_execution(status, data), "ok": True}
-        if not self.store.put_result(client_id, request_id, record.status, status, result):
-            return {**self._receipt(client_id, request_id), "ok": True}
-        return result
+        return {**_execution(status, data), "ok": True}
 
     @staticmethod
     def _verified_status(record: ExecutionRecord, snapshot: ListingSnapshot) -> str:

@@ -37,7 +37,8 @@ class WorkflowCase(unittest.TestCase):
         self.upstream.modify_price.return_value = {"status": "ACCEPTED", "submissionId": "s1"}
         self.receiver = Mock(spec=requests.Session)
         self.receiver.post.return_value = response(204)
-        self.policy = WorkflowPolicy()
+        # Keep legacy recovery fixtures on an explicit custom schedule.
+        self.policy = WorkflowPolicy(verification_delays=(2, 5, 10))
         self.access = ClientAccess("offline-platform", True, True, frozenset({"H4-A1"}), frozenset({"FR"}))
         self.task = PricingTask(
             request_id="test-request", shop="H4-A1", seller_sku="DEMO-SKU", marketplace="FR",

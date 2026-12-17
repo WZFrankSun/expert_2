@@ -31,6 +31,7 @@ class TaskState:
     newly_enqueued: bool = field(default=False, compare=False)
 
     submission_t0: float | None = None
+    paused_seconds: float = 0.0
     version: int = field(default=0, compare=False)
     token: str | None = field(default=None, compare=False, repr=False)
     stage: str = field(default="PRECHECK", compare=False)
@@ -57,7 +58,8 @@ def read_state(row: sqlite3.Row) -> TaskState:
         row["submission_attempts"], row["verification_attempts"], row["verification_deadline"],
         row["precheck_observed_at"], json.loads(row["observation"]), json.loads(row["outcome"]),
         row["delivery_status"], row["delivery_attempts"], row["delivery_http_status"],
-        submission_t0=row["submission_t0"], version=row["version"], stage=row["stage"],
+        submission_t0=row["submission_t0"], paused_seconds=row["paused_seconds"],
+        version=row["version"], stage=row["stage"],
     )
     if state.task.request_id != row["request_id"]:
         raise ValueError("Invalid stored request identity")
@@ -317,6 +319,30 @@ class WorkflowStore:
             state = replace(state, token=token, version=state.version + 1)
             return WorkLease(state, state.stage, state.version, token)
 
+    def begin_verify(self, lease: WorkLease, now: float) -> bool:
+        state = lease.state
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return db.execute("""
+                UPDATE pricing_tasks SET verification_attempts=verification_attempts+1
+                WHERE client_id=? AND request_id=? AND stage='VERIFY' AND version=? AND claim_token=?
+                  AND verification_attempts=? AND paused_at IS NULL AND verification_deadline>?
+                  AND EXISTS (SELECT 1 FROM executions e WHERE e.client_id=pricing_tasks.client_id
+                              AND e.request_id=pricing_tasks.request_id AND e.status IN ('SUBMITTED','UNKNOWN'))
+            """, (state.client_id, state.task.request_id, lease.version, lease.token,
+                  state.verification_attempts, max(now, self._clock()))).rowcount == 1
+
+    def save_observation(self, executions: ExecutionStore, lease: WorkLease, expected: str, result: ToolResult) -> bool:
+        state = lease.state
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self.find(db, state.client_id, state.task.request_id)
+            if (not row or row["version"] != lease.version or row["claim_token"] != lease.token
+                    or row["paused_at"] is not None or self._clock() >= row["verification_deadline"]):
+                return False
+            return executions._put(db, state.client_id, state.task.request_id,
+                                       expected, result["data"]["execution_status"], result, False)
+
     def save_claim(self, lease: WorkLease, state: TaskState, **kwargs) -> bool:
         if (lease.state.client_id != state.client_id or lease.state.task != state.task
                 or lease.token != state.token or lease.version != state.version or lease.kind != state.stage):
@@ -326,7 +352,6 @@ class WorkflowStore:
     def save(
         self, state: TaskState, *, exhausted: ToolResult | None = None,
         event: tuple[float, str, str, str | None] | None = None,
-        reservation: bool = False,
     ) -> bool:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -334,12 +359,6 @@ class WorkflowStore:
             if (row is None or row["version"] != state.version or row["claim_token"] != state.token
                     or row["stage"] != state.stage or read_state(row).task != state.task):
                 return False
-            if reservation:
-                # The read and its final write belong to the same lease.
-                return db.execute("""UPDATE pricing_tasks SET verification_attempts=?
-                    WHERE client_id=? AND request_id=? AND verification_attempts=? AND stage='VERIFY'""",
-                    (state.verification_attempts, state.client_id, state.task.request_id,
-                     state.verification_attempts - 1)).rowcount == 1
             if exhausted is not None:
                 task, target, fingerprint = state.task.normalized()
                 if not ExecutionStore.close_precheck(

@@ -13,7 +13,8 @@ from integrations.result_http import DeliveryAttempt, ResultHttpClient
 from .approval import ApprovalReviewRequired
 from .contract import ToolResult
 from .service import ClientAccess, PricingService, is_price_rejection
-from .workflow_store import InvalidTask, PricingTask, TaskState, WorkflowStore
+from .verification import verification_due, verification_guard
+from .workflow_store import WorkLease, InvalidTask, PricingTask, TaskState, WorkflowStore
 
 
 _FINAL = {"NO_CHANGE", "CONFIRMED", "REJECTED", "FAILED"}
@@ -26,7 +27,7 @@ _LOG = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class WorkflowPolicy:
-    verification_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
+    verification_delays: tuple[float, ...] = (5.0, 5.0, 10.0)
     verification_attempts: int = 3
     verification_timeout: float = 60.0
     submission_retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
@@ -157,7 +158,7 @@ class PricingWorkflow:
                 if state.outcome is not None:
                     self._deliver(state, state.outcome)
                 elif state.verification_deadline is not None:
-                    self._verify(state, state.verification_deadline)
+                    self._verify(lease, state.verification_deadline)
                 else:
                     self._submit(state)
             except Exception as exc:
@@ -232,7 +233,13 @@ class PricingWorkflow:
             return
         self._finish(state, result, "REJECTED")
 
-    def _verify(self, state: TaskState, deadline: float) -> None:
+    def _verify(self, lease: WorkLease, deadline: float) -> None:
+        state = lease.state
+        with verification_guard(self.store.path, state.task.request_id) as guard:
+            self._verify_locked(lease, deadline, guard)
+
+    def _verify_locked(self, lease, deadline, guard):
+        state = lease.state
         task = state.task
         self.service.flush_receipt(self.access.client_id, task.request_id)
         record = self.service.store.get(self.access.client_id, task.request_id)
@@ -250,18 +257,46 @@ class PricingWorkflow:
         if self._verification_exhausted(state, deadline):
             self._verification_timeout(state, record.result)
             return
-        if record.status == "SUBMITTING":
+        t0 = state.submission_t0
+        if t0 is None:
+            # Legacy rows retain the existing deadline, never a new window.
+            t0 = deadline - self._policy.verification_timeout - state.paused_seconds
+        planned = verification_due(t0, state.verification_attempts, state.paused_seconds, self._policy)
+        if planned is not None and planned > self._clock():
+            self.store.save(replace(state, next_attempt_at=min(planned, deadline)))
+            return
+        if guard is None or record.status == "SUBMITTING":
             self.store.save(replace(state, next_attempt_at=min(self._clock() + _IDLE_INTERVAL, deadline)))
             return
-
-        # Reserve the attempt before the read so a crash cannot reset the persisted budget.
-        state = replace(state, verification_attempts=state.verification_attempts + 1)
-        if not self.store.save(state, reservation=True):
+        if not self.access.can_read or record.target != task.normalized()[1] or (
+                task.shop not in self.access.allowed_shops or task.marketplace not in self.access.allowed_marketplaces):
+            self._finish(state, {**record.result, "code": "FORBIDDEN", "message": "回查未授权"}, "UNKNOWN")
             return
-        result = self.service.get_price(
-            self.access, shop=task.shop, seller_sku=task.seller_sku,
-            marketplace=task.marketplace, request_id=task.request_id,
-        )
+        if not self.store.begin_verify(lease, self._clock()):
+            if self._clock() >= deadline:
+                self._verification_timeout(state, record.result)
+            else:
+                self.store.save(replace(state, next_attempt_at=self._clock()))
+            return
+        state = replace(state, verification_attempts=state.verification_attempts + 1)
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            self._verification_timeout(state, record.result)
+            return
+        try:
+            result = guard.read(lambda seconds: self.service.observe(record, seconds), remaining)
+        except TimeoutError:
+            self._verification_timeout(state, record.result)
+            return
+        if self._clock() >= deadline:
+            self._verification_timeout(state, record.result)
+            return
+        if result["ok"] and not self.store.save_observation(self.service.store, lease, record.status, result):
+            if self._clock() >= deadline:
+                self._verification_timeout(state, record.result)
+            else:
+                self.store.save(replace(state, next_attempt_at=self._clock()))
+            return
         state = self._with_observation(state, result)
         status = _status(result)
         if status in _FINAL:
@@ -271,8 +306,8 @@ class PricingWorkflow:
         elif self._verification_exhausted(state, deadline):
             self._verification_timeout(state, result)
         else:
-            delay = self._policy.verification_delay(state.verification_attempts)
-            self.store.save(replace(state, next_attempt_at=min(self._clock() + delay, deadline)))
+            due = verification_due(t0, state.verification_attempts, state.paused_seconds, self._policy)
+            self.store.save(replace(state, next_attempt_at=min(max(self._clock(), due), deadline)))
 
     def _verification_exhausted(self, state: TaskState, deadline: float) -> bool:
         return state.verification_attempts >= self._policy.verification_attempts or self._clock() >= deadline

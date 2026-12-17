@@ -1,12 +1,20 @@
 import json
 from contextlib import nullcontext
+from functools import lru_cache
 from decimal import Decimal, DecimalException
 from time import time
 from urllib.parse import quote
 
+import anyio
+import httpx
 import requests
 
 from pricing.contract import Target, normalize_issues
+
+
+@lru_cache(maxsize=1)
+def _verification_tls():
+    return httpx.create_ssl_context()
 
 
 class SubmissionResponse(dict):
@@ -57,18 +65,29 @@ class SpHttpClient:
             return nullcontext(self._session)
         return requests.Session()
 
-    def get_item(self, target: Target) -> dict[str, object]:
+    async def _bounded_get(self, url, params, headers, budget):
+        # One cancellation scope covers connect, headers and the entire body, including slow chunks.
+        with anyio.fail_after(budget):
+            async with httpx.AsyncClient(follow_redirects=False, verify=_verification_tls()) as client:
+                left = anyio.current_effective_deadline() - anyio.current_time()
+                if left <= 0:
+                    raise TimeoutError
+                timeout = httpx.Timeout(left, connect=min(left, self._get_timeout[0]))
+                return await client.get(url, params=params, headers=headers, timeout=timeout)
+
+    def get_item(self, target: Target, *, timeout: float | None = None) -> dict[str, object]:
         sku = quote(target.seller_sku, safe="")
+        url = f"{self.base_url}/api/sp/listings/{sku}"
+        params = {"shop_code": target.shop_code, "marketplace_id": target.marketplace_id}
+        headers = {"X-API-Key": self._api_key}
         try:
-            with self._connection() as session:
-                response = session.get(
-                    f"{self.base_url}/api/sp/listings/{sku}",
-                    params={"shop_code": target.shop_code, "marketplace_id": target.marketplace_id},
-                    headers={"X-API-Key": self._api_key},
-                    timeout=self._get_timeout,
-                    allow_redirects=False,
-                )
-        except requests.RequestException:
+            if timeout is not None and self._session is None:
+                response = anyio.run(self._bounded_get, url, params, headers, min(timeout, self._get_timeout[1]))
+            else:
+                limits = self._get_timeout if timeout is None else tuple(min(t, timeout) for t in self._get_timeout)
+                with self._connection() as session:
+                    response = session.get(url, params=params, headers=headers, timeout=limits, allow_redirects=False)
+        except (requests.RequestException, httpx.HTTPError, TimeoutError):
             raise UpstreamError("刊登服务查询连接异常") from None
         data = self._unwrap(response)
         body = data.get("body")
@@ -104,7 +123,7 @@ class SpHttpClient:
             raise UpstreamError("暂时无法确认刊登服务是否收到改价", detected_at=time()) from None
         return SubmissionResponse(self._unwrap(response), received_at)
 
-    def _unwrap(self, response: requests.Response) -> dict[str, object]:
+    def _unwrap(self, response: requests.Response | httpx.Response) -> dict[str, object]:
         status = response.status_code
         try:
             body = response.json(parse_float=Decimal)
