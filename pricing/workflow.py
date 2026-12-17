@@ -13,7 +13,7 @@ from integrations.result_http import DeliveryAttempt, ResultHttpClient
 from .approval import ApprovalReviewRequired
 from .contract import ToolResult
 from .service import ClientAccess, PricingService, is_price_rejection
-from .workflow_store import PricingTask, TaskState, WorkflowStore, read_state
+from .workflow_store import InvalidTask, PricingTask, TaskState, WorkflowStore
 
 
 _FINAL = {"NO_CHANGE", "CONFIRMED", "REJECTED", "FAILED"}
@@ -77,6 +77,7 @@ class PricingWorkflow:
         self._policy = policy
         self._clock = clock
         self._worker_lock = Lock()
+        self._pending_fault: tuple[str, float, str, bool, int, str | None] | None = None
         self._recovery_due = 0.0
         self._pending_deliveries: dict[str, tuple[int, DeliveryAttempt]] = {}
         self._errors = 0
@@ -137,15 +138,22 @@ class PricingWorkflow:
     def run_once(self) -> bool:
         """Process one due step under the serving lease, without waiting for the next step."""
         with self._worker_lock:
+            if self._pending_fault is not None:
+                self._flush_fault()
             now = self._clock()
             if now >= self._recovery_due:
                 self.store.resume_storage_faults(self.access.client_id, now, self._policy.verification_timeout)
                 self._recovery_due = now + _RECOVERY_INTERVAL
-            row = self.store.due_row(self.access.client_id, self._clock(), deliver=self._result_client is not None)
-            if row is None:
-                return False
+            kind = "ANY" if self._result_client is not None else "BUSINESS"
             try:
-                state = read_state(row)
+                lease = self.store.claim_due(self.access.client_id, self._clock(), kind)
+            except InvalidTask as exc:
+                self._record_fault(exc.request_id, exc.__cause__ or exc, exc.version, None)
+                return True
+            if lease is None:
+                return False
+            state = lease.state
+            try:
                 if state.outcome is not None:
                     self._deliver(state, state.outcome)
                 elif state.verification_deadline is not None:
@@ -153,20 +161,30 @@ class PricingWorkflow:
                 else:
                     self._submit(state)
             except Exception as exc:
-                self._record_fault(row["request_id"], exc)
+                self._record_fault(state.task.request_id, exc, lease.version, lease.token)
             else:
                 self._errors = 0
                 self._progress = self._clock()
             return True
 
-    def _record_fault(self, request_id: str, exc: Exception) -> None:
+    def _record_fault(self, request_id: str, exc: Exception, version: int, token: str | None) -> None:
         self._errors += 1
         transient = isinstance(exc, (sqlite3.OperationalError, TimeoutError, ConnectionError))
+        # If both writes fail, retry only the journal before taking more work.
+        # Startup recovery covers process loss while this write is outstanding.
+        self._pending_fault = request_id, self._clock(), type(exc).__name__, transient, version, token
+        self._flush_fault()
+
+    def _flush_fault(self) -> None:
+        if self._pending_fault is None:
+            return
+        request_id, when, error, transient, version, token = self._pending_fault
         status = self.store.fault(
-            self.access.client_id, request_id, self._clock(), type(exc).__name__,
-            _FAULT_DELAYS, transient=transient,
+            self.access.client_id, request_id, when, error,
+            _FAULT_DELAYS, transient=transient, version=version, token=token,
         )
-        _LOG.error("workflow task error request=%r status=%s error=%s", request_id, status, type(exc).__name__)
+        self._pending_fault = None
+        _LOG.error("workflow task error request=%r status=%s error=%s", request_id, status, error)
         if self._errors == 3:
             _LOG.critical("workflow consecutive task errors count=%d", self._errors)
 
@@ -229,7 +247,8 @@ class PricingWorkflow:
 
         # Reserve the attempt before the read so a crash cannot reset the persisted budget.
         state = replace(state, verification_attempts=state.verification_attempts + 1)
-        self.store.save(state, reservation=True)
+        if not self.store.save(state, reservation=True):
+            return
         result = self.service.get_price(
             self.access, shop=task.shop, seller_sku=task.seller_sku,
             marketplace=task.marketplace, request_id=task.request_id,

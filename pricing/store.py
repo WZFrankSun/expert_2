@@ -286,3 +286,8 @@ class ExecutionStore:
                         WHERE client_id=? AND request_id=? AND delivery_status='NOT_READY'
                           AND verification_attempts=0 AND verification_deadline IS NOT NULL
                     """, (record.client_id, record.request_id))
+            # Only startup under the serving lock can reclaim interrupted steps.
+            # Execution recovery above retains occupancy for ambiguous submissions.
+            if has_tasks and any(r[1] == "claim_token" for r in db.execute("PRAGMA table_info(pricing_tasks)")):
+                db.execute("""UPDATE pricing_tasks SET claim_token=NULL, version=version+1
+                              WHERE claim_token IS NOT NULL""")

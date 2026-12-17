@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from time import time
+from uuid import uuid4
 
 from .contract import PricingTask, ToolResult
 from .store import ExecutionStore, check_request
@@ -29,6 +30,25 @@ class TaskState:
     delivery_http_status: int | None
     newly_enqueued: bool = field(default=False, compare=False)
 
+    version: int = field(default=0, compare=False)
+    token: str | None = field(default=None, compare=False, repr=False)
+    stage: str = field(default="PRECHECK", compare=False)
+
+
+@dataclass(frozen=True)
+class WorkLease:
+    state: TaskState
+    kind: str
+    version: int
+    token: str
+
+
+class InvalidTask(ValueError):
+    def __init__(self, row):
+        self.request_id = row["request_id"]
+        self.version = row["version"]
+        super().__init__("Invalid stored task")
+
 
 def read_state(row: sqlite3.Row) -> TaskState:
     state = TaskState(
@@ -36,6 +56,7 @@ def read_state(row: sqlite3.Row) -> TaskState:
         row["submission_attempts"], row["verification_attempts"], row["verification_deadline"],
         row["precheck_observed_at"], json.loads(row["observation"]), json.loads(row["outcome"]),
         row["delivery_status"], row["delivery_attempts"], row["delivery_http_status"],
+        version=row["version"], stage=row["stage"],
     )
     if state.task.request_id != row["request_id"]:
         raise ValueError("Invalid stored request identity")
@@ -83,6 +104,34 @@ class WorkflowStore:
                     last_progress_at REAL, consecutive_errors INTEGER NOT NULL
                 );
             """)
+            db.execute("BEGIN IMMEDIATE")
+            columns = {r["name"] for r in db.execute("PRAGMA table_xinfo(pricing_tasks)")}
+            additions = {
+                "version": "INTEGER NOT NULL DEFAULT 0",
+                "claim_token": "TEXT",
+                "submission_t0": "REAL",
+                "paused_at": "REAL",
+                "paused_seconds": "REAL NOT NULL DEFAULT 0",
+                "stage": """TEXT GENERATED ALWAYS AS (CASE
+                    WHEN delivery_status <> 'NOT_READY' THEN 'DELIVERY'
+                    WHEN verification_deadline IS NOT NULL THEN 'VERIFY'
+                    ELSE 'PRECHECK' END) VIRTUAL""",
+            }
+            for name, definition in additions.items():
+                if name not in columns:
+                    db.execute(f"ALTER TABLE pricing_tasks ADD COLUMN {name} {definition}")
+            db.execute("""CREATE INDEX IF NOT EXISTS available_steps
+                          ON pricing_tasks(client_id, stage, next_attempt_at, request_id)
+                          WHERE claim_token IS NULL AND next_attempt_at IS NOT NULL""")
+            # Invalidate outstanding leases on legacy admin, fault and recovery updates.
+            db.execute("""CREATE TRIGGER IF NOT EXISTS invalidate_work_claim
+                AFTER UPDATE OF task, next_attempt_at, delivery_status, outcome, verification_deadline,
+                                paused_at, paused_seconds, submission_t0 ON pricing_tasks
+                WHEN NEW.version=OLD.version
+                BEGIN
+                    UPDATE pricing_tasks SET version=version+1, claim_token=NULL
+                    WHERE client_id=NEW.client_id AND request_id=NEW.request_id;
+                END""")
 
     def connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=5)
@@ -167,10 +216,14 @@ class WorkflowStore:
 
     def fault(
         self, client_id: str, request_id: str, now: float, error: str, delays: tuple[float, ...], *, transient: bool,
+        version: int, token: str | None,
     ) -> str:
         """Do not decode a possibly corrupt task or touch its payload or execution claim."""
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            row = self.find(db, client_id, request_id)
+            if row is None or row["version"] != version or row["claim_token"] != token:
+                return "STALE"
             count = db.execute("""
                 SELECT count(*) FROM workflow_events WHERE client_id=?1 AND request_id=?2
                     AND kind='FAULT' AND status='RETRY' AND id > coalesce((
@@ -221,13 +274,42 @@ class WorkflowStore:
                 raise RuntimeError("调价任务未写入持久存储")
             return replace(read_state(row), newly_enqueued=inserted.rowcount == 1)
 
-    def due_row(self, client_id: str, now: float, *, deliver: bool = True) -> sqlite3.Row | None:
-        with closing(self.connect()) as db:
-            return db.execute("""
-                SELECT * FROM pricing_tasks WHERE client_id = ? AND next_attempt_at <= ?
-                  AND (? OR delivery_status = 'NOT_READY')
-                ORDER BY next_attempt_at, request_id LIMIT 1
-            """, (client_id, now, deliver)).fetchone()
+    @staticmethod
+    def due_row(db: sqlite3.Connection, client_id: str, now: float, kind: str) -> sqlite3.Row | None:
+        if kind not in {"ANY", "BUSINESS", "PRECHECK", "VERIFY", "DELIVERY"}:
+            raise ValueError("Invalid work stage")
+        return db.execute("""
+            SELECT * FROM pricing_tasks WHERE client_id=? AND next_attempt_at<=?
+              AND claim_token IS NULL AND paused_at IS NULL
+              AND (?='ANY' OR (?='BUSINESS' AND stage<>'DELIVERY') OR stage=?)
+            ORDER BY next_attempt_at, request_id LIMIT 1
+        """, (client_id, now, kind, kind, kind)).fetchone()
+
+    def claim_due(self, client_id: str, now: float, kind: str) -> WorkLease | None:
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self.due_row(db, client_id, now, kind)
+            if row is None:
+                return None
+            try:
+                state = read_state(row)
+            except (TypeError, ValueError, KeyError, AttributeError, RecursionError) as exc:
+                raise InvalidTask(row) from exc
+            token = uuid4().hex
+            updated = db.execute("""
+                UPDATE pricing_tasks SET claim_token=?, version=version+1
+                WHERE client_id=? AND request_id=? AND stage=? AND version=? AND claim_token IS NULL
+            """, (token, client_id, state.task.request_id, state.stage, state.version))
+            if updated.rowcount != 1:
+                return None
+            state = replace(state, token=token, version=state.version + 1)
+            return WorkLease(state, state.stage, state.version, token)
+
+    def save_claim(self, lease: WorkLease, state: TaskState, **kwargs) -> bool:
+        if (lease.state.client_id != state.client_id or lease.state.task != state.task
+                or lease.token != state.token or lease.version != state.version or lease.kind != state.stage):
+            return False
+        return self.save(state, **kwargs)
 
     def save(
         self, state: TaskState, *, exhausted: ToolResult | None = None,
@@ -235,8 +317,18 @@ class WorkflowStore:
         reservation: bool = False,
     ) -> bool:
         with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self.find(db, state.client_id, state.task.request_id)
+            if (row is None or row["version"] != state.version or row["claim_token"] != state.token
+                    or row["stage"] != state.stage or read_state(row).task != state.task):
+                return False
+            if reservation:
+                # The read and its final write belong to the same lease.
+                return db.execute("""UPDATE pricing_tasks SET verification_attempts=?
+                    WHERE client_id=? AND request_id=? AND verification_attempts=? AND stage='VERIFY'""",
+                    (state.verification_attempts, state.client_id, state.task.request_id,
+                     state.verification_attempts - 1)).rowcount == 1
             if exhausted is not None:
-                db.execute("BEGIN IMMEDIATE")
                 task, target, fingerprint = state.task.normalized()
                 if not ExecutionStore.close_precheck(
                     db, state.client_id, task.request_id, fingerprint, target, exhausted, approval_id=task.approval_id,
@@ -245,25 +337,24 @@ class WorkflowStore:
             cursor = db.execute("""
                 UPDATE pricing_tasks SET next_attempt_at = ?, submission_attempts = ?, verification_attempts = ?,
                     verification_deadline = ?, precheck_observed_at = ?, observation = ?, outcome = ?,
-                    delivery_status = ?, delivery_attempts = ?, delivery_http_status = ?
-                WHERE client_id = ? AND request_id = ?
+                    delivery_status = ?, delivery_attempts = ?, delivery_http_status = ?,
+                    version=version+1, claim_token=NULL
+                WHERE client_id = ? AND request_id = ? AND version=? AND claim_token IS ? AND stage=?
             """, (
                 state.next_attempt_at, state.submission_attempts, state.verification_attempts,
                 state.verification_deadline, state.precheck_observed_at, json.dumps(state.observation, ensure_ascii=False),
                 json.dumps(state.outcome, ensure_ascii=False), state.delivery_status,
                 state.delivery_attempts, state.delivery_http_status, state.client_id, state.task.request_id,
+                state.version, state.token, state.stage,
             ))
             if cursor.rowcount != 1:
                 raise RuntimeError("Missing pricing task during save")
-            # Reserving a P3 attempt is not a successful step: its HTTP read or
-            # final save may still fail. Preserve the fault budget until then.
-            if not reservation:
-                last = db.execute("""
-                    SELECT status FROM workflow_events
-                    WHERE client_id=? AND request_id=? AND kind='FAULT' ORDER BY id DESC LIMIT 1
-                """, (state.client_id, state.task.request_id)).fetchone()
-                if last and last["status"] == "RETRY":
-                    self.event(db, state.client_id, state.task.request_id, self._clock(), "FAULT", "RESUMED")
+            last = db.execute("""
+                SELECT status FROM workflow_events
+                WHERE client_id=? AND request_id=? AND kind='FAULT' ORDER BY id DESC LIMIT 1
+            """, (state.client_id, state.task.request_id)).fetchone()
+            if last and last["status"] == "RETRY":
+                self.event(db, state.client_id, state.task.request_id, self._clock(), "FAULT", "RESUMED")
             if event is not None:
                 self.event(db, state.client_id, state.task.request_id, *event)
             return True
