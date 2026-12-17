@@ -6,6 +6,7 @@ from contextlib import closing
 from math import isfinite
 from time import time
 
+from .control_store import ControlStore
 from .service import ClientAccess, PricingService
 from .workflow_store import TaskState, WorkflowStore, read_state
 
@@ -45,11 +46,17 @@ class TaskAdmin:
 
     def health(self) -> dict:
         with closing(self.store.connect()) as db:
+            db.execute("BEGIN")
+            paused, epoch = ControlStore.read(db)
+            system = db.execute("SELECT 1 FROM pricing_tasks WHERE client_id=? AND paused_at IS NOT NULL LIMIT 1",
+                                (self.client,)).fetchone()
+            controls = {"manual_paused": paused, "pause_epoch": epoch, "system_paused": system is not None}
             row = db.execute("SELECT * FROM workflow_health WHERE client_id=?", (self.client,)).fetchone()
         if row is None:
-            return {"healthy": False, "status": "NO_HEARTBEAT"}
+            return {**controls, "healthy": False, "status": "NO_HEARTBEAT"}
         fresh = 0 <= self.clock() - row["heartbeat_at"] <= 60
-        return {**dict(row), "healthy": fresh and row["status"] == "RUNNING" and row["consecutive_errors"] < 3}
+        healthy = fresh and row["status"] == "RUNNING" and row["consecutive_errors"] < 3
+        return {**dict(row), **controls, "healthy": healthy}
 
     def tasks(self, kind: str, *, older_than: float = 0) -> list[dict]:
         if kind not in {"unknown", "unfinished", "failed", "isolated", "resolved"}:

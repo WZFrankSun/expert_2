@@ -7,6 +7,7 @@ import sqlite3
 import sys
 
 from integrations.sp_http import SpHttpClient
+from pricing.control_store import ControlStore
 from pricing.operations import TaskAdmin
 from pricing.service import PricingService
 from pricing.store import ExecutionStore
@@ -22,6 +23,10 @@ def main(argv: list[str] | None = None) -> int:
     listing.add_argument("kind", choices=("unknown", "unfinished", "failed", "isolated", "resolved"))
     listing.add_argument("--older-than", type=float, default=0, metavar="SECONDS")
     commands.add_parser("history", help="Show task events").add_argument("request_id")
+    for action in ("pause", "resume"):
+        commands.add_parser(action, help=f"{action.capitalize()} automatic MQ submissions").add_argument(
+            "--operator", required=True,
+        )
     for action, description in (
         ("recheck", "Read the listing once and record verified evidence"),
         ("review", "Record an evidence reference and the verified decision"),
@@ -38,6 +43,13 @@ def main(argv: list[str] | None = None) -> int:
         settings = load_settings(os.environ)
         if not settings.db_path.is_file():
             raise ValueError("Check MCP_DB_PATH: existing database required")
+        if args.action in {"pause", "resume"}:
+            if not settings.access.can_write:
+                raise PermissionError("Write permission required")
+            paused = args.action == "pause"
+            epoch = ControlStore(settings.db_path).set_paused(paused, args.operator)
+            print(json.dumps({"manual_paused": paused, "pause_epoch": epoch}))
+            return 0
         service = PricingService(SpHttpClient(settings.sp_base_url, settings.sp_api_key), ExecutionStore(settings.db_path))
         admin = TaskAdmin(service, settings.access, can_resend=settings.callback_url is not None)
         if args.action == "health":

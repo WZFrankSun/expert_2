@@ -11,6 +11,7 @@ from integrations.sp_http import SpHttpClient, SubmissionResponse, UpstreamError
 from .contract import (
     Target, TargetError, ToolResult, format_money, normalize_issues, parse_amount, request_fingerprint, resolve_target,
 )
+from .control_store import SubmissionGuard
 from .verification import verification_guard
 from .listing import ListingSnapshot, listing_data, read_listing
 from .store import ExecutionRecord, ExecutionStore, SubmissionReceipt
@@ -160,6 +161,7 @@ class PricingService:
         self, access: ClientAccess, *, shop: str, seller_sku: str, marketplace: str,
         request_id: str, approval_id: str, operator_id: str, new_price: str,
         expected_current_price: str | None = None, reason: str | None = None, dry_run: bool = True,
+        guard: SubmissionGuard | None = None,
     ) -> ToolResult:
         try:
             target = _authorized_target(access, shop, seller_sku, marketplace, write=True)
@@ -183,7 +185,11 @@ class PricingService:
                 pending = self._pending_releases.get((access.client_id, request_id))
                 if pending is not None:
                     self._release_interrupted(access.client_id, request_id, pending)
-                claim = self.store.claim(access.client_id, request_id, fingerprint, target, _execution("PRECHECK", data))
+                claim = self.store.claim(
+                    access.client_id, request_id, fingerprint, target, _execution("PRECHECK", data), guard=guard,
+                )
+            if claim.kind == "deferred":
+                return tool_result("SUBMISSION_DEFERRED", "等待重新预查")
             if claim.kind == "conflict":
                 return tool_result("REQUEST_ID_CONFLICT", "请求编号已被占用或请求参数不一致")
             if claim.kind == "busy":
@@ -205,7 +211,7 @@ class PricingService:
                 return preview
             saved = self.store.put_result(
                 access.client_id, request_id, "PRECHECK", status, preview,
-                retry_precheck=status == "PRECHECK",
+                retry_precheck=status == "PRECHECK", guard=guard,
             )
         except Exception:
             # Only the P1 owner may release a failed read or transition. The conditional
@@ -216,6 +222,8 @@ class PricingService:
                     self._release_interrupted(access.client_id, request_id, interrupted)
             raise
         if not saved:
+            if guard is not None:
+                return tool_result("SUBMISSION_DEFERRED", "等待重新预查")
             return self._receipt(access.client_id, request_id)
         if status != "SUBMITTING":
             return preview

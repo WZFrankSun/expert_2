@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import approval
+from .control_store import SubmissionGuard
 from .contract import PricingTask, Target, ToolResult
 
 
@@ -154,6 +155,7 @@ class ExecutionStore:
 
     def claim(
         self, client_id: str, request_id: str, fingerprint: str, target: Target, initial: ToolResult,
+        *, guard: SubmissionGuard | None = None,
     ) -> Claim:
         when = datetime.now(UTC).isoformat()
         payload = json.dumps(initial, ensure_ascii=False)
@@ -179,6 +181,8 @@ class ExecutionStore:
                         if not self.close_precheck(db, client_id, request_id, fingerprint, target, failure):
                             raise RuntimeError("Cannot close inconsistent precheck")
                         return Claim("replay", _record(self._find(db, client_id, request_id)))
+            if guard is not None and not guard.allows(db, client_id, request_id):
+                return Claim("deferred")
             active = db.execute(
                 "SELECT 1 FROM executions WHERE shop_code = ? AND seller_sku = ? "
                 "AND marketplace_id = ? AND occupied = 1",
@@ -274,9 +278,17 @@ class ExecutionStore:
         retry_precheck: bool = False,
         known_not_submitted: bool = False,
         event_at: float | None = None,
+        guard: SubmissionGuard | None = None,
     ) -> bool:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if guard is not None and not guard.allows(db, client_id, request_id):
+                # Discard even terminal results from an obsolete precheck. Keep the
+                # original approval and release occupancy without consuming a retry.
+                row = self._find(db, client_id, request_id)
+                if row and row["status"] == "PRECHECK":
+                    self._put(db, client_id, request_id, "PRECHECK", "PRECHECK", _record(row).result, True)
+                return False
             saved = self._put(db, client_id, request_id, expected_status, status, result, retry_precheck,
                               known_not_submitted)
             if saved and event_at is not None:

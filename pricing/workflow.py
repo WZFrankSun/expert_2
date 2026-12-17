@@ -12,6 +12,7 @@ from integrations.result_http import DeliveryAttempt, ResultHttpClient
 
 from .approval import ApprovalReviewRequired
 from .contract import ToolResult
+from .control_store import SubmissionGuard
 from .service import ClientAccess, PricingService, is_price_rejection
 from .verification import verification_due, verification_guard
 from .workflow_store import WorkLease, InvalidTask, PricingTask, TaskState, WorkflowStore
@@ -160,7 +161,7 @@ class PricingWorkflow:
                 elif state.verification_deadline is not None:
                     self._verify(lease, state.verification_deadline)
                 else:
-                    self._submit(state)
+                    self._submit(lease)
             except Exception as exc:
                 self._record_fault(state.task.request_id, exc, lease.version, lease.token)
             else:
@@ -189,8 +190,13 @@ class PricingWorkflow:
         if self._errors == 3:
             _LOG.critical("workflow consecutive task errors count=%d", self._errors)
 
-    def _submit(self, state: TaskState) -> None:
-        result = self.service.update_price(self.access, **asdict(state.task), dry_run=False)
+    def _submit(self, lease: WorkLease) -> None:
+        state = lease.state
+        guard = SubmissionGuard(lease.pause_epoch, lease.version, lease.token)
+        result = self.service.update_price(self.access, **asdict(state.task), dry_run=False, guard=guard)
+        if result["code"] == "SUBMISSION_DEFERRED":
+            self.store.save_claim(lease, state)
+            return
         if result["code"] == "APPROVAL_REVIEW":
             raise ApprovalReviewRequired
         status = _status(result)

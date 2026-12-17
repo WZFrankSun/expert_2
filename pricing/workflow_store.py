@@ -8,6 +8,7 @@ from time import time
 from uuid import uuid4
 
 from .contract import PricingTask, ToolResult
+from .control_store import ControlStore
 from .store import ExecutionStore, check_request
 
 
@@ -43,6 +44,7 @@ class WorkLease:
     kind: str
     version: int
     token: str
+    pause_epoch: int = 0
 
 
 class InvalidTask(ValueError):
@@ -108,6 +110,7 @@ class WorkflowStore:
                 );
             """)
             db.execute("BEGIN IMMEDIATE")
+            ControlStore.initialize(db)
             columns = {r["name"] for r in db.execute("PRAGMA table_xinfo(pricing_tasks)")}
             additions = {
                 "version": "INTEGER NOT NULL DEFAULT 0",
@@ -289,20 +292,27 @@ class WorkflowStore:
             return replace(read_state(row), newly_enqueued=inserted.rowcount == 1)
 
     @staticmethod
-    def due_row(db: sqlite3.Connection, client_id: str, now: float, kind: str) -> sqlite3.Row | None:
+    def due_row(db: sqlite3.Connection, client_id: str, now: float, kind: str,
+                paused: bool = False) -> sqlite3.Row | None:
         if kind not in {"ANY", "BUSINESS", "PRECHECK", "VERIFY", "DELIVERY"}:
             raise ValueError("Invalid work stage")
         return db.execute("""
             SELECT * FROM pricing_tasks WHERE client_id=? AND next_attempt_at<=?
               AND claim_token IS NULL AND paused_at IS NULL
               AND (?='ANY' OR (?='BUSINESS' AND stage<>'DELIVERY') OR stage=?)
+              AND (NOT ? OR stage<>'PRECHECK' OR EXISTS (
+                  SELECT 1 FROM executions e WHERE e.client_id=pricing_tasks.client_id
+                    AND e.request_id=pricing_tasks.request_id AND e.status<>'PRECHECK'
+              ))
             ORDER BY next_attempt_at, request_id LIMIT 1
-        """, (client_id, now, kind, kind, kind)).fetchone()
+        """, (client_id, now, kind, kind, kind, paused)).fetchone()
 
     def claim_due(self, client_id: str, now: float, kind: str) -> WorkLease | None:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = self.due_row(db, client_id, now, kind)
+            # A crash can leave an accepted execution awaiting its first VERIFY schedule.
+            paused, epoch = ControlStore.read(db)
+            row = self.due_row(db, client_id, now, kind, paused)
             if row is None:
                 return None
             try:
@@ -317,7 +327,7 @@ class WorkflowStore:
             if updated.rowcount != 1:
                 return None
             state = replace(state, token=token, version=state.version + 1)
-            return WorkLease(state, state.stage, state.version, token)
+            return WorkLease(state, state.stage, state.version, token, epoch)
 
     def begin_verify(self, lease: WorkLease, now: float) -> bool:
         state = lease.state
