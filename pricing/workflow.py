@@ -10,6 +10,7 @@ from anyio import CancelScope, sleep, to_thread
 
 from integrations.result_http import DeliveryAttempt, ResultHttpClient
 
+from .approval import ApprovalReviewRequired
 from .contract import ToolResult
 from .service import ClientAccess, PricingService, is_price_rejection
 from .workflow_store import PricingTask, TaskState, WorkflowStore, read_state
@@ -171,6 +172,8 @@ class PricingWorkflow:
 
     def _submit(self, state: TaskState) -> None:
         result = self.service.update_price(self.access, **asdict(state.task), dry_run=False)
+        if result["code"] == "APPROVAL_REVIEW":
+            raise ApprovalReviewRequired
         status = _status(result)
         if status in _AWAITING_VERIFICATION:
             now = self._clock()

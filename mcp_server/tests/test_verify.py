@@ -26,7 +26,7 @@ class VerifyTests(PricingCase):
         self.http.get_item.return_value = quote("42.99", issues=[historic])
         self.assertEqual(self.query(request_id="r")["data"]["execution_status"], "CONFIRMED")
         self.http.modify_price.return_value = {"status": "ACCEPTED", "submissionId": "s2"}
-        self.update(request_id="r2", new_price="45.00")
+        self.update(request_id="r2", approval_id="new", new_price="45.00")
         self.http.get_item.return_value = quote("42.99", issues=[dict(historic, submissionId="s2")])
         self.assertEqual(self.query(request_id="r2")["data"]["execution_status"], "REJECTED")
 

@@ -5,6 +5,7 @@ from dataclasses import astuple, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import approval
 from .contract import PricingTask, Target, ToolResult
 
 
@@ -83,6 +84,7 @@ class ExecutionStore:
                     result TEXT NOT NULL, event_at TEXT NOT NULL
                 );
             """)
+            approval.initialize(db)
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=5)
@@ -153,7 +155,15 @@ class ExecutionStore:
             ).fetchone()
             if active is not None:
                 return Claim("busy")
+            approval_id = initial["data"].get("approval_id")
+            owner = (client_id, request_id)
+            decision = approval.check_approval(db, target, approval_id, fingerprint, owner)
+            if decision == "BUSY":
+                return Claim("busy")
+            if decision != "ALLOW":
+                return Claim("approval_" + decision.lower())
             if row is None:
+                approval.register(db, target, approval_id, fingerprint, owner, when)
                 db.execute(
                     "INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PRECHECK', ?, 1, 0, ?)",
                     (client_id, request_id, fingerprint, *astuple(target), payload, when),
@@ -170,6 +180,7 @@ class ExecutionStore:
     @staticmethod
     def close_precheck(
         db: sqlite3.Connection, client_id: str, request_id: str, fingerprint: str, target: Target, result: ToolResult,
+        *, approval_id: str | None = None,
     ) -> bool:
         """Close only an unclaimed retry, in the same transaction as the workflow outcome."""
         if request_conflict(db, client_id, request_id, fingerprint):
@@ -177,7 +188,9 @@ class ExecutionStore:
         when = datetime.now(UTC).isoformat()
         failure = {**result, "retryable": False, "data": {**result["data"], "execution_status": "FAILED"}}
         payload = json.dumps(failure, ensure_ascii=False)
-        # LISTING_BUSY can exhaust retries before a first claim creates an execution.
+        # A waiter can fail before acquiring the product. Keep its failure replayable
+        # without binding the approval to a request that never won a claim.
+        never_claimed = ExecutionStore._find(db, client_id, request_id) is None
         changed = db.execute("""
             INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FAILED', ?, 0, 0, ?)
             ON CONFLICT(client_id, request_id) DO UPDATE SET
@@ -186,6 +199,10 @@ class ExecutionStore:
                 AND executions.occupied = 0 AND executions.retry_precheck = 1
         """, (client_id, request_id, fingerprint, *astuple(target), payload, when)).rowcount
         if changed:
+            if never_claimed and approval_id:
+                approval.register(db, target, approval_id, fingerprint, (client_id, request_id), when, claimed=False)
+            else:
+                approval.transition(db, client_id, request_id, "PRECHECK", "FAILED", when)
             ExecutionStore._audit(db, client_id, request_id, "FAILED", payload, when)
         return bool(changed)
 
@@ -199,6 +216,7 @@ class ExecutionStore:
              when, client_id, request_id, expected_status),
         ).rowcount
         if changed:
+            approval.transition(db, client_id, request_id, expected_status, status, when)
             self._audit(db, client_id, request_id, status, payload, when)
         return bool(changed)
 

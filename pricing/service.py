@@ -178,6 +178,11 @@ class PricingService:
                 return tool_result("REQUEST_ID_CONFLICT", "请求编号已被占用或请求参数不一致")
             if claim.kind == "busy":
                 return tool_result("LISTING_BUSY", "该标的已有在途调价", retryable=True)
+            if claim.kind == "approval_review":
+                return tool_result("APPROVAL_REVIEW", "审批执行证据不足，请人工核实")
+            if claim.kind in {"approval_conflict", "approval_consumed"}:
+                message = "审批已用于提交改价" if claim.kind == "approval_consumed" else "业务参数与原审批不一致"
+                return _execution("REJECTED", data, tool_result(claim.kind.upper(), message))
             if claim.kind == "replay" and claim.record is not None:
                 if claim.record.status == "SUBMITTING":
                     self.flush_receipt(access.client_id, request_id)

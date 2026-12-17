@@ -45,7 +45,7 @@ class UpdateTests(PricingCase):
         result = self.update(new_price="42.999")
         self.assertEqual(result["code"], "INVALID_ARGUMENT")
         self.assertEqual(result["data"]["execution_status"], "REJECTED")
-        self.assertEqual(self.update(request_id="r2")["data"]["execution_status"], "SUBMITTED")
+        self.assertEqual(self.update(request_id="r2", approval_id="new")["data"]["execution_status"], "SUBMITTED")
 
     def test_recorded_submission_and_normalized_replay(self):
         self.assertEqual(self.update()["data"]["amazon_submission_id"], "s1")
@@ -64,7 +64,7 @@ class UpdateTests(PricingCase):
         self.http.modify_price.return_value = {"status": "INVALID"}
         self.assertEqual(self.update()["data"]["execution_status"], "REJECTED")
         self.http.modify_price.return_value = {"status": "ACCEPTED"}
-        self.assertEqual(self.update(request_id="r2")["data"]["execution_status"], "UNKNOWN")
+        self.assertEqual(self.update(request_id="r2", approval_id="new")["data"]["execution_status"], "UNKNOWN")
 
     def test_receipt_with_unrelated_error_keeps_target_reserved(self):
         self.http.modify_price.return_value = {

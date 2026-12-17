@@ -299,7 +299,7 @@ class OperationsTests(WorkflowCase):
 
     def test_unexpected_precheck_error_does_not_block_another_task(self):
         self.workflow.enqueue(self.task)
-        self.workflow.enqueue(replace(self.task, request_id="z"))
+        self.workflow.enqueue(replace(self.task, request_id="z", seller_sku="unrelated"))
         self.upstream.get_item.side_effect = [RuntimeError("private message"), quote("42.99")]
         with self.assertLogs("pricing.workflow") as logs:
             self.workflow.run_once()

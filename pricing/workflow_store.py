@@ -239,7 +239,7 @@ class WorkflowStore:
                 db.execute("BEGIN IMMEDIATE")
                 task, target, fingerprint = state.task.normalized()
                 if not ExecutionStore.close_precheck(
-                    db, state.client_id, task.request_id, fingerprint, target, exhausted,
+                    db, state.client_id, task.request_id, fingerprint, target, exhausted, approval_id=task.approval_id,
                 ):
                     return False
             cursor = db.execute("""

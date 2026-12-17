@@ -226,7 +226,7 @@ class WorkflowTests(WorkflowCase):
             ("FAILED", UpstreamError("unauthorized", http_status=401, known_not_submitted=True)),
         ):
             with self.subTest(status=status):
-                self.task = replace(self.task, request_id=status)
+                self.task = replace(self.task, request_id=status, approval_id="approval-" + status)
                 self.upstream.get_item.return_value = quote("42.99" if status == "NO_CHANGE" else "49.99")
                 self.upstream.modify_price.side_effect = [response_body]
                 self.workflow.enqueue(self.task)
@@ -597,7 +597,7 @@ class WorkflowTests(WorkflowCase):
         ):
             with self.subTest(status=status):
                 self.upstream.modify_price.side_effect = [result]
-                self.task = replace(self.task, request_id=status)
+                self.task = replace(self.task, request_id=status, approval_id="approval-" + status)
                 self.workflow.enqueue(self.task)
                 state = self.run_step()
                 self.assertEqual(state.outcome["status"], status)
