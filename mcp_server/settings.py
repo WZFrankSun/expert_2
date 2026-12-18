@@ -1,8 +1,10 @@
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from mq.settings import KafkaSettings, load_kafka
 from pricing.service import ClientAccess
 from pricing.workflow import WorkflowPolicy
 
@@ -26,6 +28,31 @@ class Settings:
     sp_get_rps: int = 5
     sp_post_rps: int = 2
     callback_retry_codes: frozenset[int] = frozenset()
+    kafka: KafkaSettings | None = None
+    monitoring_token: str | None = field(default=None, repr=False)
+    spool_dir: Path | None = None
+    volume_id: str | None = None
+    registered_offsets: tuple[tuple[int, int], ...] = ()
+
+
+def _registration(environ, kafka):
+    path = Path(_required(environ, "KAFKA_REGISTRATION_FILE"))
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+        offsets = entry["offsets"]
+        source = kafka.source
+        if (entry["source_id"], entry["topic_instance_id"], entry["topic"], entry["group_id"]) != (
+            source.source_id, source.topic_instance_id, source.topic, kafka.group
+        ):
+            raise ValueError()
+        if not isinstance(offsets, dict) or not offsets or any(
+            not key.isascii() or not key.isdecimal() or str(int(key)) != key
+            or type(value) is not int or value < 0 for key, value in offsets.items()
+        ):
+            raise ValueError()
+        return tuple((int(k), v) for k, v in offsets.items())
+    except (OSError, KeyError, TypeError, ValueError):
+        raise ValueError("Invalid Kafka source registration") from None
 
 
 def _required(environ: Mapping[str, str], name: str) -> str:
@@ -108,8 +135,23 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
     mcp = _enabled(environ, "MCP_ENABLED", "true")
     workflow = _enabled(environ, "WORKFLOW_ENABLED")
     callback = _enabled(environ, "RESULT_CALLBACK_ENABLED")
-    if _enabled(environ, "KAFKA_ENABLED"):
-        raise ValueError("KAFKA_ENABLED is not supported yet")
+    kafka = load_kafka(environ)
+    monitor = None
+    spool = volume = None
+    offsets = ()
+    if kafka:
+        if not workflow or not _enabled(environ, "MONITORING_ENABLED"):
+            raise ValueError("Kafka requires workflow and monitoring")
+        monitor = _required(environ, "MONITORING_TOKEN")
+        if not monitor.isascii() or not monitor.isprintable() or any(c.isspace() for c in monitor):
+            raise ValueError("Invalid monitoring token")
+        if monitor == environ.get("MCP_CLIENT_TOKEN", "").strip():
+            raise ValueError("Monitoring requires an independent token")
+        spool = Path(_required(environ, "NOTICE_SPOOL_DIR"))
+        if not spool.is_absolute():
+            raise ValueError("NOTICE_SPOOL_DIR must be absolute")
+        volume = _required(environ, "NOTICE_VOLUME_ID")
+        offsets = _registration(environ, kafka)
     if not mcp and not workflow:
         raise ValueError("Enable MCP_ENABLED or WORKFLOW_ENABLED")
     if callback and not workflow:
@@ -150,7 +192,8 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
     return Settings(
         host, port, hosts, origins, token, access, sp_url,
         _required(environ, "SP_API_KEY"), Path(db_path),
-        mcp_enabled=mcp, workflow_policy=_policy(environ) if workflow else None,
+        kafka=kafka, monitoring_token=monitor, spool_dir=spool, volume_id=volume,
+        registered_offsets=offsets, mcp_enabled=mcp, workflow_policy=_policy(environ) if workflow else None,
         callback_url=callback_url, callback_token=callback_token or None,
         sp_get_rps=_number(environ, "SP_GET_RPS", 5), sp_post_rps=_number(environ, "SP_POST_RPS", 2),
         callback_success_code=success_code, callback_retry_codes=retry_codes,

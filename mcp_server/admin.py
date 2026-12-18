@@ -6,6 +6,7 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
+from time import time
 
 from integrations.sp_http import SpHttpClient
 from pricing.control_store import ControlStore
@@ -41,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Inspect and manage local pricing tasks")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("health", help="Check the background worker heartbeat")
+    commands.add_parser("kafka-status", help="Read the last sanitized Kafka health snapshot")
     listing = commands.add_parser("list", help="List tasks for the configured client")
     listing.add_argument("kind", choices=("unknown", "unfinished", "failed", "isolated", "resolved", "cancelled"))
     listing.add_argument("--older-than", type=float, default=0, metavar="SECONDS")
@@ -75,6 +77,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.action in NOTICE_ACTIONS:
             print(json.dumps(_notice_command(args), ensure_ascii=False, indent=2))
             return 0
+        if args.action == "kafka-status":
+            from mq.health import read_snapshot
+
+            path = os.environ.get("MCP_DB_PATH", ".mcp_data/pricing.sqlite3").strip()
+            snapshot = read_snapshot(path, time())
+            print(json.dumps(snapshot, indent=2))
+            return int(snapshot["state"] == "UNAVAILABLE")
         settings = load_settings(os.environ)
         if not settings.db_path.is_file():
             raise ValueError("Check MCP_DB_PATH: existing database required")
