@@ -7,6 +7,7 @@ from integrations.sp_http import UpstreamError
 from .fault_store import FaultStore
 from .faults import FaultController
 from .rate_limit import RateLimits
+from .result_delivery import ResultDispatcher, run_leased
 from .workflow_store import InvalidTask
 
 
@@ -16,7 +17,6 @@ class Dispatcher:
         policy = workflow._policy
         self.capacity = policy.concurrency
         self.pool = ThreadPoolExecutor(self.capacity, thread_name_prefix="pricing")
-        self.delivery = ThreadPoolExecutor(1, thread_name_prefix="result")
         self.active = {}
         self.limits = RateLimits(policy.get_rps, policy.post_rps, policy.result_rps)
         workflow.service.limits = self.limits
@@ -29,11 +29,14 @@ class Dispatcher:
         workflow.store.policy = policy
         workflow.store.callback_enabled = workflow._result_client is not None
         self.faults = workflow.service.faults = FaultController(store, policy)
+        # Results use their own bounded pool and RESULT quota, never a pricing slot.
+        self.results = ResultDispatcher(workflow, self.limits, self.faults)
 
     def _reap(self):
         if self.read_probe and self.read_probe.done():
             probe, self.read_probe = self.read_probe, None
             probe.result()
+        self.results.reap()
         for future, lease in list(self.active.items()):
             if future.done():
                 del self.active[future]
@@ -47,16 +50,17 @@ class Dispatcher:
             wait([self.read_probe])
         if self.active:
             wait(self.active)
+        self.results.drain()
         self._reap()
 
     def close(self):
         self.pool.shutdown()
-        self.delivery.shutdown()
+        self.results.close()
         self._reap()
 
     def poll(self):
         started = self.tick(self.workflow._clock())
-        futures = list(self.active)
+        futures = list(self.active) + list(self.results.active)
         if self.read_probe:
             futures.append(self.read_probe)
         if futures:
@@ -136,15 +140,11 @@ class Dispatcher:
         if not self.faults.allow("DB", now):
             return 0
         flow.store.reconcile_pauses(flow.access.client_id, now)
-        delivery_busy = any(item.kind == "DELIVERY" for item in self.active.values())
-        free = self.capacity - len(self.active) + int(delivery_busy)
+        free = self.capacity - len(self.active)
         get_ready = self.faults.allow("GET", now)
         started = int(free > 0 and not get_ready and self._start_read_probe(now))
         free -= int(self.read_probe is not None)
-        # A separate delivery slot prevents a slow callback occupying a pricing slot.
         kinds = (["VERIFY", "POST", "NEW"] if get_ready else ["POST"]) if free else []
-        if flow._result_client is not None and not delivery_busy:
-            kinds.append("DELIVERY")
         while kinds:
             heads = flow.store.due_heads(flow.access.client_id, now, kinds)
             for kind in kinds:
@@ -154,7 +154,7 @@ class Dispatcher:
                 break
             for kind in self._order(heads, now):
                 expired = kind == "VERIFY" and heads[kind][1] <= now
-                channel = {"POST": "POST", "DELIVERY": "RESULT"}.get(kind, "GET")
+                channel = "POST" if kind == "POST" else "GET"
                 if not self.faults.allow(channel, now):
                     if channel == "GET" or not self.faults.due(channel, now):
                         kinds.remove(kind)
@@ -168,18 +168,14 @@ class Dispatcher:
                     if lease is None:
                         kinds.remove(kind)
                         continue
-                    pool = self.delivery if kind == "DELIVERY" else self.pool
-                    future = pool.submit(self._execute, lease, permit)
+                    future = self.pool.submit(self._execute, lease, permit)
                     self.active[future] = lease
                     permit = None  # Ownership passed to the worker.
                     self.waiting.pop(kind, None)
                     started += 1
-                    if kind == "DELIVERY":
-                        kinds.remove(kind)
-                    else:
-                        free -= 1
-                        if not free:
-                            kinds = [k for k in kinds if k == "DELIVERY"]
+                    free -= 1
+                    if not free:
+                        kinds = []
                 except InvalidTask as exc:
                     flow._record_fault(exc.request_id, exc.__cause__ or exc, exc.version, None)
                     kinds.remove(kind)
@@ -187,21 +183,7 @@ class Dispatcher:
                     if permit is not None:
                         permit.release()
                 break
-        return started
+        return started + int(self.results.run_once(now))
 
     def _execute(self, lease, permit):
-        try:
-            if permit:
-                now = self.workflow._clock()
-                permit.probe = False
-                if not self.faults.allow(permit.channel, now):
-                    if permit.channel == "GET" or not self.faults.allow(permit.channel, now, probe=True):
-                        self.workflow.store.save_claim(lease, lease.state)
-                        return
-                    permit.probe = True
-            self.workflow._execute(lease, permit)
-        finally:
-            if permit is not None:
-                if getattr(permit, "probe", False):
-                    self.faults.release(permit.channel)
-                permit.release()
+        run_leased(self.workflow, self.faults, lease, permit)
