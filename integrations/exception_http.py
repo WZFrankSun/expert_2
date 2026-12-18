@@ -1,3 +1,4 @@
+import json
 from collections.abc import Callable
 from time import time
 from urllib.parse import urlsplit
@@ -46,3 +47,21 @@ class ExceptionHttpClient:
             return DeliveryAttempt(False, True, error="TRANSPORT_ERROR")
         except (ValueError, KeyError, TypeError, RecursionError):
             return DeliveryAttempt(False, False, error="INVALID_ACK")
+
+
+def json_acknowledgement(success_code: int, retry_codes: frozenset[int] = frozenset()) -> Callable[[bytes], bool | str]:
+    """Judge an exception acknowledgement by its top-level integer business code only."""
+
+    def acknowledge(body: bytes) -> bool | str:
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            return False
+        code = data.get("code") if isinstance(data, dict) else None
+        if type(code) is not int:
+            return False
+        if code == success_code:
+            return True
+        return "RETRY" if code in retry_codes else False
+
+    return acknowledge

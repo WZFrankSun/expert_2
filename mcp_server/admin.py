@@ -95,7 +95,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"manual_paused": paused, "pause_epoch": epoch}))
             return 0
         service = PricingService(SpHttpClient(settings.sp_base_url, settings.sp_api_key), ExecutionStore(settings.db_path))
-        admin = TaskAdmin(service, settings.access, can_resend=settings.callback_url is not None)
+        admin = TaskAdmin(service, settings.access, can_resend=settings.callback_url is not None,
+                          notice_source=settings.notice_source_id)
         if args.action == "health":
             result = admin.health()
         elif args.action == "cancel":

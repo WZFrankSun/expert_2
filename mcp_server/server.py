@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 from hmac import compare_digest
 
@@ -13,8 +14,12 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
+from integrations.exception_http import ExceptionHttpClient, json_acknowledgement
 from integrations.result_http import ResultHttpClient
 from integrations.sp_http import SpHttpClient
+from pricing.notice_delivery import NoticeWorker
+from pricing.notice_store import NoticeStore
+from pricing.notices import NoticeIngress
 from pricing.rate_limit import RateLimits
 from mq.consumer import KafkaRuntime
 from pricing.service import PricingService
@@ -23,6 +28,42 @@ from pricing.workflow import PricingWorkflow
 
 from .settings import Settings
 from .tools import call_pricing_tool, tool_definitions
+
+
+_LOG = logging.getLogger(__name__)
+
+
+def _notice_spools(settings: Settings, service: PricingService) -> list[tuple[object, str]]:
+    """P1 fault-journal volume and the P3 spool directory, without duplicates."""
+    spools = []
+    policy = settings.workflow_policy
+    if policy is not None:
+        if policy.state_dir is not None:
+            spools.append((policy.state_dir, policy.volume_id))
+        else:
+            path = service.store.path
+            local = path.absolute().with_name(path.name + ".faults")
+            if local.exists():
+                spools.append((local, "local-" + path.name))
+    if settings.spool_dir is not None and settings.volume_id is not None:
+        spools.append((settings.spool_dir, settings.volume_id))
+    unique = []
+    for root, volume in spools:
+        if all(root != seen for seen, _ in unique):
+            unique.append((root, volume))
+    return unique
+
+
+def _reconcile_notices(settings: Settings, service: PricingService) -> int:
+    """Run once by the lock owner before any worker starts. A failure never blocks startup."""
+    store = NoticeStore(service.store.path)
+    count = 0
+    for root, volume in _notice_spools(settings, service):
+        try:
+            count += NoticeIngress(store, root, volume).reconcile(settings.notice_source_id)
+        except Exception as exc:
+            _LOG.error("Notice spool reconcile failed error=%s", type(exc).__name__)
+    return count
 
 
 class _McpEndpoint:
@@ -73,6 +114,15 @@ def build_app(
         kafka_runtime.bind(workflow)
     elif kafka_runtime is not None:
         raise ValueError("Kafka runtime requires KAFKA_ENABLED")
+    # The only exception sender in the process. P1 system and P3 message notices share it.
+    notice_worker = None
+    if settings.exception_callback_url is not None:
+        if workflow is None:
+            raise ValueError("Exception delivery requires the shared workflow")
+        notice_worker = NoticeWorker(NoticeStore(service.store.path), settings.notice_source_id, ExceptionHttpClient(
+            settings.exception_callback_url, token=settings.exception_callback_token,
+            acknowledge=json_acknowledgement(settings.exception_success_code, settings.exception_retry_codes),
+        ))
     mcp = Server("amazon-clearance-pricing")
 
     @mcp.list_tools()
@@ -98,9 +148,13 @@ def build_app(
     async def lifespan(_: Starlette):
         with service.store.serving():
             service.store.recover_on_start()
+            if workflow is not None:
+                await run_in_threadpool(_reconcile_notices, settings, service)
             async with sessions.run(), create_task_group() as workers:
                 if workflow is not None:
                     workers.start_soon(workflow.run)
+                if notice_worker is not None:
+                    workers.start_soon(notice_worker.run)
                 if kafka_runtime is not None:
                     workers.start_soon(kafka_runtime.run)
                 try:
@@ -118,5 +172,6 @@ def build_app(
         routes.extend(monitoring_routes(kafka_runtime.health, settings.monitoring_token))
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.workflow = workflow
+    app.state.notice_worker = notice_worker
     app.router.redirect_slashes = False
     return app
