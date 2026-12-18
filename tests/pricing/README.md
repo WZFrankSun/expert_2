@@ -51,3 +51,15 @@ uv run --offline --no-sync python -B -m unittest discover -s tests/pricing -p te
 - 并发 1 时每条串行走完预查和提交（约 1 秒/条），耗时约为 POST 限额下限的 2 倍。
 - 并发 5 起由 POST 2 次/秒限额决定，1000 条下限约 500 秒，实测 549–568 秒；并发 10、20 未再缩短，在途请求峰值停在 7，说明瓶颈是限额而不是工作名额。
 - 5 与 10/20 之间约 15–19 秒的差别为单次实测，未重复取样，不作为结论。
+
+## 持久卷恢复（T17）
+
+```powershell
+$env:P1_DOCKER_TEST = '1'
+uv run --offline --no-sync python -B -m unittest discover -s tests/pricing -p test_volume.py -v
+```
+
+- 仅使用本机已有的 `python:3.14-slim` 镜像（`--pull never`），可用 `P1_TEST_IMAGE` 指定其他本地镜像。每个阶段新建 `--rm` 容器，断网、只读根文件系统，只读挂载 P1 九个纯标准库模块和场景脚本，不挂载仓库、业务数据库或 Docker 套接字。
+- 每次运行创建带 `p1.test.owner=<随机前缀>` 标签的命名卷，结束时只删除自己的卷。
+- 覆盖：正常停止后重建容器、补入过程中异常退出（`os._exit(137)`）、新容器挂回原卷后的故障状态、暂停区间、人工暂停、未完成暂存和原文字节恢复且补入幂等；缺卷时拒绝保存且不写入任何文件；故障日志被篡改时停止使用（unsafe）。
+- 在 Linux 容器内同时验证了持久目录必须为当前用户私有（0700）的约束，这一项在 Windows 上无法覆盖。
