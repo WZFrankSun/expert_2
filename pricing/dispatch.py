@@ -25,6 +25,9 @@ class Dispatcher:
         self.read_probe = None
         store = FaultStore(workflow.service.store.path, policy.source_id or workflow.access.client_id,
                            policy.state_dir, policy.volume_id)
+        workflow.store.faults = store
+        workflow.store.policy = policy
+        workflow.store.callback_enabled = workflow._result_client is not None
         self.faults = workflow.service.faults = FaultController(store, policy)
 
     def _reap(self):
@@ -88,6 +91,7 @@ class Dispatcher:
     def database_ready(self, now):
         if self.faults.allow("DB", now):
             return True
+        self.faults.store.mark_db_timeout(now, self.workflow._policy.fault_max_pause)
         if not self.faults.allow("DB", now, probe=True):
             return False
         try:
@@ -129,6 +133,9 @@ class Dispatcher:
             return 0
         flow._maintain(now)
         self._reap()
+        if not self.faults.allow("DB", now):
+            return 0
+        flow.store.reconcile_pauses(flow.access.client_id, now)
         delivery_busy = any(item.kind == "DELIVERY" for item in self.active.values())
         free = self.capacity - len(self.active) + int(delivery_busy)
         get_ready = self.faults.allow("GET", now)

@@ -17,7 +17,7 @@ from .contract import ToolResult
 from .dispatch import Dispatcher
 from .control_store import SubmissionGuard
 from .service import ClientAccess, PricingService, is_price_rejection
-from .verification import verification_due, verification_guard
+from .verification import effective_deadline, verification_due, verification_guard
 from .workflow_store import WorkLease, InvalidTask, PricingTask, TaskState, WorkflowStore
 
 
@@ -269,7 +269,7 @@ class PricingWorkflow:
                     **result, "code": "SUBMISSION_TIME_UNKNOWN", "message": "提交时间无法核实，需人工确认",
                 }, "UNKNOWN")
                 return
-            deadline = t0 + self._policy.verification_timeout
+            deadline = effective_deadline(t0, state.paused_seconds, self._policy.verification_timeout)
             if self._clock() >= deadline:
                 self._verification_timeout(state, result)
                 return
@@ -329,7 +329,7 @@ class PricingWorkflow:
             # Legacy rows retain the existing deadline, never a new window.
             t0 = deadline - self._policy.verification_timeout - state.paused_seconds
         planned = verification_due(t0, state.verification_attempts, state.paused_seconds, self._policy)
-        if planned is not None and planned > self._clock():
+        if not state.resume_due and planned is not None and planned > self._clock():
             self.store.save(replace(state, next_attempt_at=min(planned, deadline)))
             return
         if guard is None or record.status == "SUBMITTING":

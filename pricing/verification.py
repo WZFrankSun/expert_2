@@ -12,6 +12,56 @@ if TYPE_CHECKING:
     from .workflow import WorkflowPolicy
 
 
+def effective_deadline(t0: float, paused: float, timeout: float) -> float:
+    return t0 + timeout + paused
+
+
+def pause_delta(intervals, since, now, ready, t0, finished, deadline):
+    """Intersect each outage with its affected phase, then merge overlapping windows."""
+    spans = []
+    active = None
+    for start, end, domain in intervals:
+        left, right = since, now
+        if domain == "RESULT":
+            if finished is None:
+                continue
+            left = max(left, finished)
+        elif domain == "POST":
+            if ready is None:
+                continue
+            left = max(left, ready)
+            right = min(x for x in (t0, finished, now) if x is not None)
+        elif domain == "GET":
+            if finished is not None:
+                right = min(right, finished)
+            if ready is not None and start < ready:
+                spans.append((max(left, start), min(right, ready, end if end is not None else now)))
+            if ready is not None:
+                if t0 is None:
+                    continue
+                left = max(left, t0)
+        current = (domain == "DB" or (domain == "RESULT" and finished is not None)
+                   or (domain == "POST" and t0 is None and finished is None)
+                   or (domain == "GET" and finished is None and (ready is None or t0 is not None)))
+        if current and end is None and start <= now and left <= now:
+            active = start if active is None else min(active, start)
+        spans.append((max(start, left), min(end, right) if end is not None else right))
+
+    total = verification = 0.0
+    cursor = since
+    for start, end in sorted(spans):
+        start = max(start, cursor)
+        if end <= start:
+            continue
+        if deadline is not None and start >= deadline + verification:
+            continue  # No revival of a window which already expired before this fault.
+        total += end - start
+        if t0 is not None and deadline is not None:
+            verification += max(0, end - max(start, t0))
+        cursor = end
+    return total, verification, active
+
+
 def verification_due(t0: float, attempts: int, paused: float, policy: "WorkflowPolicy") -> float | None:
     if attempts >= policy.verification_attempts:
         return None

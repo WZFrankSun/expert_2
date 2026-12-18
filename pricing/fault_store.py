@@ -70,6 +70,29 @@ class FaultStore:
         self.events.append(event)
         self.states[domain] = state
 
+    def pause_history(self):
+        """Rebuild half-open intervals from immutable transitions, not process uptime."""
+        with self.lock:
+            opened = {}
+            intervals = []
+            for event in self.events:
+                domain = event["domain"]
+                start = event["state"]["opened_at"]
+                if start is not None:
+                    opened[domain] = start
+                elif domain in opened:
+                    intervals.append((opened.pop(domain), event["at"], domain))
+            intervals.extend((start, None, domain) for domain, start in opened.items())
+            return len(self.events), sorted(intervals, key=lambda span: span[0])
+
+    def mark_db_timeout(self, now, limit):
+        with self.lock:
+            state = self.states["DB"]
+            start = state["opened_at"]
+            if (not self.unsafe and start is not None and now >= start + limit
+                    and not state.get("reconcile_required")):
+                self.append("DB", start + limit, "RECONCILE_REQUIRED", dict(state, reconcile_required=True))
+
     def verified(self):
         if self.unsafe:
             return False

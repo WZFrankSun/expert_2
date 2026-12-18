@@ -277,7 +277,7 @@ class ExecutionStore:
     @staticmethod
     def close_precheck(
         db: sqlite3.Connection, client_id: str, request_id: str, fingerprint: str, target: Target, result: ToolResult,
-        *, approval_id: str | None = None,
+        *, approval_id: str | None = None, close_ready: bool = False,
     ) -> bool:
         """Close only an unclaimed retry, in the same transaction as the workflow outcome."""
         if request_conflict(db, client_id, request_id, fingerprint):
@@ -291,10 +291,11 @@ class ExecutionStore:
         changed = db.execute("""
             INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FAILED', ?, 0, 0, ?, NULL)
             ON CONFLICT(client_id, request_id) DO UPDATE SET
-                status = 'FAILED', result = excluded.result, retry_precheck = 0, updated_at = excluded.updated_at
+                status = 'FAILED', result = excluded.result, occupied = 0, retry_precheck = 0, updated_at = excluded.updated_at
             WHERE executions.fingerprint = excluded.fingerprint AND executions.status = 'PRECHECK'
-                AND executions.occupied = 0 AND executions.retry_precheck = 1
-        """, (client_id, request_id, fingerprint, *astuple(target), payload, when)).rowcount
+                AND ((executions.occupied = 0 AND executions.retry_precheck = 1)
+                     OR (? AND executions.occupied = 1 AND executions.submission_t0 IS NULL))
+        """, (client_id, request_id, fingerprint, *astuple(target), payload, when, close_ready)).rowcount
         if changed:
             if never_claimed and approval_id:
                 approval.register(db, target, approval_id, fingerprint, (client_id, request_id), when, claimed=False)
@@ -379,9 +380,9 @@ class ExecutionStore:
                               known_not_submitted)
             if saved and ready_at is not None:
                 # The price snapshot is in executions.result. Release the step, not the product.
-                db.execute("""UPDATE pricing_tasks SET post_epoch=?, claim_token=NULL,
+                db.execute("""UPDATE pricing_tasks SET post_epoch=?, ready_at=?, fault_version=0, claim_token=NULL,
                               version=version+1, next_attempt_at=? WHERE client_id=? AND request_id=?""",
-                           (guard.epoch, ready_at, client_id, request_id))
+                           (guard.epoch, ready_at, ready_at, client_id, request_id))
             if saved and event_at is not None:
                 db.execute("""UPDATE executions SET submission_t0=?
                               WHERE client_id=? AND request_id=? AND submission_t0 IS NULL""",
