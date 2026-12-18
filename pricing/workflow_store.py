@@ -36,6 +36,7 @@ class TaskState:
     version: int = field(default=0, compare=False)
     token: str | None = field(default=None, compare=False, repr=False)
     stage: str = field(default="PRECHECK", compare=False)
+    post_epoch: int | None = None
 
 
 @dataclass(frozen=True)
@@ -61,7 +62,7 @@ def read_state(row: sqlite3.Row) -> TaskState:
         row["precheck_observed_at"], json.loads(row["observation"]), json.loads(row["outcome"]),
         row["delivery_status"], row["delivery_attempts"], row["delivery_http_status"],
         submission_t0=row["submission_t0"], paused_seconds=row["paused_seconds"],
-        version=row["version"], stage=row["stage"],
+        version=row["version"], stage=row["stage"], post_epoch=row["post_epoch"],
     )
     if state.task.request_id != row["request_id"]:
         raise ValueError("Invalid stored request identity")
@@ -117,6 +118,7 @@ class WorkflowStore:
                 "claim_token": "TEXT",
                 "submission_t0": "REAL",
                 "paused_at": "REAL",
+                "post_epoch": "INTEGER",
                 "paused_seconds": "REAL NOT NULL DEFAULT 0",
                 "stage": """TEXT GENERATED ALWAYS AS (CASE
                     WHEN delivery_status <> 'NOT_READY' THEN 'DELIVERY'
@@ -294,18 +296,33 @@ class WorkflowStore:
     @staticmethod
     def due_row(db: sqlite3.Connection, client_id: str, now: float, kind: str,
                 paused: bool = False) -> sqlite3.Row | None:
-        if kind not in {"ANY", "BUSINESS", "PRECHECK", "VERIFY", "DELIVERY"}:
+        if kind not in {"ANY", "BUSINESS", "PRECHECK", "VERIFY", "DELIVERY", "NEW", "POST", "EXPIRED"}:
             raise ValueError("Invalid work stage")
         return db.execute("""
             SELECT * FROM pricing_tasks WHERE client_id=? AND next_attempt_at<=?
               AND claim_token IS NULL AND paused_at IS NULL
-              AND (?='ANY' OR (?='BUSINESS' AND stage<>'DELIVERY') OR stage=?)
+              AND (?3='ANY' OR (?3='BUSINESS' AND stage<>'DELIVERY') OR stage=?3
+                   OR (?3='NEW' AND stage='PRECHECK' AND post_epoch IS NULL)
+                   OR (?3='POST' AND stage='PRECHECK' AND post_epoch IS NOT NULL)
+                   OR (?3='EXPIRED' AND stage='VERIFY' AND verification_deadline<=?2))
               AND (NOT ? OR stage<>'PRECHECK' OR EXISTS (
                   SELECT 1 FROM executions e WHERE e.client_id=pricing_tasks.client_id
                     AND e.request_id=pricing_tasks.request_id AND e.status<>'PRECHECK'
               ))
-            ORDER BY next_attempt_at, request_id LIMIT 1
-        """, (client_id, now, kind, kind, kind, paused)).fetchone()
+            ORDER BY CASE WHEN stage='VERIFY' AND verification_deadline<=?2+1 THEN verification_deadline END
+                     ASC NULLS LAST, next_attempt_at, request_id LIMIT 1
+        """, (client_id, now, kind, paused)).fetchone()
+
+    def due_heads(self, client_id, now, kinds):
+        """Look only at queue heads, without acquiring any extra leases."""
+        with closing(self.connect()) as db:
+            paused, _ = ControlStore.read(db)
+            heads = {}
+            for kind in kinds:
+                row = self.due_row(db, client_id, now, kind, paused)
+                if row is not None:
+                    heads[kind] = row["next_attempt_at"], row["verification_deadline"]
+            return heads
 
     def claim_due(self, client_id: str, now: float, kind: str) -> WorkLease | None:
         with closing(self.connect()) as db, db:

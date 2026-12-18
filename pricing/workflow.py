@@ -12,6 +12,7 @@ from integrations.result_http import DeliveryAttempt, ResultHttpClient
 
 from .approval import ApprovalReviewRequired
 from .contract import ToolResult
+from .dispatch import Dispatcher
 from .control_store import SubmissionGuard
 from .service import ClientAccess, PricingService, is_price_rejection
 from .verification import verification_due, verification_guard
@@ -34,7 +35,16 @@ class WorkflowPolicy:
     submission_retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
     delivery_retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
 
+    concurrency: int = 10
+    get_rps: int = 5
+    post_rps: int = 2
+    result_rps: int = 5
+
     def __post_init__(self) -> None:
+        if type(self.concurrency) is not int or not 1 <= self.concurrency <= 20:
+            raise ValueError("WORKFLOW_CONCURRENCY must be an integer from 1 to 20")
+        if any(type(n) is not int or n < 1 for n in (self.get_rps, self.post_rps, self.result_rps)):
+            raise ValueError("Request rates must be positive integers")
         if type(self.verification_attempts) is not int or self.verification_attempts < 1:
             raise ValueError("verification_attempts must be a positive integer")
         if not isfinite(self.verification_timeout) or self.verification_timeout <= 0:
@@ -96,11 +106,12 @@ class PricingWorkflow:
 
     async def run(self) -> None:
         """Run while the caller owns the pricing database's serving lease."""
+        dispatcher = Dispatcher(self)
         failures = 0
         try:
             while True:
                 try:
-                    processed = await to_thread.run_sync(self._poll)
+                    processed = await to_thread.run_sync(self._poll, dispatcher)
                 except Exception as exc:
                     # The database may be unavailable even for the fault journal.
                     failures += 1
@@ -120,6 +131,7 @@ class PricingWorkflow:
         finally:
             with CancelScope(shield=True):
                 try:
+                    await to_thread.run_sync(dispatcher.close)
                     await to_thread.run_sync(self._heartbeat, "STOPPED")
                 except Exception as exc:
                     _LOG.error("workflow stop heartbeat failed error=%s", type(exc).__name__)
@@ -129,45 +141,60 @@ class PricingWorkflow:
         self.store.heartbeat(self.access.client_id, now, status, self._progress, self._errors)
         self._heartbeat_due = now + 5.0
 
-    def _poll(self) -> bool:
+    def _poll(self, dispatcher=None) -> bool:
         if self._clock() >= self._heartbeat_due:
             self._heartbeat("RUNNING")
+        if dispatcher is not None:
+            return dispatcher.poll()
         worked = self.run_once()
         if worked:
             self._heartbeat("RUNNING")
         return worked
 
+    def _maintain(self, now):
+        if self._pending_fault is not None:
+            self._flush_fault()
+        if now >= self._recovery_due:
+            self.store.resume_storage_faults(self.access.client_id, now, self._policy.verification_timeout)
+            self._recovery_due = now + _RECOVERY_INTERVAL
+
     def run_once(self) -> bool:
-        """Process one due step under the serving lease, without waiting for the next step."""
+        """Synchronous single step for offline callers. The live worker uses Dispatcher."""
         with self._worker_lock:
-            if self._pending_fault is not None:
-                self._flush_fault()
-            now = self._clock()
-            if now >= self._recovery_due:
-                self.store.resume_storage_faults(self.access.client_id, now, self._policy.verification_timeout)
-                self._recovery_due = now + _RECOVERY_INTERVAL
+            self._maintain(self._clock())
             kind = "ANY" if self._result_client is not None else "BUSINESS"
             try:
                 lease = self.store.claim_due(self.access.client_id, self._clock(), kind)
             except InvalidTask as exc:
                 self._record_fault(exc.request_id, exc.__cause__ or exc, exc.version, None)
                 return True
-            if lease is None:
-                return False
-            state = lease.state
-            try:
-                if state.outcome is not None:
-                    self._deliver(state, state.outcome)
-                elif state.verification_deadline is not None:
-                    self._verify(lease, state.verification_deadline)
-                else:
-                    self._submit(lease)
-            except Exception as exc:
-                self._record_fault(state.task.request_id, exc, lease.version, lease.token)
-            else:
-                self._errors = 0
-                self._progress = self._clock()
-            return True
+        if lease is None:
+            return False
+        try:
+            self._execute(lease)
+        except Exception as exc:
+            with self._worker_lock:
+                self._completed(lease, exc)
+        else:
+            with self._worker_lock:
+                self._completed(lease, None)
+        return True
+
+    def _execute(self, lease, permit=None):
+        state = lease.state
+        if state.outcome is not None:
+            self._deliver(state, state.outcome, permit)
+        elif state.verification_deadline is not None:
+            self._verify(lease, state.verification_deadline, permit)
+        else:
+            self._submit(lease, permit)
+
+    def _completed(self, lease, error):
+        if error is not None:
+            self._record_fault(lease.state.task.request_id, error, lease.version, lease.token)
+        else:
+            self._errors = 0
+            self._progress = self._clock()
 
     def _record_fault(self, request_id: str, exc: Exception, version: int, token: str | None) -> None:
         self._errors += 1
@@ -190,10 +217,16 @@ class PricingWorkflow:
         if self._errors == 3:
             _LOG.critical("workflow consecutive task errors count=%d", self._errors)
 
-    def _submit(self, lease: WorkLease) -> None:
+    def _submit(self, lease: WorkLease, permit=None) -> None:
         state = lease.state
         guard = SubmissionGuard(lease.pause_epoch, lease.version, lease.token)
-        result = self.service.update_price(self.access, **asdict(state.task), dry_run=False, guard=guard)
+        if state.post_epoch is not None:
+            result = self.service.submit_ready(self.access, state.task, guard, permit)
+        else:
+            result = self.service.update_price(self.access, **asdict(state.task), dry_run=False,
+                                               guard=guard, permit=permit)
+        if result["code"] == "POST_PENDING":
+            return
         if result["code"] == "SUBMISSION_DEFERRED":
             self.store.save_claim(lease, state)
             return
@@ -235,19 +268,19 @@ class PricingWorkflow:
             if state.submission_attempts < len(retry_delays):
                 self.store.save(replace(
                     state, submission_attempts=state.submission_attempts + 1,
-                    next_attempt_at=self._clock() + retry_delays[state.submission_attempts],
+                    next_attempt_at=result["data"].get("retry_at", self._clock() + retry_delays[state.submission_attempts]),
                 ))
                 return
             self._finish(state, result, "FAILED")
             return
         self._finish(state, result, "REJECTED")
 
-    def _verify(self, lease: WorkLease, deadline: float) -> None:
+    def _verify(self, lease: WorkLease, deadline: float, permit=None) -> None:
         state = lease.state
         with verification_guard(self.store.path, state.task.request_id) as guard:
-            self._verify_locked(lease, deadline, guard)
+            self._verify_locked(lease, deadline, guard, permit)
 
-    def _verify_locked(self, lease, deadline, guard):
+    def _verify_locked(self, lease, deadline, guard, permit=None):
         state = lease.state
         task = state.task
         self.service.flush_receipt(self.access.client_id, task.request_id)
@@ -293,7 +326,7 @@ class PricingWorkflow:
             self._verification_timeout(state, record.result)
             return
         try:
-            result = guard.read(lambda seconds: self.service.observe(record, seconds), remaining)
+            result = guard.read(lambda seconds: self.service.observe(record, seconds, permit=permit), remaining)
         except TimeoutError:
             self._verification_timeout(state, record.result)
             return
@@ -316,6 +349,7 @@ class PricingWorkflow:
             self._verification_timeout(state, result)
         else:
             due = verification_due(t0, state.verification_attempts, state.paused_seconds, self._policy)
+            due = max(due, result["data"].get("retry_at", self._clock()))
             self.store.save(replace(state, next_attempt_at=min(max(self._clock(), due), deadline)))
 
     def _verification_exhausted(self, state: TaskState, deadline: float) -> bool:
@@ -385,7 +419,7 @@ class PricingWorkflow:
             # A concurrent MCP claim won. Read its receipt on the next step instead of publishing a stale failure.
             self.store.save(replace(state, next_attempt_at=self._clock() + _IDLE_INTERVAL))
 
-    def _deliver(self, state: TaskState, outcome: dict[str, object]) -> None:
+    def _deliver(self, state: TaskState, outcome: dict[str, object], permit=None) -> None:
         if self._result_client is None or state.delivery_status not in {"PENDING", "RESEND_PENDING"}:
             raise ValueError("Invalid pending delivery")
         manual = state.delivery_status == "RESEND_PENDING"
@@ -396,7 +430,8 @@ class PricingWorkflow:
         if pending is not None and pending[0] == state.delivery_attempts:
             attempt = pending[1]
         else:
-            attempt = self._result_client.send(outcome)
+            client = permit.bind(self._result_client) if permit else self._result_client
+            attempt = client.send(outcome)
             self._pending_deliveries[key] = (state.delivery_attempts, attempt)
         delays = self._policy.delivery_retry_delays
         next_attempt = None
@@ -404,9 +439,13 @@ class PricingWorkflow:
             delivery_status = "DELIVERED"
         elif not manual and attempt.retryable and state.delivery_attempts < len(delays):
             delivery_status = "PENDING"
-            next_attempt = self._clock() + delays[state.delivery_attempts]
+            next_attempt = (attempt.retry_at if attempt.retry_at is not None
+                            else self._clock() + delays[state.delivery_attempts])
         else:
             delivery_status = "FAILED"
+        if attempt.http_status == 429 and permit:
+            until = attempt.retry_at if attempt.retry_at is not None else next_attempt
+            permit.limits.defer("RESULT", max(0, until - self._clock()) if until is not None else next(iter(delays), 2))
         self.store.save(replace(
             state, next_attempt_at=next_attempt, delivery_status=delivery_status,
             delivery_attempts=state.delivery_attempts + 1, delivery_http_status=attempt.http_status,

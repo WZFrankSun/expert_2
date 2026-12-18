@@ -23,6 +23,8 @@ class Settings:
     callback_url: str | None = None
     callback_token: str | None = field(default=None, repr=False)
     callback_success_code: int | None = None
+    sp_get_rps: int = 5
+    sp_post_rps: int = 2
     callback_retry_codes: frozenset[int] = frozenset()
 
 
@@ -44,6 +46,13 @@ def _items(environ: Mapping[str, str], name: str, default: str = "") -> tuple[st
     return tuple(value.strip() for value in environ.get(name, default).split(",") if value.strip())
 
 
+def _number(env: Mapping[str, str], key: str, default: int) -> int:
+    value = env.get(key, str(default)).strip()
+    if not value.isascii() or not value.isdecimal() or int(value) < 1:
+        raise ValueError(f"{key} must be a positive integer")
+    return int(value)
+
+
 def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
     defaults = WorkflowPolicy()
 
@@ -61,6 +70,10 @@ def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
     except ValueError:
         raise ValueError("Invalid VERIFY_MAX_ATTEMPTS or VERIFY_TIMEOUT_SECONDS") from None
     return WorkflowPolicy(
+        concurrency=_number(env, "WORKFLOW_CONCURRENCY", defaults.concurrency),
+        get_rps=_number(env, "SP_GET_RPS", defaults.get_rps),
+        post_rps=_number(env, "SP_POST_RPS", defaults.post_rps),
+        result_rps=_number(env, "RESULT_RPS", defaults.result_rps),
         verification_delays=delays("VERIFY_DELAYS", defaults.verification_delays),
         verification_attempts=attempts, verification_timeout=timeout,
         submission_retry_delays=delays("PRECHECK_RETRY_DELAYS", defaults.submission_retry_delays),
@@ -128,5 +141,6 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
         _required(environ, "SP_API_KEY"), Path(db_path),
         mcp_enabled=mcp, workflow_policy=_policy(environ) if workflow else None,
         callback_url=callback_url, callback_token=callback_token or None,
+        sp_get_rps=_number(environ, "SP_GET_RPS", 5), sp_post_rps=_number(environ, "SP_POST_RPS", 2),
         callback_success_code=success_code, callback_retry_codes=retry_codes,
     )

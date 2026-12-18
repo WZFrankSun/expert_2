@@ -15,6 +15,7 @@ from starlette.types import Receive, Scope, Send
 
 from integrations.result_http import ResultHttpClient
 from integrations.sp_http import SpHttpClient
+from pricing.rate_limit import RateLimits
 from pricing.service import PricingService
 from pricing.store import ExecutionStore
 from pricing.workflow import PricingWorkflow
@@ -52,6 +53,8 @@ def build_app(
             SpHttpClient(settings.sp_base_url, settings.sp_api_key),
             ExecutionStore(settings.db_path),
         )
+    if workflow is None and settings.workflow_policy is None:
+        service.limits = RateLimits(settings.sp_get_rps, settings.sp_post_rps)
     if workflow is None and settings.workflow_policy is not None:
         client = ResultHttpClient(
             settings.callback_url, token=settings.callback_token,

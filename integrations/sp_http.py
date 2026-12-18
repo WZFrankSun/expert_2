@@ -1,5 +1,7 @@
 import json
-from contextlib import nullcontext
+from contextlib import contextmanager
+from copy import copy
+from threading import Lock
 from functools import lru_cache
 from decimal import Decimal, DecimalException
 from time import time
@@ -9,6 +11,7 @@ import anyio
 import httpx
 import requests
 
+from .retry_after import retry_after
 from pricing.contract import Target, normalize_issues
 
 
@@ -35,6 +38,7 @@ class UpstreamError(Exception):
         data: dict[str, object] | None = None,
         known_not_submitted: bool = False,
         detected_at: float | None = None,
+        retry_at: float | None = None,
     ):
         super().__init__(message)
         self.http_status = http_status
@@ -42,6 +46,7 @@ class UpstreamError(Exception):
         self.data = data
         self.known_not_submitted = known_not_submitted
         self.detected_at = detected_at
+        self.retry_at = retry_at
 
 
 class SpHttpClient:
@@ -57,13 +62,26 @@ class SpHttpClient:
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._session = session
+        self._session_lock = Lock()
+        self._start = lambda: None
         self._get_timeout = get_timeout
         self._post_timeout = post_timeout
 
+    def with_start(self, start):
+        # Only the lightweight call wrapper is copied. Never mutate the shared client.
+        client = copy(self)
+        client._start = start
+        return client
+
+    @contextmanager
     def _connection(self):
-        if self._session is not None:
-            return nullcontext(self._session)
-        return requests.Session()
+        if self._session is None:
+            with requests.Session() as session:
+                yield session
+        else:
+            # Injected sessions are single-owner. Production calls open distinct sessions.
+            with self._session_lock:
+                yield self._session
 
     async def _bounded_get(self, url, params, headers, budget):
         # One cancellation scope covers connect, headers and the entire body, including slow chunks.
@@ -73,6 +91,7 @@ class SpHttpClient:
                 if left <= 0:
                     raise TimeoutError
                 timeout = httpx.Timeout(left, connect=min(left, self._get_timeout[0]))
+                self._start()
                 return await client.get(url, params=params, headers=headers, timeout=timeout)
 
     def get_item(self, target: Target, *, timeout: float | None = None) -> dict[str, object]:
@@ -86,6 +105,7 @@ class SpHttpClient:
             else:
                 limits = self._get_timeout if timeout is None else tuple(min(t, timeout) for t in self._get_timeout)
                 with self._connection() as session:
+                    self._start()
                     response = session.get(url, params=params, headers=headers, timeout=limits, allow_redirects=False)
         except (requests.RequestException, httpx.HTTPError, TimeoutError):
             raise UpstreamError("刊登服务查询连接异常") from None
@@ -109,6 +129,7 @@ class SpHttpClient:
         try:
             with self._connection() as session:
                 try:
+                    self._start()
                     response = session.post(
                         f"{self.base_url}/api/sp/price",
                         data=payload,
@@ -125,6 +146,10 @@ class SpHttpClient:
 
     def _unwrap(self, response: requests.Response | httpx.Response) -> dict[str, object]:
         status = response.status_code
+        if status == 429:
+            detected = time()
+            raise UpstreamError("Rate limited", http_status=status, detected_at=detected,
+                                retry_at=retry_after(response.headers.get("Retry-After"), detected))
         try:
             body = response.json(parse_float=Decimal)
         except (ValueError, DecimalException, RecursionError):

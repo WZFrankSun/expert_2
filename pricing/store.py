@@ -319,6 +319,29 @@ class ExecutionStore:
             self._audit(db, client_id, request_id, status, payload, when)
         return bool(changed)
 
+    def start_ready(self, client_id, task, guard):
+        """Revalidate the stored precheck and consume its marker in the submission transaction."""
+        owner = client_id, task.request_id
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not guard.allows(db, *owner):
+                return None
+            epoch = db.execute("SELECT post_epoch FROM pricing_tasks WHERE client_id=? AND request_id=?",
+                               owner).fetchone()[0]
+            if epoch is None:
+                return None
+            if self.cancellation_status(db, client_id, task) != "PRECHECK":
+                raise approval.ApprovalReviewRequired("Missing precheck ownership")
+            record = _record(self._find(db, *owner))
+            db.execute("UPDATE pricing_tasks SET post_epoch=NULL WHERE client_id=? AND request_id=?", owner)
+            if epoch != guard.epoch:
+                self._put(db, *owner, "PRECHECK", "PRECHECK", record.result, True)
+                return None
+            preview = {**record.result, "data": {**record.result["data"], "execution_status": "SUBMITTING"}}
+            if not self._put(db, *owner, "PRECHECK", "SUBMITTING", preview, False):
+                raise RuntimeError("Precheck lost ownership")
+            return preview
+
     def save_receipt(self, client_id: str, request_id: str, receipt: SubmissionReceipt) -> bool:
         data = receipt.result["data"]
         status = data["execution_status"]
@@ -340,6 +363,7 @@ class ExecutionStore:
         retry_precheck: bool = False,
         known_not_submitted: bool = False,
         event_at: float | None = None,
+        ready_at: float | None = None,
         guard: SubmissionGuard | None = None,
     ) -> bool:
         with closing(self._connect()) as db, db:
@@ -353,6 +377,11 @@ class ExecutionStore:
                 return False
             saved = self._put(db, client_id, request_id, expected_status, status, result, retry_precheck,
                               known_not_submitted)
+            if saved and ready_at is not None:
+                # The price snapshot is in executions.result. Release the step, not the product.
+                db.execute("""UPDATE pricing_tasks SET post_epoch=?, claim_token=NULL,
+                              version=version+1, next_attempt_at=? WHERE client_id=? AND request_id=?""",
+                           (guard.epoch, ready_at, client_id, request_id))
             if saved and event_at is not None:
                 db.execute("""UPDATE executions SET submission_t0=?
                               WHERE client_id=? AND request_id=? AND submission_t0 IS NULL""",
@@ -394,5 +423,7 @@ class ExecutionStore:
             # Only startup under the serving lock can reclaim interrupted steps.
             # Execution recovery above retains occupancy for ambiguous submissions.
             if has_tasks and any(r[1] == "claim_token" for r in db.execute("PRAGMA table_info(pricing_tasks)")):
+                if any(r[1] == "post_epoch" for r in db.execute("PRAGMA table_info(pricing_tasks)")):
+                    db.execute("UPDATE pricing_tasks SET post_epoch=NULL WHERE post_epoch IS NOT NULL")
                 db.execute("""UPDATE pricing_tasks SET claim_token=NULL, version=version+1
                               WHERE claim_token IS NOT NULL""")
