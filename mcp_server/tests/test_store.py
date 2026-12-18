@@ -20,8 +20,10 @@ class StoreTests(unittest.TestCase):
         self.store = ExecutionStore(self.path)
         self.target = resolve_target("H4-A1", "demo", "FR")
 
-    def claim(self, request_id="r", fingerprint="a"):
-        return self.store.claim("client", request_id, fingerprint, self.target, result("PRECHECK"))
+    def claim(self, request_id="r", fingerprint="a", approval_id="approval"):
+        initial = result("PRECHECK")
+        initial["data"]["approval_id"] = approval_id
+        return self.store.claim("client", request_id, fingerprint, self.target, initial)
 
     def test_replay_conflict_and_client_scope(self):
         self.assertEqual(self.claim().kind, "claimed")
@@ -57,4 +59,5 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.claim("another").kind, "busy")
         self.assertTrue(new_store.put_result("client", "r", "UNKNOWN", "CONFIRMED", result("CONFIRMED")))
         self.assertFalse(new_store.put_result("client", "r", "UNKNOWN", "REJECTED", result("REJECTED")))
-        self.assertEqual(self.claim("another").kind, "claimed")
+        self.assertEqual(self.claim("another").kind, "approval_consumed")
+        self.assertEqual(self.claim("another", approval_id="fresh").kind, "claimed")

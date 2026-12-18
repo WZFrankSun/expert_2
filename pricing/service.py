@@ -4,18 +4,24 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from threading import Lock
+from time import time
 
-from integrations.sp_http import SpHttpClient, UpstreamError
+from integrations.sp_http import SpHttpClient, SubmissionResponse, UpstreamError
 
 from .contract import (
     Target, TargetError, ToolResult, format_money, normalize_issues, parse_amount, request_fingerprint, resolve_target,
 )
+from .control_store import SubmissionGuard
+from .rate_limit import RateLimits
+from .faults import classify
+from .verification import verification_guard
 from .listing import ListingSnapshot, listing_data, read_listing
-from .store import ExecutionRecord, ExecutionStore
+from .store import ExecutionRecord, ExecutionStore, SubmissionReceipt
 
 
 _MINOR_UNITS = dict.fromkeys(("EUR", "GBP", "PLN", "SEK", "TRY", "USD", "CAD", "MXN"), 2) | {"JPY": 0}
 _OUTCOMES = {
+    "CANCELLED": ("CANCELLED_BEFORE_SUBMISSION", "提交前已取消"),
     "VALIDATED": ("PRICE_UPDATE_VALIDATED", "试运行校验通过"),
     "NO_CHANGE": ("PRICE_ALREADY_AT_TARGET", "当前价已等于目标价"),
     "PRECHECK": ("PRICE_UPDATE_IN_PROGRESS", "正在查询改价前价格"),
@@ -50,7 +56,7 @@ def tool_result(
 
 def _execution(status: str, data: dict[str, object], error: ToolResult | None = None) -> ToolResult:
     code, message = _OUTCOMES[status]
-    result = error or tool_result(code, message, ok=status not in {"UNKNOWN", "REJECTED", "FAILED"})
+    result = error or tool_result(code, message, ok=status not in {"CANCELLED", "UNKNOWN", "REJECTED", "FAILED"})
     return {**result, "data": {**data, **result["data"], "execution_status": status}}
 
 
@@ -76,7 +82,8 @@ def _read_error(error: UpstreamError) -> ToolResult:
     }.get(status, ("UPSTREAM_READ_FAILED", "暂时无法读取刊登报价"))
     return tool_result(
         code, message, retryable=status is None or status == 429 or status >= 500,
-        data={"upstream_http_status": status} if status is not None else {},
+        data={"upstream_http_status": status, **({"retry_at": error.retry_at} if error.retry_at is not None else {})}
+        if status is not None else {},
     )
 
 
@@ -103,12 +110,17 @@ def is_price_rejection(issue: dict, submission: object) -> bool:
 
 
 class PricingService:
-    def __init__(self, http: SpHttpClient, store: ExecutionStore):
+    def __init__(self, http: SpHttpClient, store: ExecutionStore, *, clock=time):
+        self._clock = clock
+        self.limits: RateLimits | None = None
+        self.backoff = 2.0
+        self.faults = None
+        self._receipt_lock = Lock()
         self.http = http
         self.store = store
         self._release_lock = Lock()
         self._pending_releases: dict[tuple[str, str], ToolResult] = {}
-        self._pending_receipts: dict[tuple[str, str], tuple[str, ToolResult]] = {}
+        self._pending_receipts: dict[tuple[str, str], SubmissionReceipt] = {}
 
     def _release_interrupted(self, client_id: str, request_id: str, result: ToolResult) -> None:
         # Called under the claim lock. Never let a delayed cleanup release a new P1 owner.
@@ -121,10 +133,38 @@ class PricingService:
         # A failed write leaves SUBMITTING occupied. Only replay the conditional
         # SQLite write. After process loss startup recovery takes over as UNKNOWN.
         key = (client_id, request_id)
-        pending = self._pending_receipts.get(key)
+        with self._receipt_lock:
+            pending = self._pending_receipts.get(key)
         if pending is not None:
-            self.store.put_result(client_id, request_id, "SUBMITTING", *pending)
-            self._pending_receipts.pop(key, None)
+            self.store.save_receipt(client_id, request_id, pending)
+            with self._receipt_lock:
+                if self._pending_receipts.get(key) is pending:
+                    self._pending_receipts.pop(key)
+
+    def report(self, domain, outcome, permit):
+        if self.faults:
+            self.faults.observe(domain, outcome, self._clock(), probe=getattr(permit, "probe", False))
+
+    def _read(self, target, *, timeout=None, permit=None):
+        if permit is None and self.limits is not None:
+            permit = self.limits.manual_permit("GET")
+        try:
+            client = permit.bind(self.http) if permit else self.http
+            snapshot = read_listing(client, target, timeout=timeout)
+            self.report("GET", "SUCCESS", permit)
+            return snapshot
+        except UpstreamError as error:
+            self.report("GET", classify(error.http_status, error.timed_out), permit)
+            self._throttle("GET", error)
+            raise
+        finally:
+            if permit:
+                permit.release()
+
+    def _throttle(self, channel, error):
+        if error.http_status == 429 and self.limits is not None:
+            delay = error.retry_at - self._clock() if error.retry_at is not None else self.backoff
+            self.limits.defer(channel, max(0, delay))
 
     def get_price(
         self, access: ClientAccess, *, shop: str, seller_sku: str, marketplace: str,
@@ -137,9 +177,12 @@ class PricingService:
         if request_id is not None:
             if not _is_identifier(request_id, 128):
                 return tool_result("INVALID_ARGUMENT", "请求编号无效")
-            return self._verify(access.client_id, request_id, target)
+            with verification_guard(self.store.path, request_id) as guard:
+                if guard is None:
+                    return tool_result("VERIFICATION_BUSY", "该任务正在回查", retryable=True)
+                return self._verify(access.client_id, request_id, target)
         try:
-            snapshot = read_listing(self.http, target)
+            snapshot = self._read(target)
         except UpstreamError as error:
             return _read_error(error)
         return _usable_quote(snapshot) or tool_result(
@@ -150,6 +193,7 @@ class PricingService:
         self, access: ClientAccess, *, shop: str, seller_sku: str, marketplace: str,
         request_id: str, approval_id: str, operator_id: str, new_price: str,
         expected_current_price: str | None = None, reason: str | None = None, dry_run: bool = True,
+        guard: SubmissionGuard | None = None, permit=None,
     ) -> ToolResult:
         try:
             target = _authorized_target(access, shop, seller_sku, marketplace, write=True)
@@ -173,26 +217,49 @@ class PricingService:
                 pending = self._pending_releases.get((access.client_id, request_id))
                 if pending is not None:
                     self._release_interrupted(access.client_id, request_id, pending)
-                claim = self.store.claim(access.client_id, request_id, fingerprint, target, _execution("PRECHECK", data))
+                claim = self.store.claim(
+                    access.client_id, request_id, fingerprint, target, _execution("PRECHECK", data), guard=guard,
+                )
+            if claim.kind == "cancelled":
+                return _execution("CANCELLED", data)
+            if claim.kind == "deferred":
+                return tool_result("SUBMISSION_DEFERRED", "等待重新预查")
             if claim.kind == "conflict":
                 return tool_result("REQUEST_ID_CONFLICT", "请求编号已被占用或请求参数不一致")
             if claim.kind == "busy":
                 return tool_result("LISTING_BUSY", "该标的已有在途调价", retryable=True)
+            if claim.kind == "approval_review":
+                return tool_result("APPROVAL_REVIEW", "审批执行证据不足，请人工核实")
+            if claim.kind in {"approval_conflict", "approval_consumed"}:
+                message = "审批已用于提交改价" if claim.kind == "approval_consumed" else "业务参数与原审批不一致"
+                return _execution("REJECTED", data, tool_result(claim.kind.upper(), message))
             if claim.kind == "replay" and claim.record is not None:
                 if claim.record.status == "SUBMITTING":
                     self.flush_receipt(access.client_id, request_id)
                     return self._receipt(access.client_id, request_id)
                 return claim.record.result
 
+        post = None
         try:
-            status, preview = self._precheck(target, price, expected, data, dry_run)
+            status, preview = self._precheck(target, price, expected, data, dry_run, permit)
             if dry_run:
                 return preview
+            if status == "SUBMITTING" and guard is not None and permit is not None:
+                staged = _execution("PRECHECK", preview["data"])
+                saved = self.store.put_result(
+                    access.client_id, request_id, "PRECHECK", "PRECHECK", staged,
+                    guard=guard, ready_at=self._clock(),
+                )
+                return tool_result("POST_PENDING" if saved else "SUBMISSION_DEFERRED", "等待重新调度")
+            if status == "SUBMITTING" and self.limits is not None:
+                post = self.limits.manual_permit("POST")
             saved = self.store.put_result(
                 access.client_id, request_id, "PRECHECK", status, preview,
-                retry_precheck=status == "PRECHECK",
+                retry_precheck=status == "PRECHECK", guard=guard,
             )
         except Exception:
+            if post:
+                post.release()
             # Only the P1 owner may release a failed read or transition. The conditional
             # write cannot roll back a SUBMITTING transition that actually committed.
             if not dry_run:
@@ -201,29 +268,48 @@ class PricingService:
                     self._release_interrupted(access.client_id, request_id, interrupted)
             raise
         if not saved:
+            if post:
+                post.release()
+            if guard is not None:
+                return tool_result("SUBMISSION_DEFERRED", "等待重新预查")
             return self._receipt(access.client_id, request_id)
         if status != "SUBMITTING":
             return preview
+        return self._send(access, request_id, target, price, preview, post)
+
+    def submit_ready(self, access, task, guard, permit):
+        target = _authorized_target(access, task.shop, task.seller_sku, task.marketplace, write=True)
+        price = parse_amount(task.new_price)
+        preview = self.store.start_ready(access.client_id, task, guard)
+        if preview is None:
+            return tool_result("SUBMISSION_DEFERRED", "等待重新预查")
+        return self._send(access, task.request_id, target, price, preview, permit)
+
+    def _send(self, access, request_id, target, price, preview, permit):
         try:
-            status, result = self._submit(target, price, preview["data"])
+            client = permit.bind(self.http) if permit else self.http
+            receipt = self._submit(client, target, price, preview["data"], permit)
         except Exception:
-            # Once P2 started, even an unexpected client/decoder error requires readback only.
-            self._pending_receipts[access.client_id, request_id] = ("UNKNOWN", _execution("UNKNOWN", preview["data"]))
+            detected = self._clock()
+            receipt = SubmissionReceipt(_execution("UNKNOWN", preview["data"]), detected)
+            with self._receipt_lock:
+                self._pending_receipts[access.client_id, request_id] = receipt
             self.flush_receipt(access.client_id, request_id)
             raise
+        finally:
+            if permit:
+                permit.release()
+        with self._receipt_lock:
+            self._pending_receipts[access.client_id, request_id] = receipt
         try:
-            saved = self.store.put_result(access.client_id, request_id, "SUBMITTING", status, result)
-        except sqlite3.OperationalError:
-            self._pending_receipts[access.client_id, request_id] = (status, result)
             self.flush_receipt(access.client_id, request_id)
-            return self._receipt(access.client_id, request_id)
-        if not saved:
-            return self._receipt(access.client_id, request_id)
-        return result
+        except sqlite3.OperationalError:
+            self.flush_receipt(access.client_id, request_id)
+        return self._receipt(access.client_id, request_id)
 
-    def _precheck(self, target, price, expected, data, dry_run) -> tuple[str, ToolResult]:
+    def _precheck(self, target, price, expected, data, dry_run, permit=None) -> tuple[str, ToolResult]:
         try:
-            snapshot = read_listing(self.http, target)
+            snapshot = self._read(target, permit=permit)
         except UpstreamError as error:
             issue = _read_error(error)
             status = "PRECHECK" if issue["retryable"] else "FAILED"
@@ -242,27 +328,35 @@ class PricingService:
         status = "VALIDATED" if dry_run else "NO_CHANGE" if snapshot.price == price else "SUBMITTING"
         return status, _execution(status, data)
 
-    def _submit(self, target, price, data) -> tuple[str, ToolResult]:
+    def _submit(self, client, target, price, data, permit) -> SubmissionReceipt:
+        """Only explicit pre-dispatch evidence permits reusing the approval."""
         try:
-            response = self.http.modify_price(target, price)
+            response = client.modify_price(target, price)
+            received = response.received_at if isinstance(response, SubmissionResponse) else self._clock()
         except UpstreamError as error:
-            if error.data and error.data.get("status") == "INVALID":
+            self.report("POST", classify(error.http_status, error.timed_out), permit)
+            self._throttle("POST", error)
+            detected = error.detected_at if error.detected_at is not None else self._clock()
+            if error.http_status != 429 and error.data and error.data.get("status") == "INVALID":
                 response = error.data
             else:
                 data = {**data, "upstream_http_status": error.http_status}
                 if error.known_not_submitted:
                     issue = _read_error(error) if error.http_status == 401 else None
-                    return "FAILED", _execution("FAILED", data, issue)
-                return "UNKNOWN", _execution("UNKNOWN", data)
+                    return SubmissionReceipt(_execution("FAILED", data, issue), None, True)
+                return SubmissionReceipt(_execution("UNKNOWN", data), detected)
+        else:
+            accepted = response.get("status") == "ACCEPTED" and _is_identifier(response.get("submissionId"))
+            self.report("POST", "SUCCESS" if accepted else "ITEM", permit)
         issues = normalize_issues(response.get("issues"))
         data = {**data, "submission_issues": list(issues)}
         if response.get("status") == "INVALID":
-            return "REJECTED", _execution("REJECTED", data)
+            return SubmissionReceipt(_execution("REJECTED", data), None)
         submission_id = response.get("submissionId")
         if response.get("status") == "ACCEPTED" and _is_identifier(submission_id):
-            data.update(amazon_submission_id=submission_id, submitted_at=datetime.now(UTC).isoformat())
-            return "SUBMITTED", _execution("SUBMITTED", data)
-        return "UNKNOWN", _execution("UNKNOWN", data)
+            data.update(amazon_submission_id=submission_id, submitted_at=datetime.fromtimestamp(received, UTC).isoformat())
+            return SubmissionReceipt(_execution("SUBMITTED", data), received)
+        return SubmissionReceipt(_execution("UNKNOWN", data), self._clock())
 
     def _receipt(self, client_id: str, request_id: str) -> ToolResult:
         record = self.store.get(client_id, request_id)
@@ -279,8 +373,17 @@ class PricingService:
             return tool_result("REQUEST_ID_CONFLICT", "回查标的与原请求不符")
         if record.status not in {"UNKNOWN", "SUBMITTED"}:
             return {**record.result, "ok": True}
+        result = self.observe(record)
+        if not result["ok"]:
+            return result
+        status = result["data"]["execution_status"]
+        if not self.store.put_result(client_id, request_id, record.status, status, result):
+            return {**self._receipt(client_id, request_id), "ok": True}
+        return result
+
+    def observe(self, record: ExecutionRecord, timeout: float | None = None, *, permit=None) -> ToolResult:
         try:
-            snapshot = read_listing(self.http, target)
+            snapshot = self._read(record.target, timeout=timeout, permit=permit)
         except UpstreamError as error:
             return _execution(record.status, record.result["data"], _read_error(error))
         status = self._verified_status(record, snapshot)
@@ -290,10 +393,7 @@ class PricingService:
             data["observed_currency"] = observed["currency"]
         else:
             data.pop("observed_currency", None)
-        result = {**_execution(status, data), "ok": True}
-        if not self.store.put_result(client_id, request_id, record.status, status, result):
-            return {**self._receipt(client_id, request_id), "ok": True}
-        return result
+        return {**_execution(status, data), "ok": True}
 
     @staticmethod
     def _verified_status(record: ExecutionRecord, snapshot: ListingSnapshot) -> str:

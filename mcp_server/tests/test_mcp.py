@@ -43,6 +43,8 @@ class ListenerSettingsTests(unittest.TestCase):
 
     def test_optional_worker_flags_and_policy(self):
         default = load_settings(self.environ)
+        self.assertIsNone(default.kafka)
+        self.assertIsNone(default.monitoring_token)
         self.assertTrue(default.mcp_enabled)
         self.assertIsNone(default.workflow_policy)
         env = self.environ | {

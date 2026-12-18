@@ -1,11 +1,31 @@
 import json
-from contextlib import nullcontext
+from contextlib import contextmanager
+from copy import copy
+from threading import Lock
+from functools import lru_cache
 from decimal import Decimal, DecimalException
+from time import time
 from urllib.parse import quote
 
+import anyio
+import httpx
 import requests
 
+from .retry_after import retry_after
 from pricing.contract import Target, normalize_issues
+
+
+@lru_cache(maxsize=1)
+def _verification_tls():
+    return httpx.create_ssl_context()
+
+
+class SubmissionResponse(dict):
+    """Transport timestamp kept out of the public JSON payload."""
+
+    def __init__(self, data, received_at: float):
+        super().__init__(data)
+        self.received_at = received_at
 
 
 class UpstreamError(Exception):
@@ -17,12 +37,18 @@ class UpstreamError(Exception):
         server_code: int | str | None = None,
         data: dict[str, object] | None = None,
         known_not_submitted: bool = False,
+        detected_at: float | None = None,
+        timed_out: bool = False,
+        retry_at: float | None = None,
     ):
         super().__init__(message)
         self.http_status = http_status
         self.server_code = server_code
         self.data = data
         self.known_not_submitted = known_not_submitted
+        self.detected_at = detected_at
+        self.retry_at = retry_at
+        self.timed_out = timed_out
 
 
 class SpHttpClient:
@@ -38,26 +64,54 @@ class SpHttpClient:
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._session = session
+        self._session_lock = Lock()
+        self._start = lambda: None
         self._get_timeout = get_timeout
         self._post_timeout = post_timeout
 
-    def _connection(self):
-        if self._session is not None:
-            return nullcontext(self._session)
-        return requests.Session()
+    def with_start(self, start):
+        # Only the lightweight call wrapper is copied. Never mutate the shared client.
+        client = copy(self)
+        client._start = start
+        return client
 
-    def get_item(self, target: Target) -> dict[str, object]:
+    @contextmanager
+    def _connection(self):
+        if self._session is None:
+            with requests.Session() as session:
+                yield session
+        else:
+            # Injected sessions are single-owner. Production calls open distinct sessions.
+            with self._session_lock:
+                yield self._session
+
+    async def _bounded_get(self, url, params, headers, budget):
+        # One cancellation scope covers connect, headers and the entire body, including slow chunks.
+        with anyio.fail_after(budget):
+            async with httpx.AsyncClient(follow_redirects=False, verify=_verification_tls()) as client:
+                left = anyio.current_effective_deadline() - anyio.current_time()
+                if left <= 0:
+                    raise TimeoutError
+                timeout = httpx.Timeout(left, connect=min(left, self._get_timeout[0]))
+                self._start()
+                return await client.get(url, params=params, headers=headers, timeout=timeout)
+
+    def get_item(self, target: Target, *, timeout: float | None = None) -> dict[str, object]:
         sku = quote(target.seller_sku, safe="")
+        url = f"{self.base_url}/api/sp/listings/{sku}"
+        params = {"shop_code": target.shop_code, "marketplace_id": target.marketplace_id}
+        headers = {"X-API-Key": self._api_key}
         try:
-            with self._connection() as session:
-                response = session.get(
-                    f"{self.base_url}/api/sp/listings/{sku}",
-                    params={"shop_code": target.shop_code, "marketplace_id": target.marketplace_id},
-                    headers={"X-API-Key": self._api_key},
-                    timeout=self._get_timeout,
-                    allow_redirects=False,
-                )
-        except requests.RequestException:
+            if timeout is not None and self._session is None:
+                response = anyio.run(self._bounded_get, url, params, headers, min(timeout, self._get_timeout[1]))
+            else:
+                limits = self._get_timeout if timeout is None else tuple(min(t, timeout) for t in self._get_timeout)
+                with self._connection() as session:
+                    self._start()
+                    response = session.get(url, params=params, headers=headers, timeout=limits, allow_redirects=False)
+        except (requests.Timeout, httpx.TimeoutException, TimeoutError):
+            raise UpstreamError("Listing query timed out", timed_out=True) from None
+        except (requests.RequestException, httpx.HTTPError):
             raise UpstreamError("刊登服务查询连接异常") from None
         data = self._unwrap(response)
         body = data.get("body")
@@ -78,19 +132,30 @@ class SpHttpClient:
         payload = fields[:-1] + ', "new_price": ' + format(new_price, "f") + "}"
         try:
             with self._connection() as session:
-                response = session.post(
-                    f"{self.base_url}/api/sp/price",
-                    data=payload,
-                    headers={"X-API-Key": self._api_key, "Content-Type": "application/json"},
-                    timeout=self._post_timeout,
-                    allow_redirects=False,
-                )
+                try:
+                    self._start()
+                    response = session.post(
+                        f"{self.base_url}/api/sp/price",
+                        data=payload,
+                        headers={"X-API-Key": self._api_key, "Content-Type": "application/json"},
+                        timeout=self._post_timeout,
+                        allow_redirects=False,
+                    )
+                except requests.Timeout:
+                    raise UpstreamError("Price submission timed out", timed_out=True, detected_at=time()) from None
+                except requests.RequestException:
+                    raise UpstreamError("暂时无法确认刊登服务是否收到改价", detected_at=time()) from None
+                received_at = time()
         except requests.RequestException:
-            raise UpstreamError("暂时无法确认刊登服务是否收到改价") from None
-        return self._unwrap(response)
+            raise UpstreamError("暂时无法确认刊登服务是否收到改价", detected_at=time()) from None
+        return SubmissionResponse(self._unwrap(response), received_at)
 
-    def _unwrap(self, response: requests.Response) -> dict[str, object]:
+    def _unwrap(self, response: requests.Response | httpx.Response) -> dict[str, object]:
         status = response.status_code
+        if status == 429:
+            detected = time()
+            raise UpstreamError("Rate limited", http_status=status, detected_at=detected,
+                                retry_at=retry_after(response.headers.get("Retry-After"), detected))
         try:
             body = response.json(parse_float=Decimal)
         except (ValueError, DecimalException, RecursionError):

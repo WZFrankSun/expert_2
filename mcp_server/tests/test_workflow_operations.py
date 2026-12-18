@@ -155,7 +155,7 @@ class OperationsTests(WorkflowCase):
 
         def temporary_outage():
             db = connect()
-            if len(delays) < 4:
+            if len(delays) < 2:
                 db.execute("PRAGMA query_only=ON")
             return db
 
@@ -173,7 +173,8 @@ class OperationsTests(WorkflowCase):
 
         with patch.object(self.workflow.store, "connect", temporary_outage):
             anyio.run(exercise)
-        self.assertEqual(delays[:4], [2, 5, 10, 30])
+        # Initial failure, one failed probe, then two consecutive successful probes.
+        self.assertEqual(delays[:3], [30, 30, 30])
         self.assertEqual(self.workflow.get(self.task.request_id).delivery_status, "DELIVERED")
         self.upstream.modify_price.assert_called_once()
 
@@ -182,11 +183,11 @@ class OperationsTests(WorkflowCase):
         with patch.object(self.workflow.store, "due_row", side_effect=sqlite3.DatabaseError("corrupt")), \
                 patch("pricing.workflow.sleep", wait), self.assertLogs("pricing.workflow", level="CRITICAL"):
             anyio.run(self.workflow.run)
-        self.assertEqual([call.args[0] for call in wait.await_args_list], [2, 5, 10])
+        wait.assert_not_awaited()
         health = self.admin().health()
         self.assertFalse(health["healthy"])
         self.assertEqual(health["status"], "STOPPED")
-        self.assertEqual(health["consecutive_errors"], 4)
+        self.assertEqual(health["consecutive_errors"], 1)
 
     def test_manual_resend_write_failure_recovers_without_resending_again(self):
         self.workflow.enqueue(self.task)
@@ -299,7 +300,7 @@ class OperationsTests(WorkflowCase):
 
     def test_unexpected_precheck_error_does_not_block_another_task(self):
         self.workflow.enqueue(self.task)
-        self.workflow.enqueue(replace(self.task, request_id="z"))
+        self.workflow.enqueue(replace(self.task, request_id="z", seller_sku="unrelated"))
         self.upstream.get_item.side_effect = [RuntimeError("private message"), quote("42.99")]
         with self.assertLogs("pricing.workflow") as logs:
             self.workflow.run_once()
