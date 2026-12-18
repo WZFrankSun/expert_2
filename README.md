@@ -6,7 +6,7 @@
 |---|---|---|
 | MCP 直接调用（默认） | 客户端连接 `/mcp`，调用查价或改价工具 | 调用方用原 `request_id` 主动回查，见第 6 节 |
 | 后台异步任务（可选） | 通过 `PricingWorkflow.enqueue()` 保存已确认任务，启用工作流 | 工作流自动回查，可通过 HTTP 回传本轮结果，见第 7 节 |
-| Kafka 任务入口（默认关闭） | 需先集成 P1 通知模块并完成第 9 节核验 | 与 MCP 共用调价服务及后台工作流 |
+| Kafka 任务入口（默认关闭） | 完成第 9 节配置、逐分区初始化与签认后启用 | 与 MCP 共用调价服务及后台工作流 |
 
 **只有已入队的任务才由后台调度。** 开启工作流不会自动接管普通 MCP 请求。收到 `SUBMITTED` 只表示已受理，读到目标价且币种与预查一致后才能标记 `CONFIRMED`。
 
@@ -210,7 +210,7 @@ uv run --no-sync python -m mcp_server.admin history REQ-001
 
 ### 配置与依赖
 
-- 先集成 P1 的 `pricing.notices`、`notice_store`、`notice_spool` 和 `durable`。服务持有唯一数据库锁并完成一次启动恢复后，Kafka 和后台调价共用同一个工作流。缺少通知实现或持久卷核验失败时不消费，监控保持可访问。正式异常 HTTP 协议尚未确认，默认仅可靠保存并统计积压。测试可注入同一 P1 通知入口及其发送实例。
+- 服务持有唯一数据库锁并完成一次启动恢复后，Kafka 和后台调价共用同一个工作流。Kafka 消息异常经 `build_app` 注入的 P1 通知入口（与异常通知发送器同一个 `NoticeStore`）保存到数据库或 `NOTICE_SPOOL_DIR`，P3 不另建通知存储或发送器；进程内只允许一个异常通知发送器。持久卷核验失败时不消费，监控保持可访问。正式异常 HTTP 协议尚未确认，`EXCEPTION_CALLBACK_ENABLED` 默认关闭，此时仅可靠保存并统计积压。
 - `WORKFLOW_ENABLED=true`，启用 MCP 读写权限并配置授权店铺和站点。按需选择是否开放 MCP 路由。配置 `KAFKA_BOOTSTRAP_SERVERS`、`KAFKA_TOPIC`、`KAFKA_DLQ_TOPIC`、`KAFKA_GROUP_ID`、`KAFKA_SOURCE_ID`、`KAFKA_TOPIC_INSTANCE_ID`。输入与死信 Topic 分开，使用专用消费组。管理方须预建 Topic、禁止自动创建、核验容量和 ACL，DLQ 默认保留 30 天，仅授权人员可读，禁止自动重放。
 - `KAFKA_SECURITY_PROTOCOL` 使用 SSL 或 SASL_SSL。按需指定 `KAFKA_CA_FILE`。SASL_SSL 通过运行环境注入 `KAFKA_SASL_MECHANISM`、`KAFKA_SASL_USERNAME` 和 `KAFKA_SASL_PASSWORD`。明文仅限 `KAFKA_LOCAL_TEST=true` 的本机隔离环境。
 - `NOTICE_SPOOL_DIR` 使用预先配置的私有持久卷绝对路径，卷内 `.volume-id` 必须匹配 `NOTICE_VOLUME_ID`。禁止临时目录兜底。暂存仅用于异常通知，不能替代业务任务入库。
