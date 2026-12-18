@@ -313,6 +313,20 @@ class WorkflowStore:
                      ASC NULLS LAST, next_attempt_at, request_id LIMIT 1
         """, (client_id, now, kind, paused)).fetchone()
 
+    def probe_target(self, access):
+        """Use only a real, authorized listing for a read-only recovery check."""
+        with closing(self.connect()) as db:
+            for row in db.execute("SELECT task FROM pricing_tasks WHERE client_id=? ORDER BY rowid DESC",
+                                  (access.client_id,)):
+                try:
+                    task, target, _ = PricingTask(**json.loads(row[0])).normalized()
+                except (ValueError, KeyError, TypeError, RecursionError):
+                    continue
+                if (access.can_read and task.shop in access.allowed_shops
+                        and task.marketplace in access.allowed_marketplaces):
+                    return target
+        return None
+
     def due_heads(self, client_id, now, kinds):
         """Look only at queue heads, without acquiring any extra leases."""
         with closing(self.connect()) as db:

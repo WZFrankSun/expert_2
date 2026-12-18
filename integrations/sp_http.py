@@ -38,6 +38,7 @@ class UpstreamError(Exception):
         data: dict[str, object] | None = None,
         known_not_submitted: bool = False,
         detected_at: float | None = None,
+        timed_out: bool = False,
         retry_at: float | None = None,
     ):
         super().__init__(message)
@@ -47,6 +48,7 @@ class UpstreamError(Exception):
         self.known_not_submitted = known_not_submitted
         self.detected_at = detected_at
         self.retry_at = retry_at
+        self.timed_out = timed_out
 
 
 class SpHttpClient:
@@ -107,7 +109,9 @@ class SpHttpClient:
                 with self._connection() as session:
                     self._start()
                     response = session.get(url, params=params, headers=headers, timeout=limits, allow_redirects=False)
-        except (requests.RequestException, httpx.HTTPError, TimeoutError):
+        except (requests.Timeout, httpx.TimeoutException, TimeoutError):
+            raise UpstreamError("Listing query timed out", timed_out=True) from None
+        except (requests.RequestException, httpx.HTTPError):
             raise UpstreamError("刊登服务查询连接异常") from None
         data = self._unwrap(response)
         body = data.get("body")
@@ -137,6 +141,8 @@ class SpHttpClient:
                         timeout=self._post_timeout,
                         allow_redirects=False,
                     )
+                except requests.Timeout:
+                    raise UpstreamError("Price submission timed out", timed_out=True, detected_at=time()) from None
                 except requests.RequestException:
                     raise UpstreamError("暂时无法确认刊登服务是否收到改价", detected_at=time()) from None
                 received_at = time()

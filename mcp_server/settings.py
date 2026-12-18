@@ -69,7 +69,18 @@ def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
         timeout = float(env.get("VERIFY_TIMEOUT_SECONDS", str(defaults.verification_timeout)))
     except ValueError:
         raise ValueError("Invalid VERIFY_MAX_ATTEMPTS or VERIFY_TIMEOUT_SECONDS") from None
+    root = env.get("WORKFLOW_STATE_DIR", "").strip()
+    volume = env.get("NOTICE_VOLUME_ID", "").strip()
+    if root and (not Path(root).is_absolute() or not volume):
+        raise ValueError("WORKFLOW_STATE_DIR requires an absolute path and NOTICE_VOLUME_ID")
     return WorkflowPolicy(
+        fault_5xx_threshold=_number(env, "FAULT_5XX_THRESHOLD", 5),
+        fault_timeout_threshold=_number(env, "FAULT_TIMEOUT_THRESHOLD", 5),
+        fault_recovery_successes=_number(env, "FAULT_RECOVERY_SUCCESSES", 2),
+        fault_probe_interval=float(env.get("FAULT_PROBE_INTERVAL_SECONDS", "30")),
+        fault_max_pause=float(env.get("FAULT_MAX_PAUSE_SECONDS", "1800")),
+        state_dir=Path(root) if root else None, volume_id=volume or None,
+        source_id=env.get("NOTICE_SOURCE_ID") or env.get("KAFKA_SOURCE_ID"),
         concurrency=_number(env, "WORKFLOW_CONCURRENCY", defaults.concurrency),
         get_rps=_number(env, "SP_GET_RPS", defaults.get_rps),
         post_rps=_number(env, "SP_POST_RPS", defaults.post_rps),

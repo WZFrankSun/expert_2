@@ -13,6 +13,7 @@ from .contract import (
 )
 from .control_store import SubmissionGuard
 from .rate_limit import RateLimits
+from .faults import classify
 from .verification import verification_guard
 from .listing import ListingSnapshot, listing_data, read_listing
 from .store import ExecutionRecord, ExecutionStore, SubmissionReceipt
@@ -113,6 +114,7 @@ class PricingService:
         self._clock = clock
         self.limits: RateLimits | None = None
         self.backoff = 2.0
+        self.faults = None
         self._receipt_lock = Lock()
         self.http = http
         self.store = store
@@ -139,13 +141,20 @@ class PricingService:
                 if self._pending_receipts.get(key) is pending:
                     self._pending_receipts.pop(key)
 
+    def report(self, domain, outcome, permit):
+        if self.faults:
+            self.faults.observe(domain, outcome, self._clock(), probe=getattr(permit, "probe", False))
+
     def _read(self, target, *, timeout=None, permit=None):
         if permit is None and self.limits is not None:
             permit = self.limits.manual_permit("GET")
         try:
             client = permit.bind(self.http) if permit else self.http
-            return read_listing(client, target, timeout=timeout)
+            snapshot = read_listing(client, target, timeout=timeout)
+            self.report("GET", "SUCCESS", permit)
+            return snapshot
         except UpstreamError as error:
+            self.report("GET", classify(error.http_status, error.timed_out), permit)
             self._throttle("GET", error)
             raise
         finally:
@@ -279,7 +288,7 @@ class PricingService:
     def _send(self, access, request_id, target, price, preview, permit):
         try:
             client = permit.bind(self.http) if permit else self.http
-            receipt = self._submit(client, target, price, preview["data"])
+            receipt = self._submit(client, target, price, preview["data"], permit)
         except Exception:
             detected = self._clock()
             receipt = SubmissionReceipt(_execution("UNKNOWN", preview["data"]), detected)
@@ -319,12 +328,13 @@ class PricingService:
         status = "VALIDATED" if dry_run else "NO_CHANGE" if snapshot.price == price else "SUBMITTING"
         return status, _execution(status, data)
 
-    def _submit(self, client, target, price, data) -> SubmissionReceipt:
+    def _submit(self, client, target, price, data, permit) -> SubmissionReceipt:
         """Only explicit pre-dispatch evidence permits reusing the approval."""
         try:
             response = client.modify_price(target, price)
             received = response.received_at if isinstance(response, SubmissionResponse) else self._clock()
         except UpstreamError as error:
+            self.report("POST", classify(error.http_status, error.timed_out), permit)
             self._throttle("POST", error)
             detected = error.detected_at if error.detected_at is not None else self._clock()
             if error.http_status != 429 and error.data and error.data.get("status") == "INVALID":
@@ -335,6 +345,9 @@ class PricingService:
                     issue = _read_error(error) if error.http_status == 401 else None
                     return SubmissionReceipt(_execution("FAILED", data, issue), None, True)
                 return SubmissionReceipt(_execution("UNKNOWN", data), detected)
+        else:
+            accepted = response.get("status") == "ACCEPTED" and _is_identifier(response.get("submissionId"))
+            self.report("POST", "SUCCESS" if accepted else "ITEM", permit)
         issues = normalize_issues(response.get("issues"))
         data = {**data, "submission_issues": list(issues)}
         if response.get("status") == "INVALID":

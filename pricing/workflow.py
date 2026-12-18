@@ -4,6 +4,8 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from threading import Lock
+from pathlib import Path
+from .faults import classify
 from time import time
 
 from anyio import CancelScope, sleep, to_thread
@@ -39,8 +41,21 @@ class WorkflowPolicy:
     get_rps: int = 5
     post_rps: int = 2
     result_rps: int = 5
+    fault_5xx_threshold: int = 5
+    fault_timeout_threshold: int = 5
+    fault_probe_interval: float = 30
+    fault_recovery_successes: int = 2
+    fault_max_pause: float = 1800
+    state_dir: Path | None = None
+    volume_id: str | None = None
+    source_id: str | None = None
 
     def __post_init__(self) -> None:
+        if any(type(n) is not int or n < 1 for n in (
+                self.fault_5xx_threshold, self.fault_timeout_threshold, self.fault_recovery_successes)):
+            raise ValueError("Invalid fault thresholds")
+        if any(not isfinite(n) or n <= 0 for n in (self.fault_probe_interval, self.fault_max_pause)):
+            raise ValueError("Fault intervals must be finite and positive")
         if type(self.concurrency) is not int or not 1 <= self.concurrency <= 20:
             raise ValueError("WORKFLOW_CONCURRENCY must be an integer from 1 to 20")
         if any(type(n) is not int or n < 1 for n in (self.get_rps, self.post_rps, self.result_rps)):
@@ -113,6 +128,12 @@ class PricingWorkflow:
                 try:
                     processed = await to_thread.run_sync(self._poll, dispatcher)
                 except Exception as exc:
+                    if isinstance(exc, sqlite3.Error):
+                        dispatcher.faults.observe("DB", "DB_ERROR", self._clock())
+                    if isinstance(exc, sqlite3.DatabaseError) and not isinstance(exc, sqlite3.OperationalError):
+                        self._errors += 1
+                        _LOG.critical("Database integrity uncertain; manual review required")
+                        return
                     # The database may be unavailable even for the fault journal.
                     failures += 1
                     self._errors += 1
@@ -123,11 +144,13 @@ class PricingWorkflow:
                             continue
                         _LOG.critical("workflow suspended until service restart")
                         return
-                    await sleep(_FAULT_DELAYS[failures - 1])
+                    await sleep(self._policy.fault_probe_interval if isinstance(exc, sqlite3.OperationalError)
+                                else _FAULT_DELAYS[failures - 1])
                     continue
                 failures = 0
                 if not processed:
-                    await sleep(_IDLE_INTERVAL)
+                    due = dispatcher.faults.store.snapshot()["DB"]["next_probe"]
+                    await sleep(max(_IDLE_INTERVAL, due - self._clock()) if due is not None else _IDLE_INTERVAL)
         finally:
             with CancelScope(shield=True):
                 try:
@@ -142,6 +165,8 @@ class PricingWorkflow:
         self._heartbeat_due = now + 5.0
 
     def _poll(self, dispatcher=None) -> bool:
+        if dispatcher is not None and not dispatcher.database_ready(self._clock()):
+            return False
         if self._clock() >= self._heartbeat_due:
             self._heartbeat("RUNNING")
         if dispatcher is not None:
@@ -433,6 +458,9 @@ class PricingWorkflow:
             client = permit.bind(self._result_client) if permit else self._result_client
             attempt = client.send(outcome)
             self._pending_deliveries[key] = (state.delivery_attempts, attempt)
+            if permit:
+                self.service.report("RESULT", "SUCCESS" if attempt.delivered else
+                                    classify(attempt.http_status, attempt.error == "TIMEOUT"), permit)
         delays = self._policy.delivery_retry_delays
         next_attempt = None
         if attempt.delivered:
