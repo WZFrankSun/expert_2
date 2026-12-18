@@ -121,7 +121,7 @@ WORKFLOW_ENABLED=false
 KAFKA_ENABLED=false
 RESULT_CALLBACK_ENABLED=false
 PRECHECK_RETRY_DELAYS=2,5,10
-VERIFY_DELAYS=2,5,10
+VERIFY_DELAYS=5,5,10
 VERIFY_MAX_ATTEMPTS=3
 VERIFY_TIMEOUT_SECONDS=60
 RESULT_CALLBACK_URL=
@@ -129,6 +129,23 @@ RESULT_CALLBACK_TOKEN=
 RESULT_RETRY_DELAYS=2,5,10
 RESULT_SUCCESS_CODE=
 RESULT_RETRY_CODES=
+WORKFLOW_CONCURRENCY=10
+SP_GET_RPS=5
+SP_POST_RPS=2
+RESULT_RPS=5
+FAULT_5XX_THRESHOLD=5
+FAULT_TIMEOUT_THRESHOLD=5
+FAULT_PROBE_INTERVAL_SECONDS=30
+FAULT_RECOVERY_SUCCESSES=2
+FAULT_MAX_PAUSE_SECONDS=1800
+WORKFLOW_STATE_DIR=
+NOTICE_VOLUME_ID=
+NOTICE_SOURCE_ID=
+EXCEPTION_CALLBACK_ENABLED=false
+EXCEPTION_CALLBACK_URL=
+EXCEPTION_CALLBACK_TOKEN=
+EXCEPTION_SUCCESS_CODE=
+EXCEPTION_RETRY_CODES=
 ```
 
 - 启用后台处理前核对刊登地址、SQLite 路径和调用方。设置 `WORKFLOW_ENABLED=true` 后会执行该调用方已入队的到期任务，**可能正式改价**。须开启 MCP 读写权限并配置店铺、站点白名单。离线测试请使用上面的模拟命令。
@@ -176,6 +193,15 @@ uv run --no-sync python -m mcp_server.admin history REQ-001
 ```
 
 仅允许对 FAILED 回传发起单次补发。命令返回 RESEND_PENDING 代表已排队，需由启用回传的工作流发送。通过 history 查看 RESEND 事件的实际结果。补发只使用原始结果，即使后续人工回查改变了执行结论，也不会把历史 UNKNOWN 替换为新状态。操作前核对平台是否已收件及是否支持去重。
+
+### 异常通知、持久卷与启动顺序
+
+- `WORKFLOW_STATE_DIR` 为独立持久卷的绝对路径，须预先放置内容等于 `NOTICE_VOLUME_ID` 的 `.volume-id` 标记文件。故障日志和 P1 异常通知暂存写在此目录。未配置时仅用于本机开发，回退到数据库旁的 `<数据库文件名>.faults` 目录，正式部署不得依赖该回退。
+- `NOTICE_SOURCE_ID` 标明部署环境，默认取 `KAFKA_SOURCE_ID`，均未配置时取 `MCP_CLIENT_ID`。启用 Kafka 时必须与 `KAFKA_SOURCE_ID` 相同，保证 P1 系统事件和 P3 消息异常由同一个发送器处理。
+- `EXCEPTION_CALLBACK_ENABLED` 默认关闭。关闭时异常事件仍可靠保存，只是不外发。开启须启用工作流，并配置 `EXCEPTION_CALLBACK_URL`、`EXCEPTION_CALLBACK_TOKEN` 和整数 `EXCEPTION_SUCCESS_CODE`。只有 HTTP 2xx 且 JSON 顶层整数 `code` 等于成功码才算送达，`EXCEPTION_RETRY_CODES` 中的业务码按 2、5、10 秒重试，其余均转人工。正式协议见 `docs/HTTP异常通知对接扩展.md`，未经平台确认不要开启。
+- 启动顺序：取得数据库服务锁 → 启动恢复（仅持锁实例执行一次）→ 把两处暂存目录（`WORKFLOW_STATE_DIR` 与 Kafka 的 `NOTICE_SPOOL_DIR`）中未完成的通知按原 `event_id` 补入数据库 → 启动调价调度、独立结果回传、唯一的异常通知发送器，以及可选的 Kafka 消费。补入失败只记日志，不阻止启动，后续调度会继续补入。第二个实例在服务锁处直接失败，不会执行恢复或启动发送器。
+- 停止时先让 Kafka 停止消费并提交已确认进度，再取消各后台任务。进行中的 HTTP 请求在其线程内完成，不把取消视为改价未发生。
+- `health` 额外输出 `fault_domains`（各接口域 OPEN 或 CLOSED，来自数据库中的故障事实镜像）和 `notice_backlog`（当前环境未发送的异常通知数量，按状态分组），不包含报文或凭证。异常通知查询和补发见 `exception-status`、`exception-failed`、`exception-history`、`exception-resend`。
 
 ## 9. Kafka 服务装配与运维
 

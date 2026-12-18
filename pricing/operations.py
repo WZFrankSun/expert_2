@@ -1,5 +1,6 @@
 """Local operations on persisted asynchronous tasks. Never submit a price change."""
 
+import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
@@ -20,6 +21,7 @@ def _reference(value: str) -> str:
 class TaskAdmin:
     def __init__(
         self, service: PricingService, access: ClientAccess, *, can_resend: bool = False, clock: Callable[[], float] = time,
+        notice_source: str | None = None,
     ):
         if not access.can_read:
             raise PermissionError("Read permission required")
@@ -29,6 +31,7 @@ class TaskAdmin:
         self.client = access.client_id
         self.can_resend = can_resend
         self.clock = clock
+        self.notice_source = notice_source or access.client_id
 
     def _allowed(self, shop: str, market: str) -> bool:
         if not isinstance(shop, str) or not isinstance(market, str):
@@ -50,13 +53,27 @@ class TaskAdmin:
             paused, epoch = ControlStore.read(db)
             system = db.execute("SELECT 1 FROM pricing_tasks WHERE client_id=? AND paused_at IS NOT NULL LIMIT 1",
                                 (self.client,)).fetchone()
-            controls = {"manual_paused": paused, "pause_epoch": epoch, "system_paused": system is not None}
+            controls = {"manual_paused": paused, "pause_epoch": epoch, "system_paused": system is not None,
+                        **self._notice_health(db)}
             row = db.execute("SELECT * FROM workflow_health WHERE client_id=?", (self.client,)).fetchone()
         if row is None:
             return {**controls, "healthy": False, "status": "NO_HEARTBEAT"}
         fresh = 0 <= self.clock() - row["heartbeat_at"] <= 60
         healthy = fresh and row["status"] == "RUNNING" and row["consecutive_errors"] < 3
         return {**dict(row), **controls, "healthy": healthy}
+
+    def _notice_health(self, db) -> dict:
+        """Sanitized counts and per-domain protection, read from the database mirror only."""
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        domains, backlog = {}, {}
+        if "fault_facts" in tables:
+            for (body,) in db.execute("SELECT body FROM fault_facts WHERE source=? ORDER BY seq", (self.notice_source,)):
+                fact = json.loads(body)
+                domains[fact["domain"]] = "CLOSED" if fact["state"]["opened_at"] is None else "OPEN"
+        if "exception_notices" in tables:
+            backlog = dict(db.execute("""SELECT status, count(*) FROM exception_notices
+                                         WHERE source_id=? AND status<>'SENT' GROUP BY status""", (self.notice_source,)))
+        return {"fault_domains": domains, "notice_backlog": backlog}
 
     def tasks(self, kind: str, *, older_than: float = 0) -> list[dict]:
         if kind not in {"unknown", "unfinished", "failed", "isolated", "resolved", "cancelled"}:

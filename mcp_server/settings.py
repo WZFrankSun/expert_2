@@ -33,6 +33,37 @@ class Settings:
     spool_dir: Path | None = None
     volume_id: str | None = None
     registered_offsets: tuple[tuple[int, int], ...] = ()
+    notice_source_id: str | None = None
+    exception_callback_url: str | None = None
+    exception_callback_token: str | None = field(default=None, repr=False)
+    exception_success_code: int | None = None
+    exception_retry_codes: frozenset[int] = frozenset()
+
+
+def _exception_callback(environ: Mapping[str, str], workflow: bool):
+    """Real exception delivery stays off until the receiving protocol is confirmed."""
+    if not _enabled(environ, "EXCEPTION_CALLBACK_ENABLED"):
+        return None, None, None, frozenset()
+    if not workflow:
+        raise ValueError("EXCEPTION_CALLBACK_ENABLED requires WORKFLOW_ENABLED")
+    url = _required(environ, "EXCEPTION_CALLBACK_URL")
+    parts = urlsplit(url)
+    if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None
+            or parts.password is not None or parts.query or parts.fragment):
+        raise ValueError("EXCEPTION_CALLBACK_URL must be an HTTP(S) endpoint without credentials, query or fragment")
+    token = _required(environ, "EXCEPTION_CALLBACK_TOKEN")
+    if not token.isascii() or any(c.isspace() or not c.isprintable() for c in token):
+        raise ValueError("Invalid EXCEPTION_CALLBACK_TOKEN")
+    try:
+        success = int(_required(environ, "EXCEPTION_SUCCESS_CODE"))
+        retry = frozenset(map(int, _items(environ, "EXCEPTION_RETRY_CODES")))
+    except ValueError as exc:
+        if "must be configured" in str(exc):
+            raise
+        raise ValueError("Exception business codes must be integers") from None
+    if success in retry:
+        raise ValueError("EXCEPTION_RETRY_CODES must be distinct from EXCEPTION_SUCCESS_CODE")
+    return url, token, success, retry
 
 
 def _registration(environ, kafka):
@@ -107,7 +138,7 @@ def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
         fault_probe_interval=float(env.get("FAULT_PROBE_INTERVAL_SECONDS", "30")),
         fault_max_pause=float(env.get("FAULT_MAX_PAUSE_SECONDS", "1800")),
         state_dir=Path(root) if root else None, volume_id=volume or None,
-        source_id=env.get("NOTICE_SOURCE_ID") or env.get("KAFKA_SOURCE_ID"),
+        source_id=env.get("NOTICE_SOURCE_ID", "").strip() or env.get("KAFKA_SOURCE_ID", "").strip() or None,
         concurrency=_number(env, "WORKFLOW_CONCURRENCY", defaults.concurrency),
         get_rps=_number(env, "SP_GET_RPS", defaults.get_rps),
         post_rps=_number(env, "SP_POST_RPS", defaults.post_rps),
@@ -186,6 +217,11 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
     )
     if workflow and not (access.can_read and access.can_write and access.allowed_shops and access.allowed_marketplaces):
         raise ValueError("WORKFLOW_ENABLED requires read/write permissions and shop/marketplace allowlists")
+    exception_url, exception_token, exception_success, exception_retry = _exception_callback(environ, workflow)
+    notice_source = (environ.get("NOTICE_SOURCE_ID", "").strip() or environ.get("KAFKA_SOURCE_ID", "").strip()
+                     or access.client_id)
+    if kafka and notice_source != kafka.source.source_id:
+        raise ValueError("NOTICE_SOURCE_ID must match KAFKA_SOURCE_ID so one sender serves P1 and P3")
     db_path = environ.get("MCP_DB_PATH", ".mcp_data/pricing.sqlite3").strip()
     if not db_path:
         raise ValueError("MCP_DB_PATH must name a database file")
@@ -197,4 +233,7 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
         callback_url=callback_url, callback_token=callback_token or None,
         sp_get_rps=_number(environ, "SP_GET_RPS", 5), sp_post_rps=_number(environ, "SP_POST_RPS", 2),
         callback_success_code=success_code, callback_retry_codes=retry_codes,
+        notice_source_id=notice_source, exception_callback_url=exception_url,
+        exception_callback_token=exception_token, exception_success_code=exception_success,
+        exception_retry_codes=exception_retry,
     )
