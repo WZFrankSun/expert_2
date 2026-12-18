@@ -1,10 +1,13 @@
 """Bounded workflow pump. Only the pump reaps workers and updates fault state."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
+import logging
 import sqlite3
 
 from integrations.sp_http import UpstreamError
 from .fault_store import FaultStore
+from .notice_store import NoticeStore
+from .notices import NoticeIngress, SystemEvents, SystemNoticePublisher
 from .faults import FaultController
 from .rate_limit import RateLimits
 from .result_delivery import ResultDispatcher, run_leased
@@ -31,6 +34,12 @@ class Dispatcher:
         self.faults = workflow.service.faults = FaultController(store, policy)
         # Results use their own bounded pool and RESULT quota, never a pricing slot.
         self.results = ResultDispatcher(workflow, self.limits, self.faults)
+        # System notices share the fault journal's verified volume and the P1/P3 notice ingress.
+        self.notices = None
+        files = getattr(store, "files", None)
+        if files is not None and not store.unsafe:
+            ingress = NoticeIngress(NoticeStore(workflow.service.store.path), files.root, files.volume_id)
+            self.notices = SystemNoticePublisher(store, ingress, SystemEvents(store.source))
 
     def _reap(self):
         if self.read_probe and self.read_probe.done():
@@ -83,7 +92,18 @@ class Dispatcher:
             return (1 if kind == "VERIFY" else 2), due
         return sorted(heads, key=priority)
 
+    def publish_notices(self) -> int:
+        """Never let notice persistence block or fail pricing work."""
+        if self.notices is None:
+            return 0
+        try:
+            return self.notices.flush()
+        except Exception as exc:
+            logging.getLogger(__name__).error("System notice publish failed error=%s", type(exc).__name__)
+            return 0
+
     def tick(self, now: float) -> int:
+        self.publish_notices()
         try:
             if not self.database_ready(now):
                 return 0
