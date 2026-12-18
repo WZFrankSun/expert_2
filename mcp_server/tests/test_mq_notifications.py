@@ -1,24 +1,27 @@
 """T5: P3 mapping onto the shared P1 notice ingress.
 
-Stub-only. The double below mirrors the P1 contract read from 6e4729f
-(pricing/notices.py: NoticeIngress.save(NoticeEvent) -> SaveReceipt). It is
-not a P1 implementation: no storage, spool, sender, retry or resend. Joint
-acceptance against the confirmed P1 baseline has NOT run.
+NoticeMappingTests use a contract double mirroring pricing/notices.py
+(NoticeIngress.save(NoticeEvent) -> SaveReceipt). StubFidelityTests and
+JointAcceptanceTests run against the real P1 store, spool, sender and resend
+with a simulated clock and a mock HTTP receiver. No Kafka, listing or network.
 """
 import asyncio
 import json
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from importlib.util import find_spec
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+from integrations.result_http import DeliveryAttempt
 from mq.contract import Record, Source, event_id
 from mq.events import EventStore, NoticeConflict, NoticeFailure, NoticeUnknown
 from mq.ingress import Dlq, Ingress
 
-JOINT_NOT_RUN = "joint acceptance not run: requires confirmed P1 notice baseline"
+JOINT_NOT_RUN = "joint acceptance not run: requires P1 notice modules"
 
 
 class StubReceipt(StrEnum):
@@ -171,10 +174,120 @@ class StubFidelityTests(unittest.TestCase):
                          {r.value for r, v in EXPECTED.items() if isinstance(v, bool)})
 
 
-class JointAcceptanceTests(unittest.TestCase):
-    @unittest.skip(JOINT_NOT_RUN)
-    def test_retry_restart_and_resend(self):
-        self.fail("Write against the confirmed P1 baseline: send_times [0, 2, 7, 17], resend keeps event_id.")
+@unittest.skipUnless(find_spec("pricing.notice_delivery"), JOINT_NOT_RUN)
+class JointAcceptanceTests(unittest.IsolatedAsyncioTestCase):
+    """P3 isolation feeding the real P1 store, spool, worker and resend. Simulated clock only."""
+    RETRY = DeliveryAttempt(False, True, 503, "HTTP_503")
+    OK = DeliveryAttempt(True, False, 200)
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db = root / "pricing.sqlite3"
+        self.spool = root / "spool"
+        self.spool.mkdir(mode=0o700)
+        (self.spool / ".volume-id").write_text("vol")
+        self.now = 0.0
+        self.pool = ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(self.pool.shutdown)
+        self.workflow = Mock(spec=["enqueue"])
+        self.dlq, self.receipts, self.sent, self.replies = [], [], [], []
+
+    def store(self, path=None):
+        from pricing.notice_store import NoticeStore
+
+        return NoticeStore(path or self.db, clock=lambda: self.now)
+
+    def notices(self, path=None):
+        from pricing.notices import NoticeIngress
+
+        return NoticeIngress(self.store(path), self.spool, "vol")
+
+    def consumer(self, notices):
+        """A fresh P3 consumer per process lifetime, sharing only durable state."""
+        from pricing.notices import NoticeEvent
+
+        def save(event):
+            self.receipts.append(notices.save(event))
+            return self.receipts[-1]
+
+        async def publish(key, payload):
+            self.dlq.append(key)
+
+        events = EventStore(save, event_factory=NoticeEvent, executor=self.pool)
+        return Ingress(self.workflow, Dlq(publish, max_bytes=65536), events, executor=self.pool)
+
+    def worker(self):
+        from pricing.notice_delivery import NoticeWorker
+
+        def send(payload):
+            self.sent.append((self.now, payload))
+            return self.replies.pop(0)
+
+        return NoticeWorker(self.store(), "dev", Mock(send=Mock(side_effect=send)), concurrency=1)
+
+    def drive(self, worker, until):
+        while self.now <= until:
+            while worker.run_once(self.now):
+                pass
+            self.now += 0.5
+
+    def status(self):
+        return self.store().status("dev", event_id(bad_record()))
+
+    async def test_retry_restart_and_resend(self):
+        from pricing.notice_admin import NoticeAdmin
+
+        self.replies = [self.RETRY] * 4
+        self.assertEqual(await self.consumer(self.notices()).handle(bad_record()), "ISOLATED")
+        self.drive(self.worker(), 3)
+        # Restart: new consumer, store and worker on the same database. Kafka redelivers.
+        self.assertEqual(await self.consumer(self.notices()).handle(bad_record()), "ISOLATED")
+        self.drive(self.worker(), 30)
+        self.assertEqual([at for at, _ in self.sent], [0, 2, 7, 17])
+        self.assertEqual((self.status()["status"], self.status()["attempts"]), ("FAILED", 4))
+
+        admin = NoticeAdmin(self.store(), "dev")
+        with self.assertRaises(ValueError):
+            NoticeAdmin(self.store(), "other-env").resend(event_id(bad_record()), "ops")
+        self.replies = [self.RETRY, self.OK]
+        admin.resend(event_id(bad_record()), "ops-1")
+        self.drive(self.worker(), 40)
+        self.assertEqual((self.status()["status"], self.status()["manual_attempts"]), ("FAILED", 1))
+        admin.resend(event_id(bad_record()), "ops-2")
+        self.drive(self.worker(), 50)
+        self.assertEqual(self.status()["status"], "SENT")
+        with self.assertRaises(ValueError):
+            admin.resend(event_id(bad_record()), "ops-3")
+
+        self.assertEqual(len(self.sent), 6)
+        self.assertEqual(len({payload for _, payload in self.sent}), 1)
+        body = json.loads(self.sent[0][1])
+        self.assertEqual(set(body), {"event_id", "request_id", "error_code", "error_message", "failed_at"})
+        self.assertEqual((body["event_id"], body["request_id"]), (event_id(bad_record()), "req-1"))
+
+        self.assertEqual(await self.consumer(self.notices()).handle(bad_record()), "ISOLATED")
+        self.drive(self.worker(), 60)
+        self.assertEqual((len(self.sent), self.status()["status"]), (6, "SENT"))
+        self.assertEqual(self.receipts, ["STORED", "DUPLICATE_DB", "DUPLICATE_DB"])
+        self.assertEqual((len(self.dlq), len(set(self.dlq))), (3, 1))
+        self.workflow.enqueue.assert_not_called()
+
+    async def test_spool_while_database_unavailable(self):
+        down = self.notices(self.db.parent / "missing" / "pricing.sqlite3")
+        with self.assertNoLogs("pricing.notice_spool", level="ERROR"):
+            self.assertEqual(await self.consumer(down).handle(bad_record()), "ISOLATED")
+            self.assertEqual(await self.consumer(down).handle(bad_record()), "ISOLATED")
+            up = self.notices()
+            self.assertEqual((up.reconcile("other-env"), up.reconcile("dev"), up.reconcile("dev")), (0, 1, 0))
+        self.replies = [self.OK]
+        self.drive(self.worker(), 5)
+        self.assertEqual(await self.consumer(up).handle(bad_record()), "ISOLATED")
+        self.drive(self.worker(), 10)
+        self.assertEqual(self.receipts, ["SPOOLED", "DUPLICATE_SPOOL", "DUPLICATE_DB"])
+        self.assertEqual(([at for at, _ in self.sent], self.status()["status"]), ([0], "SENT"))
+        self.assertEqual(json.loads(self.sent[0][1])["event_id"], event_id(bad_record()))
+        self.assertEqual(list(self.spool.glob("*.pending")), [])
+        self.workflow.enqueue.assert_not_called()
 
 
 if __name__ == "__main__":

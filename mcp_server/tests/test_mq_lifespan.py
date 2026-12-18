@@ -66,6 +66,44 @@ class LifespanTests(unittest.TestCase):
         with self.store.serving():
             pass
 
+    def test_one_sender_and_shared_notice_store(self):
+        from pricing.notices import NoticeEvent
+
+        cfg = load_settings(self.env | dict(
+            EXCEPTION_CALLBACK_ENABLED="true", EXCEPTION_CALLBACK_URL="https://notice.invalid/exception",
+            EXCEPTION_CALLBACK_TOKEN="notice-token", EXCEPTION_SUCCESS_CODE="0"))
+        with self.assertRaisesRegex(ValueError, "one exception sender"):
+            build_app(cfg, self.service, kafka_runtime=KafkaRuntime(cfg, notices=(Mock(), dict), sender=Mock()))
+
+        runtime = KafkaRuntime(cfg)
+        order = []
+
+        async def run():
+            await asyncio.Event().wait()
+
+        async def drain():
+            order.append("drain")
+
+        runtime.run, runtime.drain = run, drain
+        app = build_app(cfg, self.service, kafka_runtime=runtime)
+        worker = app.state.notice_worker
+        ingress, factory = runtime.notices
+        self.assertIsNone(runtime.sender)
+        self.assertIs(factory, NoticeEvent)
+        self.assertIs(ingress.store, worker.store)
+        self.assertEqual((ingress.files.root, ingress.files.volume_id), (cfg.spool_dir, cfg.volume_id))
+
+        async def notice_run():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                order.append("notice-stop")
+
+        worker.run = notice_run
+        with TestClient(app):
+            pass
+        self.assertEqual(order, ["drain", "notice-stop"])
+
     def test_requirements(self):
         for key, value in (("WORKFLOW_ENABLED", "false"), ("MCP_WRITE_ENABLED", "false"),
                            ("MCP_ALLOWED_SHOPS", ""), ("MCP_ALLOWED_MARKETPLACES", ""),
@@ -163,18 +201,18 @@ class LifespanTests(unittest.TestCase):
             build_app(self.settings, self.service, kafka_runtime=KafkaRuntime(cfg))
 
     def test_default_runtime_bootstrap_failure(self):
-        ingress = Mock()
-        ingress.store.backlog.return_value = {}
+        # The default runtime uses the P1 ingress injected by build_app on the provisioned volume.
+        (self.root / ".volume-id").write_text("test-volume")
         dlq = AsyncMock()
         dlq.start.side_effect = PermissionError("test-only")
         stopped = threading.Event()
         dlq.stop.side_effect = stopped.set
-        with patch("mq.consumer._shared_notices", return_value=(ingress, dict)) as factory, patch(
+        with patch("mq.consumer._shared_notices") as factory, patch(
                 "mq.consumer.KafkaDlq", return_value=dlq), patch("mq.consumer.KafkaTransport") as transport:
             with self.assertLogs("mq.consumer"), TestClient(build_app(self.settings, self.service)) as client:
                 self.assertTrue(stopped.wait(2))
                 ready = client.get("/health/ready", headers={"Authorization": "Bearer observe"})
                 self.assertEqual((ready.status_code, ready.json()["state"]), (503, "UNAVAILABLE"))
-            factory.assert_called_once_with(self.settings)
+            factory.assert_not_called()
             transport.assert_not_called()
             dlq.stop.assert_awaited_once()

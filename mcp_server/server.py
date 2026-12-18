@@ -19,7 +19,7 @@ from integrations.result_http import ResultHttpClient
 from integrations.sp_http import SpHttpClient
 from pricing.notice_delivery import NoticeWorker
 from pricing.notice_store import NoticeStore
-from pricing.notices import NoticeIngress
+from pricing.notices import NoticeEvent, NoticeIngress
 from pricing.rate_limit import RateLimits
 from mq.consumer import KafkaRuntime
 from pricing.service import PricingService
@@ -115,14 +115,21 @@ def build_app(
     elif kafka_runtime is not None:
         raise ValueError("Kafka runtime requires KAFKA_ENABLED")
     # The only exception sender in the process. P1 system and P3 message notices share it.
+    notice_store = NoticeStore(service.store.path)
     notice_worker = None
     if settings.exception_callback_url is not None:
         if workflow is None:
             raise ValueError("Exception delivery requires the shared workflow")
-        notice_worker = NoticeWorker(NoticeStore(service.store.path), settings.notice_source_id, ExceptionHttpClient(
+        notice_worker = NoticeWorker(notice_store, settings.notice_source_id, ExceptionHttpClient(
             settings.exception_callback_url, token=settings.exception_callback_token,
             acknowledge=json_acknowledgement(settings.exception_success_code, settings.exception_retry_codes),
         ))
+    if kafka_runtime is not None:
+        if notice_worker is not None and kafka_runtime.sender is not None:
+            raise ValueError("Only one exception sender per process")
+        if kafka_runtime.notices is None:
+            # P3 enqueues through the same P1 store; no Kafka-local notice storage or sender.
+            kafka_runtime.notices = (NoticeIngress(notice_store, settings.spool_dir, settings.volume_id), NoticeEvent)
     mcp = Server("amazon-clearance-pricing")
 
     @mcp.list_tools()
