@@ -15,6 +15,7 @@ _ACTIVE = {"PRECHECK", "SUBMITTING", "SUBMITTED", "UNKNOWN"}
 
 @dataclass(frozen=True)
 class ExecutionRecord:
+    """一条共享执行记录的解码快照。"""
     client_id: str
     request_id: str
     fingerprint: str
@@ -27,6 +28,7 @@ class ExecutionRecord:
 
 @dataclass(frozen=True)
 class SubmissionReceipt:
+    """一次正式提交得到的结果，以及用于 P3 计时的业务事件时刻。"""
     result: ToolResult
     event_at: float | None
     known_not_submitted: bool = False
@@ -34,11 +36,13 @@ class SubmissionReceipt:
 
 @dataclass(frozen=True)
 class Claim:
+    """幂等领取请求的结果类型及可复用的已有记录。"""
     kind: str
     record: ExecutionRecord | None = None
 
 
 def _record(row: sqlite3.Row) -> ExecutionRecord:
+    """把 executions 表行解码为不可变执行记录。"""
     return ExecutionRecord(
         row["client_id"], row["request_id"], row["fingerprint"],
         Target(row["shop"], row["shop_code"], row["seller_sku"],
@@ -48,18 +52,18 @@ def _record(row: sqlite3.Row) -> ExecutionRecord:
 
 
 class RequestConflict(ValueError):
-    """A valid stored identity belongs to a different owner or request."""
+    """一个已存在且有效的请求标识属于其他调用方或请求参数。"""
 
 
 class InvalidStoredRequest(RuntimeError):
-    """Do not acknowledge a broker record on inconclusive storage evidence."""
+    """存储证据不足以确认时，不得向 Broker 确认消费该消息。"""
 
 
 def check_request(db: sqlite3.Connection, client_id: str, request_id: str, fingerprint: str) -> None:
-    """Compare both entries under the writer lock, even before the first precheck."""
+    """在写锁保护下同时核对执行记录和任务表，避免同一请求编号跨入口冲突。"""
     stored = None
     for table, field in (("executions", "fingerprint"), ("pricing_tasks", "task")):
-        # Standalone stores may not have initialized the other table.
+        # 独立运行 MCP 的数据库可能尚未初始化任务表，跳过不存在的表。
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             continue
         rows = db.execute(f"SELECT client_id, {field} FROM {table} WHERE request_id = ?", (request_id,))
@@ -82,7 +86,7 @@ def check_request(db: sqlite3.Connection, client_id: str, request_id: str, finge
 
 
 def request_conflict(db: sqlite3.Connection, client_id: str, request_id: str, fingerprint: str) -> bool:
-    # Preserve the conservative MCP and precheck-closure contract.
+    """保守判断请求编号是否冲突；存储异常也按冲突处理。"""
     try:
         check_request(db, client_id, request_id, fingerprint)
     except (RequestConflict, InvalidStoredRequest):
@@ -91,7 +95,10 @@ def request_conflict(db: sqlite3.Connection, client_id: str, request_id: str, fi
 
 
 class ExecutionStore:
+    """共享执行记录的 SQLite 适配层：负责幂等领取、标的占用、审批证据和启动恢复。"""
+
     def __init__(self, path: Path):
+        """初始化执行记录和事件表；带条件的唯一索引保证同一标的只有一个在途占用。"""
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db, db:
@@ -119,13 +126,15 @@ class ExecutionStore:
             approval.initialize(db)
 
     def _connect(self) -> sqlite3.Connection:
+        """打开连接并启用 sqlite3.Row 行访问。"""
         db = sqlite3.connect(self.path, timeout=5)
         db.row_factory = sqlite3.Row
         return db
 
     @contextmanager
     def serving(self):
-        # A separate database holds the process lease without blocking execution records.
+        """持有服务级进程锁，确保每个 SQLite 库只有一个服务实例执行调度。"""
+        # 用单独的 .owner 数据库文件持有进程级独占锁，不阻塞执行记录的常规读写。
         with closing(sqlite3.connect(self.path.with_name(self.path.name + ".owner"), timeout=0)) as owner:
             try:
                 owner.execute("BEGIN EXCLUSIVE")
@@ -135,6 +144,7 @@ class ExecutionStore:
 
     @staticmethod
     def _find(db: sqlite3.Connection, client_id: str, request_id: str) -> sqlite3.Row | None:
+        """按主键查询单条执行记录行。"""
         return db.execute(
             "SELECT * FROM executions WHERE client_id = ? AND request_id = ?",
             (client_id, request_id),
@@ -142,6 +152,7 @@ class ExecutionStore:
 
     @staticmethod
     def _audit(db, client_id, request_id, status, result, when):
+        """写入一条执行状态变化审计事件。"""
         db.execute(
             "INSERT INTO execution_events (client_id, request_id, status, result, event_at) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -149,6 +160,7 @@ class ExecutionStore:
         )
 
     def get(self, client_id: str, request_id: str) -> ExecutionRecord | None:
+        """读取单条执行记录。"""
         with closing(self._connect()) as db:
             row = self._find(db, client_id, request_id)
             return _record(row) if row is not None else None
@@ -157,6 +169,7 @@ class ExecutionStore:
         self, client_id: str, request_id: str, fingerprint: str, target: Target, initial: ToolResult,
         *, guard: SubmissionGuard | None = None,
     ) -> Claim:
+        """正式调价前的幂等领取：校验编号归属、审批、标的占用和暂停控制。"""
         when = datetime.now(UTC).isoformat()
         payload = json.dumps(initial, ensure_ascii=False)
         with closing(self._connect()) as db, db:
@@ -167,8 +180,7 @@ class ExecutionStore:
             record = _record(row) if row is not None else None
             if record and not record.retry_precheck:
                 return Claim("replay", record)
-            # Check the durable workflow outcome even if execution history is missing.
-            # Standalone MCP databases may not have a workflow table.
+            # 即使执行记录缺失，也检查工作流中已持久化的结论；独立 MCP 库可能没有任务表。
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pricing_tasks'").fetchone():
                 task = db.execute(
                     "SELECT outcome FROM pricing_tasks WHERE client_id = ? AND request_id = ?",
@@ -214,11 +226,11 @@ class ExecutionStore:
             return Claim("claimed", _record(self._find(db, client_id, request_id)))
 
     def listing_hold(self, target: Target, now: float, window: float) -> str | None:
-        """Classify the current holder of a listing for a queued waiter.
+        """为排队的同商品任务判断当前占用者的处置方式。
 
-        ACTIVE: an automatic step still drives the holder to a final status, so wait.
-        LOCKED: only a manual action can release it, so the waiter must not wait forever.
-        None: the listing was released in the meantime.
+        ACTIVE：占用者仍由自动流程推进到终态，排队任务可以继续等待。
+        LOCKED：占用者只能人工释放，排队任务不能无限等待。
+        None：查询期间占用已被释放。
         """
         with closing(self._connect()) as db:
             tasks = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pricing_tasks'").fetchone()
@@ -233,10 +245,9 @@ class ExecutionStore:
                     "SELECT outcome FROM pricing_tasks WHERE client_id=? AND request_id=?", owner,
                 ).fetchone() if tasks else None
                 if task is not None:
-                    active = task["outcome"] == "null"  # The workflow still owns the holder.
+                    active = task["outcome"] == "null"  # 任务尚无结论，工作流仍会推进该占用者。
                 else:
-                    # A direct MCP holder has no background driver beyond its in-flight call
-                    # and the caller's verification window.
+                    # 直接 MCP 调用没有后台驱动，只能依赖在途请求本身和调用方的回查窗口。
                     t0 = row["submission_t0"]
                     active = (row["status"] == "SUBMITTING" or (row["status"] == "PRECHECK" and row["occupied"])
                               or (row["status"] in {"SUBMITTED", "UNKNOWN"} and t0 is not None and now < t0 + window))
@@ -247,7 +258,7 @@ class ExecutionStore:
 
     @staticmethod
     def cancellation_status(db: sqlite3.Connection, client_id: str, task: PricingTask) -> str:
-        """Accept only a pristine waiter or a proven precheck under the writer lock."""
+        """在写锁保护下，只允许取消未真正开始的等待任务，或能证明仍处于预查的任务。"""
         _, target, fingerprint = task.normalized()
         owner = client_id, task.request_id
         if request_conflict(db, *owner, fingerprint) or not task.approval_id.strip():
@@ -277,7 +288,7 @@ class ExecutionStore:
 
     @staticmethod
     def cancel_precheck(db: sqlite3.Connection, client_id: str, task: PricingTask, outcome: dict) -> None:
-        """Persist a replayable receipt even when neither entry has started a GET."""
+        """即使两个入口都还没发起 GET，也持久化可重放的取消结果。"""
         _, target, fingerprint = task.normalized()
         owner = client_id, task.request_id
         row = ExecutionStore._find(db, *owner)
@@ -311,14 +322,14 @@ class ExecutionStore:
         db: sqlite3.Connection, client_id: str, request_id: str, fingerprint: str, target: Target, result: ToolResult,
         *, approval_id: str | None = None, close_ready: bool = False,
     ) -> bool:
-        """Close only an unclaimed retry, in the same transaction as the workflow outcome."""
+        """只关闭尚未被领取的预查重试，并与工作流最终结论在同一事务中提交。"""
         if request_conflict(db, client_id, request_id, fingerprint):
             return False
         when = datetime.now(UTC).isoformat()
         failure = {**result, "retryable": False, "data": {**result["data"], "execution_status": "FAILED"}}
         payload = json.dumps(failure, ensure_ascii=False)
-        # A waiter can fail before acquiring the product. Keep its failure replayable
-        # without binding the approval to a request that never won a claim.
+        # 等待中的任务可能在获得商品占用前就失败；保留其可重放失败结果，
+        # 但不把审批绑定到一个从未真正领取成功的请求。
         never_claimed = ExecutionStore._find(db, client_id, request_id) is None
         changed = db.execute("""
             INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FAILED', ?, 0, 0, ?, NULL)
@@ -338,6 +349,7 @@ class ExecutionStore:
 
     def _put(self, db, client_id, request_id, expected_status, status, result, retry_precheck,
              known_not_submitted=False) -> bool:
+        """仅在当前状态和占用条件匹配时更新执行状态，并同步审批证据和审计。"""
         when = datetime.now(UTC).isoformat()
         payload = json.dumps(result, ensure_ascii=False)
         changed = db.execute(
@@ -353,7 +365,7 @@ class ExecutionStore:
         return bool(changed)
 
     def start_ready(self, client_id, task, guard):
-        """Revalidate the stored precheck and consume its marker in the submission transaction."""
+        """在正式提交事务中再次校验预查仍有效，并消费预查标记转为 SUBMITTING。"""
         owner = client_id, task.request_id
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -376,6 +388,7 @@ class ExecutionStore:
             return preview
 
     def save_receipt(self, client_id: str, request_id: str, receipt: SubmissionReceipt) -> bool:
+        """保存一次正式提交受理回执，校验状态与计时字段的一致性。"""
         data = receipt.result["data"]
         status = data["execution_status"]
         if data["request_id"] != request_id or status not in {"SUBMITTED", "UNKNOWN", "FAILED", "REJECTED"}:
@@ -399,11 +412,12 @@ class ExecutionStore:
         ready_at: float | None = None,
         guard: SubmissionGuard | None = None,
     ) -> bool:
+        """在事务内按条件写入执行结果，并可同时更新任务调度字段和提交时刻。"""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if guard is not None and not guard.allows(db, client_id, request_id):
-                # Discard even terminal results from an obsolete precheck. Keep the
-                # original approval and release occupancy without consuming a retry.
+                # 丢弃过期预查产生的任何结果（包括终态）：保留原审批，释放占用，
+                # 但不消耗重试次数。
                 row = self._find(db, client_id, request_id)
                 if row and row["status"] == "PRECHECK":
                     self._put(db, client_id, request_id, "PRECHECK", "PRECHECK", _record(row).result, True)
@@ -411,7 +425,7 @@ class ExecutionStore:
             saved = self._put(db, client_id, request_id, expected_status, status, result, retry_precheck,
                               known_not_submitted)
             if saved and ready_at is not None:
-                # The price snapshot is in executions.result. Release the step, not the product.
+                # 价格快照保存在 executions.result 中；这里只释放任务步骤，不释放商品占用。
                 db.execute("""UPDATE pricing_tasks SET post_epoch=?, ready_at=?, fault_version=0, claim_token=NULL,
                               version=version+1, next_attempt_at=? WHERE client_id=? AND request_id=?""",
                            (guard.epoch, ready_at, ready_at, client_id, request_id))
@@ -426,6 +440,7 @@ class ExecutionStore:
             return saved
 
     def recover_on_start(self) -> None:
+        """启动恢复：把中断的 SUBMITTING 转为 UNKNOWN 等待回查，并清理失效租约。"""
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
@@ -447,14 +462,14 @@ class ExecutionStore:
                 }
                 self._put(db, record.client_id, record.request_id, record.status, status, result, not was_submitting)
                 if was_submitting and has_tasks:
-                    # Older workers started the P3 clock while P2 was still in flight.
+                    # 旧版本后台可能在 P2 尚未返回时就启动了 P3 计时，这里清掉这类误建的截止时间。
                     db.execute("""
                         UPDATE pricing_tasks SET verification_deadline=NULL
                         WHERE client_id=? AND request_id=? AND delivery_status='NOT_READY'
                           AND verification_attempts=0 AND verification_deadline IS NOT NULL
                     """, (record.client_id, record.request_id))
-            # Only startup under the serving lock can reclaim interrupted steps.
-            # Execution recovery above retains occupancy for ambiguous submissions.
+            # 只有持有服务锁的启动恢复才能回收被中断的任务步骤；
+            # 上面对执行记录的处理会保留提交结果不明任务的占用。
             if has_tasks and any(r[1] == "claim_token" for r in db.execute("PRAGMA table_info(pricing_tasks)")):
                 if any(r[1] == "post_epoch" for r in db.execute("PRAGMA table_info(pricing_tasks)")):
                     db.execute("UPDATE pricing_tasks SET post_epoch=NULL WHERE post_epoch IS NOT NULL")

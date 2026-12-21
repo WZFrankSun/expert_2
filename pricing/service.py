@@ -19,9 +19,11 @@ from .listing import ListingSnapshot, listing_data, read_listing
 from .store import ExecutionRecord, ExecutionStore, SubmissionReceipt
 
 
-# Longest time a direct (MCP or operator) call waits for a shared GET or POST permit (seconds).
+# 直接调用（MCP 或人工操作）等待共享 GET/POST 额度许可的最长时间（秒）。
 MANUAL_QUOTA_WAIT = 10.0
+# 各币种允许的小数位数，用于校验目标价精度；JPY 无小数。
 _MINOR_UNITS = dict.fromkeys(("EUR", "GBP", "PLN", "SEK", "TRY", "USD", "CAD", "MXN"), 2) | {"JPY": 0}
+# 执行状态到对外业务码和提示语的映射。
 _OUTCOMES = {
     "CANCELLED": ("CANCELLED_BEFORE_SUBMISSION", "提交前已取消"),
     "VALIDATED": ("PRICE_UPDATE_VALIDATED", "试运行校验通过"),
@@ -38,6 +40,8 @@ _OUTCOMES = {
 
 @dataclass(frozen=True)
 class ClientAccess:
+    """调用方权限：客户端标识、读写开关以及允许的店铺和站点白名单。"""
+
     client_id: str
     can_read: bool
     can_write: bool
@@ -53,20 +57,24 @@ def tool_result(
     retryable: bool = False,
     data: dict[str, object] | None = None,
 ) -> ToolResult:
+    """构造统一的工具返回结构，包含业务码、提示、可重试标记和附加数据。"""
     return {"ok": ok, "code": code, "message": message, "retryable": retryable, "data": data or {}}
 
 
 def _execution(status: str, data: dict[str, object], error: ToolResult | None = None) -> ToolResult:
+    """把执行状态包装为对外结果，并附上 execution_status。"""
     code, message = _OUTCOMES[status]
     result = error or tool_result(code, message, ok=status not in {"CANCELLED", "UNKNOWN", "REJECTED", "FAILED"})
     return {**result, "data": {**data, **result["data"], "execution_status": status}}
 
 
 def _is_identifier(value: object, max_len: int | None = None) -> bool:
+    """校验非空字符串形式的标识符。"""
     return isinstance(value, str) and bool(value.strip()) and (max_len is None or len(value) <= max_len)
 
 
 def _authorized_target(access: ClientAccess, shop: str, sku: str, marketplace: str, *, write: bool) -> Target:
+    """校验调用方读写权限及店铺、站点白名单后解析目标标的。"""
     if not (access.can_write if write else access.can_read):
         raise TargetError("FORBIDDEN", "调用方没有该操作权限")
     target = resolve_target(shop, sku, marketplace)
@@ -76,6 +84,7 @@ def _authorized_target(access: ClientAccess, shop: str, sku: str, marketplace: s
 
 
 def _read_error(error: UpstreamError) -> ToolResult:
+    """把上游读取异常映射为对外错误码，并判断是否可重试。"""
     status = error.http_status
     code, message = {
         401: ("UPSTREAM_AUTH_FAILED", "刊登服务鉴权失败"),
@@ -90,12 +99,14 @@ def _read_error(error: UpstreamError) -> ToolResult:
 
 
 def _usable_quote(snapshot: ListingSnapshot) -> ToolResult | None:
+    """检查报价解析是否同时得到有效价格和币种，缺失时返回错误结果。"""
     if snapshot.price is None or snapshot.currency is None:
         return tool_result("PRICE_NOT_AVAILABLE", "无法读取目标站点的 B2C 价格和币种", data=listing_data(snapshot))
     return None
 
 
 def _target_data(target: Target, request_id: str, approval_id: str, operator_id: str, price: Decimal) -> dict:
+    """构造执行结果的基础数据字段。"""
     return {
         "request_id": request_id, "approval_id": approval_id, "operator_id": operator_id,
         "shop": target.shop, "seller_sku": target.seller_sku, "marketplace": target.marketplace,
@@ -105,6 +116,7 @@ def _target_data(target: Target, request_id: str, approval_id: str, operator_id:
 
 
 def is_price_rejection(issue: dict, submission: object) -> bool:
+    """判断一条报价错误是否明确归属于本次提交且与价格字段相关。"""
     return bool(submission) and issue.get("severity") == "ERROR" and issue.get("submissionId") == submission and any(
         {"our_price", "purchasable_offer"}.intersection(re.split(r"[./\[\]]+", name))
         for name in issue.get("attributeNames", [])
@@ -112,7 +124,10 @@ def is_price_rejection(issue: dict, submission: object) -> bool:
 
 
 class PricingService:
+    """单条调价业务核心：P1 预查、P2 提交、P3 回查和幂等执行记录，供所有入口共用。"""
+
     def __init__(self, http: SpHttpClient, store: ExecutionStore, *, clock=time):
+        """注入刊登 HTTP 客户端与执行记录存储；限速器和故障控制器由外部装配。"""
         self._clock = clock
         self.limits: RateLimits | None = None
         self.backoff = 2.0
@@ -125,15 +140,18 @@ class PricingService:
         self._pending_receipts: dict[tuple[str, str], SubmissionReceipt] = {}
 
     def _release_interrupted(self, client_id: str, request_id: str, result: ToolResult) -> None:
-        # Called under the claim lock. Never let a delayed cleanup release a new P1 owner.
+        """把中断的预查写回可重试状态并记录待释放结果，防止误释放新持有者的占用。"""
+        # 必须在领取锁内调用：记录待写结果后把仍处于 PRECHECK 的执行写回可重试状态，
+        # 防止迟到的清理误释放已经换了新持有者的 P1 占用。
         key = (client_id, request_id)
         self._pending_releases[key] = result
         self.store.put_result(client_id, request_id, "PRECHECK", "PRECHECK", result, retry_precheck=True)
         self._pending_releases.pop(key)
 
     def flush_receipt(self, client_id: str, request_id: str) -> None:
-        # A failed write leaves SUBMITTING occupied. Only replay the conditional
-        # SQLite write. After process loss startup recovery takes over as UNKNOWN.
+        """重放因落库失败而暂存的提交回执，只执行带条件的 SQLite 写入。"""
+        # 受理回执写库失败时执行仍处于 SUBMITTING 占用状态；这里只重放带前置状态条件的
+        # 条件更新。若进程丢失，由启动恢复把中断的 SUBMITTING 转为 UNKNOWN 后回查。
         key = (client_id, request_id)
         with self._receipt_lock:
             pending = self._pending_receipts.get(key)
@@ -144,14 +162,17 @@ class PricingService:
                     self._pending_receipts.pop(key)
 
     def report(self, domain, outcome, permit):
+        """把一次接口域调用结果上报给故障控制器；探针请求会带 probe 标记。"""
         if self.faults:
             self.faults.observe(domain, outcome, self._clock(), probe=getattr(permit, "probe", False))
 
+    # 最内层的调用方
     def _read(self, target, *, timeout=None, permit=None):
+        """读取 Listing 报价；未传入 permit 时先获取共享 GET 额度许可。"""
         if permit is None and self.limits is not None:
             permit = self.limits.manual_permit("GET", timeout=MANUAL_QUOTA_WAIT)
             if permit is None:
-                # Local quota only. Not an upstream outcome, so neither throttle nor fault accounting.
+                # 仅是本地额度等待超时，并非上游结果，因此不计入上游限流和故障统计。
                 raise UpstreamError("等待刊登读取额度超时", http_status=429)
         try:
             client = permit.bind(self.http) if permit else self.http
@@ -167,6 +188,7 @@ class PricingService:
                 permit.release()
 
     def _throttle(self, channel, error):
+        """收到 429 时按 Retry-After 或默认退避推迟该通道的下一次请求。"""
         if error.http_status == 429 and self.limits is not None:
             delay = error.retry_at - self._clock() if error.retry_at is not None else self.backoff
             self.limits.defer(channel, max(0, delay))
@@ -175,6 +197,7 @@ class PricingService:
         self, access: ClientAccess, *, shop: str, seller_sku: str, marketplace: str,
         request_id: str | None = None,
     ) -> ToolResult:
+        """读取当前 B2C 报价；传入 request_id 时改为按原请求编号执行一次 P3 回查。"""
         try:
             target = _authorized_target(access, shop, seller_sku, marketplace, write=False)
         except TargetError as error:
@@ -200,6 +223,7 @@ class PricingService:
         expected_current_price: str | None = None, reason: str | None = None, dry_run: bool = True,
         guard: SubmissionGuard | None = None, permit=None,
     ) -> ToolResult:
+        """运营确认后的单条改价入口；默认试运行，正式提交前执行幂等领取和审批校验。"""
         try:
             target = _authorized_target(access, shop, seller_sku, marketplace, write=True)
             if not (_is_identifier(approval_id) and _is_identifier(operator_id)):
@@ -259,7 +283,7 @@ class PricingService:
             if status == "SUBMITTING" and self.limits is not None:
                 post = self.limits.manual_permit("POST", timeout=MANUAL_QUOTA_WAIT)
                 if post is None:
-                    # No quota: keep a retryable precheck. Never write SUBMITTING without a permit.
+                    # 拿不到 POST 额度时保持可重试的预查状态；没有额度绝不写入 SUBMITTING。
                     status, preview = "PRECHECK", _execution("PRECHECK", preview["data"], tool_result(
                         "UPSTREAM_RATE_LIMITED", "刊登服务暂时限流", retryable=True))
             saved = self.store.put_result(
@@ -269,8 +293,8 @@ class PricingService:
         except Exception:
             if post:
                 post.release()
-            # Only the P1 owner may release a failed read or transition. The conditional
-            # write cannot roll back a SUBMITTING transition that actually committed.
+            # 只有 P1 持有者才能释放中断的预查；带条件的状态写入不会回滚已经提交的
+            # SUBMITTING 状态转换（即已发出的提交不能被误判为未提交）。
             if not dry_run:
                 interrupted = _execution("PRECHECK", data, tool_result("UPSTREAM_READ_FAILED", "预查中断", retryable=True))
                 with self._release_lock:
@@ -287,6 +311,7 @@ class PricingService:
         return self._send(access, request_id, target, price, preview, post)
 
     def submit_ready(self, access, task, guard, permit):
+        """对已保存预查快照的任务执行正式提交，先再次校验预查所有权。"""
         target = _authorized_target(access, task.shop, task.seller_sku, task.marketplace, write=True)
         price = parse_amount(task.new_price)
         preview = self.store.start_ready(access.client_id, task, guard)
@@ -295,6 +320,7 @@ class PricingService:
         return self._send(access, task.request_id, target, price, preview, permit)
 
     def _send(self, access, request_id, target, price, preview, permit):
+        """执行一次 P2 提交，并把受理回执（含异常时的 UNKNOWN）持久化后返回。"""
         try:
             client = permit.bind(self.http) if permit else self.http
             receipt = self._submit(client, target, price, preview["data"], permit)
@@ -317,6 +343,7 @@ class PricingService:
         return self._receipt(access.client_id, request_id)
 
     def _precheck(self, target, price, expected, data, dry_run, permit=None) -> tuple[str, ToolResult]:
+        """P1 预查：读取现价和币种，校验精度、现价快照，并决定试运行、无需改价或进入提交。"""
         try:
             snapshot = self._read(target, permit=permit)
         except UpstreamError as error:
@@ -338,7 +365,7 @@ class PricingService:
         return status, _execution(status, data)
 
     def _submit(self, client, target, price, data, permit) -> SubmissionReceipt:
-        """Only explicit pre-dispatch evidence permits reusing the approval."""
+        """只有派发前就有明确证据确认请求未发出时，才允许审批被再次使用。"""
         try:
             response = client.modify_price(target, price)
             received = response.received_at if isinstance(response, SubmissionResponse) else self._clock()
@@ -368,12 +395,14 @@ class PricingService:
         return SubmissionReceipt(_execution("UNKNOWN", data), self._clock())
 
     def _receipt(self, client_id: str, request_id: str) -> ToolResult:
+        """读取已保存的执行回执；不存在时返回 REQUEST_NOT_FOUND。"""
         record = self.store.get(client_id, request_id)
         if record is None:
             return tool_result("REQUEST_NOT_FOUND", "没有找到该请求")
         return record.result
 
     def _verify(self, client_id: str, request_id: str, target: Target) -> ToolResult:
+        """按原请求编号主动回查一次，只对未决的 SUBMITTED/UNKNOWN 状态执行读价。"""
         self.flush_receipt(client_id, request_id)
         record = self.store.get(client_id, request_id)
         if record is None:
@@ -391,6 +420,7 @@ class PricingService:
         return result
 
     def observe(self, record: ExecutionRecord, timeout: float | None = None, *, permit=None) -> ToolResult:
+        """执行一次 P3 观测读价，并根据金额、币种和可归因错误判定是否生效。"""
         try:
             snapshot = self._read(record.target, timeout=timeout, permit=permit)
         except UpstreamError as error:
@@ -406,6 +436,7 @@ class PricingService:
 
     @staticmethod
     def _verified_status(record: ExecutionRecord, snapshot: ListingSnapshot) -> str:
+        """计算回查后的状态：可归因的报价错误判拒，仅金额和币种同时命中目标价才确认生效。"""
         data = record.result["data"]
         submission = data.get("amazon_submission_id")
         if any(is_price_rejection(issue, submission) for issue in snapshot.issues):

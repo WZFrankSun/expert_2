@@ -100,6 +100,7 @@ class SpHttpClient:
                 self._start()
                 return await client.get(url, params=params, headers=headers, timeout=timeout)
 
+    # 固定封装的get请求： 'session.get(...)'
     def get_item(self, target: Target, *, timeout: float | None = None) -> dict[str, object]:
         sku = quote(target.seller_sku, safe="")
         url = f"{self.base_url}/api/sp/listings/{sku}"
@@ -112,6 +113,7 @@ class SpHttpClient:
                 limits = self._get_timeout if timeout is None else tuple(min(t, timeout) for t in self._get_timeout)
                 with self._connection() as session:
                     self._start()
+                    # 最外层发送并接收响应
                     response = session.get(url, params=params, headers=headers, timeout=limits, allow_redirects=False)
         except (requests.Timeout, httpx.TimeoutException, TimeoutError):
             raise UpstreamError("Listing query timed out", timed_out=True) from None
@@ -123,6 +125,7 @@ class SpHttpClient:
             raise UpstreamError("刊登服务未返回有效的 Listing 数据", http_status=response.status_code)
         return body
 
+    # 固定封装的get请求： 'session.post(...)'
     def modify_price(self, target: Target, new_price: Decimal) -> dict[str, object]:
         if not new_price.is_finite() or new_price <= 0:
             raise UpstreamError("无效的写入金额", known_not_submitted=True)

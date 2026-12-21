@@ -27,3 +27,4 @@ venv/
 
 # Local MCP execution records
 /.mcp_data/
+/CHANGELOG.md

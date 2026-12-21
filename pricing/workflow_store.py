@@ -15,9 +15,14 @@ from .store import ExecutionStore, check_request
 
 _FINAL_RESULTS = {"CANCELLED", "CONFIRMED", "NO_CHANGE", "FAILED", "REJECTED"}
 
+# 任务状态、租约和结构化存储：每次修改都带 version + claim_token 乐观锁，
+# 确保迟到的线程不能覆盖新的领取者或改写已回传的结论。
+
 
 @dataclass(frozen=True)
 class TaskState:
+    """从 pricing_tasks 表解码出的不可变任务快照。"""
+
     client_id: str
     task: PricingTask
     next_attempt_at: float | None
@@ -44,6 +49,7 @@ class TaskState:
 
 @dataclass(frozen=True)
 class WorkLease:
+    """一次任务领取凭证：携带领取时的状态版本和唯一 token。"""
     state: TaskState
     kind: str
     version: int
@@ -52,6 +58,7 @@ class WorkLease:
 
 
 class InvalidTask(ValueError):
+    """持久化任务载荷无法解码或与请求身份不一致。"""
     def __init__(self, row):
         self.request_id = row["request_id"]
         self.version = row["version"]
@@ -59,6 +66,7 @@ class InvalidTask(ValueError):
 
 
 def read_state(row: sqlite3.Row) -> TaskState:
+    """把数据库行解码为任务快照，并校验请求标识和回传载荷的一致性。"""
     state = TaskState(
         row["client_id"], PricingTask(**json.loads(row["task"])), row["next_attempt_at"],
         row["submission_attempts"], row["verification_attempts"], row["verification_deadline"],
@@ -79,7 +87,10 @@ def read_state(row: sqlite3.Row) -> TaskState:
 
 
 class WorkflowStore:
+    """异步任务及其事件、健康心跳的 SQLite 适配层。"""
+
     def __init__(self, path: Path, *, clock: Callable[[], float] = time):
+        """初始化任务表和索引，按需补齐历史库新增列及租约失效触发器。"""
         self.path = path
         self._clock = clock
         with closing(self.connect()) as db, db:
@@ -142,8 +153,8 @@ class WorkflowStore:
             db.execute("""CREATE INDEX IF NOT EXISTS available_steps
                           ON pricing_tasks(client_id, stage, next_attempt_at, request_id)
                           WHERE claim_token IS NULL AND next_attempt_at IS NOT NULL""")
-            # Invalidate outstanding leases on legacy admin, fault and recovery updates.
-            # A receipt adds immutable metadata to the active step, without replacing its owner.
+            # 管理命令、故障恢复等非租约更新通过该触发器让旧租约失效；
+            # 保存回执只追加不可变元数据，不替换当前持有者。
             previous = db.execute("""SELECT sql FROM sqlite_master WHERE type='trigger'
                                      AND name='invalidate_work_claim'""").fetchone()
             if previous and "submission_t0" in previous[0]:
@@ -158,18 +169,21 @@ class WorkflowStore:
                 END""")
 
     def connect(self) -> sqlite3.Connection:
+        """打开连接并启用 sqlite3.Row 行访问。"""
         db = sqlite3.connect(self.path, timeout=5)
         db.row_factory = sqlite3.Row
         return db
 
     @staticmethod
     def event(db, client_id, request_id, now, kind, status, detail=None, actor=None):
+        """写入一条工作流审计事件。"""
         db.execute("""
             INSERT INTO workflow_events (client_id, request_id, event_at, kind, status, detail, actor)
             VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (client_id, request_id, now, kind, status, detail, actor))
 
     def heartbeat(self, client_id: str, now: float, status: str, progress: float | None, errors: int) -> None:
+        """更新工作流健康心跳；保留最近一次成功处理时间。"""
         with closing(self.connect()) as db, db:
             db.execute("""
                 INSERT INTO workflow_health VALUES (?, ?, ?, ?, ?)
@@ -180,9 +194,10 @@ class WorkflowStore:
 
     @staticmethod
     def _resume_state(row: sqlite3.Row, now: float, timeout: float) -> TaskState | None:
+        """判断一条因存储错误被隔离的任务能否安全恢复，并算出恢复后的状态。"""
         state = read_state(row)
         if state.outcome is not None:
-            # A manual review may have changed the execution since the original callback.
+            # 人工核对可能已改变执行结论；只接受仍与任务身份匹配的已完成结果。
             outcome = state.outcome
             if (outcome.get("status") not in _FINAL_RESULTS | {"UNKNOWN"}
                     or outcome.get("shop") != state.task.shop
@@ -197,7 +212,7 @@ class WorkflowStore:
         if data["request_id"] != state.task.request_id or data["execution_status"] != status:
             return None
         if status in {"PRECHECK", "SUBMITTING"}:
-            # Rejoin the owner via the idempotent claim, without starting the P3 clock.
+            # 通过幂等领取重新接回执行者，不提前启动 P3 回查计时。
             return state
         if status in {"SUBMITTED", "UNKNOWN"}:
             if not row["occupied"] or not isinstance(data.get("observed_at"), str):
@@ -207,17 +222,17 @@ class WorkflowStore:
         if state.verification_deadline is not None:
             return state
         if status in {"SUBMITTED", "UNKNOWN"}:
-            # Return to _submit for idempotent receipt lookup if the original clock is lost.
+            # 原始提交时刻丢失时退回 _submit 做幂等回执查询。
             if row["execution_t0"] is None:
                 return state
             now = row["execution_t0"]
-        # _verify consumes terminal receipts before checking the P3 budget.
+        # _verify 会先消费终态回执，再检查 P3 回查预算。
         observed = data.get("observed_at")
         return replace(state, verification_deadline=now + timeout,
                        precheck_observed_at=observed if isinstance(observed, str) else None)
 
     def resume_storage_faults(self, client_id: str, now: float, timeout: float) -> None:
-        """Recover the last durable stage without replaying a completed submission."""
+        """恢复最近一次持久化阶段，不重放已经完成的提交。"""
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute("""
@@ -243,11 +258,10 @@ class WorkflowStore:
                 """, (now, state.verification_deadline, state.precheck_observed_at, client_id, state.task.request_id))
                 self.event(db, client_id, state.task.request_id, now, "FAULT", "RESUMED")
 
-    def fault(
-        self, client_id: str, request_id: str, now: float, error: str, delays: tuple[float, ...], *, transient: bool,
+    def fault(self, client_id: str, request_id: str, now: float, error: str, delays: tuple[float, ...], *, transient: bool,
         version: int, token: str | None,
     ) -> str:
-        """Do not decode a possibly corrupt task or touch its payload or execution claim."""
+        """记录任务执行异常并决定退避重试还是隔离；不解析可能损坏的任务载荷。"""
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = self.find(db, client_id, request_id)
@@ -260,8 +274,8 @@ class WorkflowStore:
                             AND kind='FAULT' AND status='RESUMED'
                     ), 0)
             """, (client_id, request_id)).fetchone()[0]
-            # A P2 client error can leave UNKNOWN before a P3 schedule exists. Resume by
-            # request ID, never decode the execution JSON in the fault handler itself.
+            # P2 客户端异常可能在 P3 计划建立前就留下 UNKNOWN；这种情况按 request_id 恢复，
+            # 故障处理本身绝不解析执行记录 JSON。
             readback = db.execute("""
                 SELECT 1 FROM executions e JOIN pricing_tasks t USING(client_id, request_id)
                 WHERE e.client_id=? AND e.request_id=? AND e.status IN ('UNKNOWN','SUBMITTED')
@@ -276,17 +290,20 @@ class WorkflowStore:
 
     @staticmethod
     def find(db: sqlite3.Connection, client_id: str, request_id: str) -> sqlite3.Row | None:
+        """按 (client_id, request_id) 查询任务原始行。"""
         return db.execute(
             "SELECT * FROM pricing_tasks WHERE client_id = ? AND request_id = ?",
             (client_id, request_id),
         ).fetchone()
 
     def get(self, client_id: str, request_id: str) -> TaskState | None:
+        """读取并解码单条任务状态。"""
         with closing(self.connect()) as db:
             row = self.find(db, client_id, request_id)
             return read_state(row) if row is not None else None
 
     def enqueue(self, client_id: str, task: PricingTask, now: float) -> TaskState:
+        """幂等入队：同编号同参数不重复插入，参数冲突时由 check_request 拒绝。"""
         task, _, fingerprint = task.normalized()
         payload = json.dumps(asdict(task), ensure_ascii=False)
         with closing(self.connect()) as db, db:
@@ -307,6 +324,7 @@ class WorkflowStore:
     @staticmethod
     def due_row(db: sqlite3.Connection, client_id: str, now: float, kind: str,
                 paused: bool = False) -> sqlite3.Row | None:
+        """按阶段和下一次执行时间选出下一条可领取任务，并处理全局暂停。"""
         if kind not in {"ANY", "BUSINESS", "PRECHECK", "VERIFY", "DELIVERY", "NEW", "POST", "EXPIRED"}:
             raise ValueError("Invalid work stage")
         return db.execute("""
@@ -325,7 +343,7 @@ class WorkflowStore:
         """, (client_id, now, kind, paused)).fetchone()
 
     def reconcile_pauses(self, client_id: str, now: float) -> int:
-        """Account once per unclaimed step. A running step keeps its lease until writeback."""
+        """每个未领取步骤只计算一次暂停影响；已领取的步骤保留租约直到回写。"""
         version, intervals = self.faults.pause_history()
         if not intervals:
             return 0
@@ -346,11 +364,12 @@ class WorkflowStore:
                 try:
                     state = read_state(row)
                 except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-                    continue  # Normal invalid-task isolation handles unreadable payloads.
+                    continue  # 无法解码的载荷交给通用的无效任务隔离逻辑处理。
                 changed += self._account(db, row, state, now, version, intervals)
         return changed
 
     def _account(self, db, row, state, now, version, intervals):
+        """按故障暂停区间累计任务被暂停的时长，并顺延回查截止时间。"""
         policy = self.policy
         since = row["pause_cursor"] if row["pause_cursor"] is not None else row["created"]
         if since is None:
@@ -381,7 +400,7 @@ class WorkflowStore:
                     due = now
             else:
                 due = now
-        # POST and RESULT must remain eligible for the controller's single real probe.
+        # POST 和 RESULT 必须保持可领取，才能让故障控制器执行唯一的真实探针。
         frozen = active if verifying or (state.outcome is None and state.post_epoch is None) else None
         db.execute("""UPDATE pricing_tasks SET total_paused=?, paused_seconds=?, paused_at=?, pause_cursor=?,
                    fault_version=?, fault_active=?, remaining_seconds=?, resume_due=?, next_attempt_at=?,
@@ -394,6 +413,7 @@ class WorkflowStore:
         return 1
 
     def _pause_limit(self, db, row, state, now):
+        """暂停总时长达到上限时，把未完成任务转为 UNKNOWN/FAILED 并安排回传。"""
         task, target, fingerprint = state.task.normalized()
         owner = state.client_id, task.request_id
         if row["execution"] in _FINAL_RESULTS:
@@ -406,7 +426,7 @@ class WorkflowStore:
         if not submitted and not ExecutionStore.close_precheck(
                 db, *owner, fingerprint, target, result, approval_id=task.approval_id,
                 close_ready=state.post_epoch is not None):
-            return  # A separate MCP owner is still executing its own precheck.
+            return  # 单独的 MCP 持有者仍在执行自己的预查，不能在这里关闭它。
         outcome = dict(request_id=task.request_id, shop=task.shop, seller_sku=task.seller_sku,
                        marketplace=task.marketplace, old_price=data.get("old_price"), target_price=task.new_price,
                        currency=data.get("currency"), actual_price=None, actual_currency=None, checked_at=None,
@@ -421,7 +441,7 @@ class WorkflowStore:
         self.event(db, *owner, now, "OUTCOME", status)
 
     def probe_target(self, access):
-        """Use only a real, authorized listing for a read-only recovery check."""
+        """只选择真实且已授权的 Listing 作为只读恢复探针目标。"""
         with closing(self.connect()) as db:
             for row in db.execute("SELECT task FROM pricing_tasks WHERE client_id=? ORDER BY rowid DESC",
                                   (access.client_id,)):
@@ -435,7 +455,7 @@ class WorkflowStore:
         return None
 
     def due_heads(self, client_id, now, kinds):
-        """Look only at queue heads, without acquiring any extra leases."""
+        """只查看各阶段队列头部，不额外领取任何租约。"""
         with closing(self.connect()) as db:
             paused, _ = ControlStore.read(db)
             heads = {}
@@ -446,9 +466,10 @@ class WorkflowStore:
             return heads
 
     def claim_due(self, client_id: str, now: float, kind: str) -> WorkLease | None:
+        """原子领取一条到期任务，通过 version + 唯一 token 防止并发重复领取。"""
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            # A crash can leave an accepted execution awaiting its first VERIFY schedule.
+            # 服务崩溃可能留下已受理但尚未安排首次回查的执行记录。
             paused, epoch = ControlStore.read(db)
             row = self.due_row(db, client_id, now, kind, paused)
             if row is None:
@@ -468,6 +489,7 @@ class WorkflowStore:
             return WorkLease(state, state.stage, state.version, token, epoch)
 
     def begin_verify(self, lease: WorkLease, now: float) -> bool:
+        """原子校验租约、暂停状态和截止时间后，把回查次数加一并清除恢复标记。"""
         state = lease.state
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -481,6 +503,7 @@ class WorkflowStore:
                   state.verification_attempts, max(now, self._clock()))).rowcount == 1
 
     def save_observation(self, executions: ExecutionStore, lease: WorkLease, expected: str, result: ToolResult) -> bool:
+        """在租约仍有效且未超时的情况下，把一次回查观测写入执行记录。"""
         state = lease.state
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -493,6 +516,7 @@ class WorkflowStore:
 
     @staticmethod
     def save_cancelled(db, state: TaskState, outcome: dict, enabled: bool, now: float) -> None:
+        """在事务内保存取消结论并递增任务版本，使旧租约立即失效。"""
         owner = state.client_id, state.task.request_id
         changed = db.execute("""
             UPDATE pricing_tasks SET outcome=?, delivery_status=?, next_attempt_at=?,
@@ -506,6 +530,7 @@ class WorkflowStore:
         WorkflowStore.event(db, *owner, now, "OUTCOME", "CANCELLED")
 
     def save_claim(self, lease: WorkLease, state: TaskState, **kwargs) -> bool:
+        """校验租约未被替换后，保存本次领取产生的状态变化。"""
         if (lease.state.client_id != state.client_id or lease.state.task != state.task
                 or lease.token != state.token or lease.version != state.version or lease.kind != state.stage):
             return False
@@ -515,6 +540,7 @@ class WorkflowStore:
         self, state: TaskState, *, exhausted: ToolResult | None = None,
         event: tuple[float, str, str, str | None] | None = None,
     ) -> bool:
+        """带版本与 token 条件地保存任务状态；若 P1 重试耗尽则同事务关闭执行记录。"""
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = self.find(db, state.client_id, state.task.request_id)

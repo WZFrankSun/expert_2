@@ -20,38 +20,56 @@ from .service import ClientAccess, PricingService, is_price_rejection
 from .verification import effective_deadline, verification_due, verification_guard
 from .workflow_store import WorkLease, InvalidTask, PricingTask, TaskState, WorkflowStore
 
+# 后台调价工作流：常驻循环，负责把已入队任务推进到最终结果并回传。
+# 这里不实现 HTTP 调用细节，而是通过 PricingService 复用 P1/P2/P3 业务规则。
 
+# 已到终态、不再需要回查或提交的执行状态。
 _FINAL = {"NO_CHANGE", "CONFIRMED", "REJECTED", "FAILED"}
+# 已提交但尚未确认结果，需要进入 P3 回查窗口的状态。
 _AWAITING_VERIFICATION = {"SUBMITTED", "UNKNOWN"}
+# 队列为空或任务需等待其他持有者时的轮询间隔（秒）。
 _IDLE_INTERVAL = 0.25
+# 任务异常时的有限退避间隔（秒），耗尽后转入隔离。
 _FAULT_DELAYS = (2.0, 5.0, 10.0)
+# 定期尝试恢复因 SQLite OperationalError 隔离的任务，间隔 30 秒。
 _RECOVERY_INTERVAL = 30.0
+# 同商品被其他任务占有时，排队任务再次检查占用的等待秒数。
 _LISTING_WAIT = 2.0
 _LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class WorkflowPolicy:
+    """后台调度策略配置，所有间隔单位为秒，默认值可由环境变量覆盖。"""
+
+    # P3 回查节点间隔、最大次数和总窗口。
     verification_delays: tuple[float, ...] = (5.0, 5.0, 10.0)
     verification_attempts: int = 3
     verification_timeout: float = 60.0
+    # 预查/提交可重试失败的退避间隔。
     submission_retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
+    # 结果回传失败的重试间隔。
     delivery_retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
 
+    # 工作线程数以及 GET/POST/结果回传的独立限速。
     concurrency: int = 10
     get_rps: int = 5
     post_rps: int = 2
     result_rps: int = 5
+    # 分域熔断阈值与恢复参数。
     fault_5xx_threshold: int = 5
     fault_timeout_threshold: int = 5
     fault_probe_interval: float = 30
     fault_recovery_successes: int = 2
     fault_max_pause: float = 1800
+    # 持久卷目录、卷标识和环境来源标识。
     state_dir: Path | None = None
     volume_id: str | None = None
     source_id: str | None = None
 
     def __post_init__(self) -> None:
+        """构造时严格校验各项阈值和间隔。"""
+        # 配置在构造时严格校验，避免非法阈值进入运行期导致调度异常。
         if any(type(n) is not int or n < 1 for n in (
                 self.fault_5xx_threshold, self.fault_timeout_threshold, self.fault_recovery_successes)):
             raise ValueError("Invalid fault thresholds")
@@ -70,15 +88,18 @@ class WorkflowPolicy:
             raise ValueError("Retry delays must be finite and non-negative, with at least one verification delay")
 
     def verification_delay(self, attempts: int) -> float:
+        """取第 attempts 次回查对应的等待间隔，超出配置长度时沿用最后一个间隔。"""
         return self.verification_delays[min(attempts, len(self.verification_delays) - 1)]
 
 
 def _status(result: ToolResult) -> str:
+    """从工具结果中安全读取执行状态。"""
     value = result["data"].get("execution_status")
     return value if isinstance(value, str) else ""
 
 
 def _observation(data: dict[str, object]) -> dict[str, object] | None:
+    """从一次实际读价结果中提取可回传给平台的报价观察值。"""
     if data.get("current_price") is None or data.get("observed_at") is None:
         return None
     return {
@@ -89,6 +110,8 @@ def _observation(data: dict[str, object]) -> dict[str, object] | None:
 
 
 class PricingWorkflow:
+    """已入队调价任务的调度状态机：负责提交、P3 回查、结果落库与 HTTP 回传。"""
+
     def __init__(
         self,
         service: PricingService,
@@ -98,6 +121,7 @@ class PricingWorkflow:
         policy: WorkflowPolicy = WorkflowPolicy(),
         clock: Callable[[], float] = time,
     ):
+        """注入共享业务服务、调用方权限、可选回传客户端和调度策略。"""
         self.service = service
         self.access = access
         self.store = WorkflowStore(service.store.path, clock=clock)
@@ -113,15 +137,17 @@ class PricingWorkflow:
         self._heartbeat_due = 0.0
 
     def enqueue(self, task: PricingTask) -> TaskState:
+        """按调用方身份把一条已确认任务幂等入队；同编号同参数重投复用已有任务。"""
         if not isinstance(task.request_id, str) or not task.request_id.strip() or len(task.request_id) > 128:
             raise ValueError("请求编号无效")
         return self.store.enqueue(self.access.client_id, task, self._clock())
 
     def get(self, request_id: str) -> TaskState | None:
+        """按当前调用方身份查询已入队任务状态。"""
         return self.store.get(self.access.client_id, request_id)
 
     async def run(self) -> None:
-        """Run while the caller owns the pricing database's serving lease."""
+        """常驻运行入口：调用方必须已持有数据库服务锁，内部用 Dispatcher 有界调度。"""
         dispatcher = Dispatcher(self)
         failures = 0
         try:
@@ -135,7 +161,7 @@ class PricingWorkflow:
                         self._errors += 1
                         _LOG.critical("Database integrity uncertain; manual review required")
                         return
-                    # The database may be unavailable even for the fault journal.
+                    # 数据库可能连故障日志都写不进去；按异常类型有限重试，持续失败则等待或停止工作流。
                     failures += 1
                     self._errors += 1
                     _LOG.error("workflow storage failure count=%d error=%s", failures, type(exc).__name__)
@@ -161,11 +187,13 @@ class PricingWorkflow:
                     _LOG.error("workflow stop heartbeat failed error=%s", type(exc).__name__)
 
     def _heartbeat(self, status: str) -> None:
+        """写工作流健康心跳；空闲时约每 5 秒一次，供 admin health 判定是否存活。"""
         now = self._clock()
         self.store.heartbeat(self.access.client_id, now, status, self._progress, self._errors)
         self._heartbeat_due = now + 5.0
 
     def _poll(self, dispatcher=None) -> bool:
+        """一次调度循环轮询；数据库故障时先探测恢复，再让 Dispatcher 领取可执行任务。"""
         if dispatcher is not None and not dispatcher.database_ready(self._clock()):
             return False
         if self._clock() >= self._heartbeat_due:
@@ -178,6 +206,7 @@ class PricingWorkflow:
         return worked
 
     def _maintain(self, now):
+        """每次领取任务前的维护：补写暂存故障、定期恢复因存储异常隔离的任务。"""
         if self._pending_fault is not None:
             self._flush_fault()
         if now >= self._recovery_due:
@@ -185,7 +214,7 @@ class PricingWorkflow:
             self._recovery_due = now + _RECOVERY_INTERVAL
 
     def run_once(self) -> bool:
-        """Synchronous single step for offline callers. The live worker uses Dispatcher."""
+        """离线调用使用的同步单步执行；在线常驻循环走 Dispatcher。"""
         with self._worker_lock:
             self._maintain(self._clock())
             kind = "ANY" if self._result_client is not None else "BUSINESS"
@@ -207,6 +236,7 @@ class PricingWorkflow:
         return True
 
     def _execute(self, lease, permit=None):
+        """按任务所处阶段分发：已有结论则回传，有回查截止时间则回查，否则执行预查和提交。"""
         state = lease.state
         if state.outcome is not None:
             self._deliver(state, state.outcome, permit)
@@ -216,6 +246,7 @@ class PricingWorkflow:
             self._submit(lease, permit)
 
     def _completed(self, lease, error):
+        """任务线程结束后统一收尾：成功则更新进度，异常则写故障并按策略重试或隔离。"""
         if error is not None:
             self._record_fault(lease.state.task.request_id, error, lease.version, lease.token)
         else:
@@ -223,14 +254,17 @@ class PricingWorkflow:
             self._progress = self._clock()
 
     def _record_fault(self, request_id: str, exc: Exception, version: int, token: str | None) -> None:
+        """记录任务异常，先暂存故障事实并立即尝试落库。"""
         self._errors += 1
+        # 只有瞬时错误才允许有限重试，其余错误直接隔离等人工排查。
         transient = isinstance(exc, (sqlite3.OperationalError, TimeoutError, ConnectionError))
-        # If both writes fail, retry only the journal before taking more work.
-        # Startup recovery covers process loss while this write is outstanding.
+        # 如果任务写库和故障日志都失败，则只重试日志，不再领取新任务；
+        # 进程在此期间丢失时，由启动恢复兜底。
         self._pending_fault = request_id, self._clock(), type(exc).__name__, transient, version, token
         self._flush_fault()
 
     def _flush_fault(self) -> None:
+        """把暂存的故障事实写入工作流存储并更新任务下一次可执行时间或隔离状态。"""
         if self._pending_fault is None:
             return
         request_id, when, error, transient, version, token = self._pending_fault
@@ -244,6 +278,7 @@ class PricingWorkflow:
             _LOG.critical("workflow consecutive task errors count=%d", self._errors)
 
     def _submit(self, lease: WorkLease, permit=None) -> None:
+        """推进任务的预查和正式提交，并根据结果决定进入回查、重试、终态或排队。"""
         state = lease.state
         guard = SubmissionGuard(lease.pause_epoch, lease.version, lease.token)
         if state.post_epoch is not None:
@@ -263,7 +298,7 @@ class PricingWorkflow:
             return
         status = _status(result)
         if status == "CANCELLED":
-            # The cancellation transaction already owns the result and invalidated this lease.
+            # 取消事务已经写入最终结果并使当前租约失效，这里不再重复落库。
             return
         if status in _AWAITING_VERIFICATION:
             record = self.service.store.get(state.client_id, state.task.request_id)
@@ -289,7 +324,7 @@ class PricingWorkflow:
             return
 
         if status == "SUBMITTING" or (status == "PRECHECK" and not result["retryable"]):
-            # Wait for the owner without consuming P1 retries or starting the P3 window.
+            # 其他持有者正在处理预查/提交；仅短暂等待，不消耗 P1 重试次数，也不启动 P3 回查窗口。
             self.store.save(replace(state, next_attempt_at=self._clock() + _IDLE_INTERVAL))
             return
         retry_delays = self._policy.submission_retry_delays
@@ -305,7 +340,7 @@ class PricingWorkflow:
         self._finish(state, result, "REJECTED")
 
     def _wait_for_listing(self, state: TaskState, result: ToolResult) -> None:
-        """Queue behind another request on the same listing without spending submission retries."""
+        """同商品已有在途调价时排队等待；若前一条只能人工释放，则直接失败并返回 LISTING_LOCKED。"""
         task, target, _ = state.task.normalized()
         now = self._clock()
         hold = self.service.store.listing_hold(target, now, self._policy.verification_timeout)
@@ -315,19 +350,21 @@ class PricingWorkflow:
         data = {"request_id": task.request_id, "approval_id": task.approval_id, "operator_id": task.operator_id,
                 "shop": task.shop, "seller_sku": task.seller_sku, "marketplace": task.marketplace,
                 "new_price": task.new_price}
-        # Retryable on purpose: _finish closes the never-claimed precheck in the same transaction,
-        # so a replay of this request returns the reported failure instead of submitting.
+        # 故意标记 retryable：_finish 会在同一事务中关闭未真正领取的预查，
+        # 这样同编号重放只会返回已报告失败，而不会再次发起提交。
         self._finish(state, {
             "ok": False, "retryable": True, "code": "LISTING_LOCKED",
             "message": "该商品存在待人工核实的调价，处理后请重新下发", "data": data,
         }, "FAILED")
 
     def _verify(self, lease: WorkLease, deadline: float, permit=None) -> None:
+        """在跨进程回查锁保护下执行单次 P3 回查。"""
         state = lease.state
         with verification_guard(self.store.path, state.task.request_id) as guard:
             self._verify_locked(lease, deadline, guard, permit)
 
     def _verify_locked(self, lease, deadline, guard, permit=None):
+        """在已取得回查锁后执行一次 P3 回查，并持久化最近报价、回查次数与截止时间。"""
         state = lease.state
         task = state.task
         self.service.flush_receipt(self.access.client_id, task.request_id)
@@ -348,7 +385,7 @@ class PricingWorkflow:
             return
         t0 = state.submission_t0
         if t0 is None:
-            # Legacy rows retain the existing deadline, never a new window.
+            # 旧数据只沿用已有截止时间，绝不因此重新开始一个新的回查窗口。
             t0 = deadline - self._policy.verification_timeout - state.paused_seconds
         planned = verification_due(t0, state.verification_attempts, state.paused_seconds, self._policy)
         if not state.resume_due and planned is not None and planned > self._clock():
@@ -400,15 +437,18 @@ class PricingWorkflow:
             self.store.save(replace(state, next_attempt_at=min(max(self._clock(), due), deadline)))
 
     def _verification_exhausted(self, state: TaskState, deadline: float) -> bool:
+        """判断是否已达到回查次数上限或超出截止时间。"""
         return state.verification_attempts >= self._policy.verification_attempts or self._clock() >= deadline
 
     def _verification_timeout(self, state: TaskState, result: ToolResult) -> None:
+        """回查耗尽仍无法确认时，以 UNKNOWN 结束并保留占用等待人工核对。"""
         self._finish(state, {
             **result, "code": "PRICE_VERIFICATION_TIMEOUT", "message": "达到回查上限，调价结果待核实",
         }, "UNKNOWN")
 
     @staticmethod
     def _with_observation(state: TaskState, result: ToolResult) -> TaskState:
+        """若本次读到的报价不是预查时的那次，则用最新实际报价更新任务观察记录。"""
         data = result["data"]
         if data.get("observed_at") != state.precheck_observed_at:
             observation = _observation(data)
@@ -419,6 +459,7 @@ class PricingWorkflow:
     def _finish(
         self, state: TaskState, result: ToolResult, status: str, *, fallback_data: dict[str, object] | None = None,
     ) -> None:
+        """写入任务最终结论及待回传记录；结论、事件和释放占用在同一事务中完成。"""
         data = {**(fallback_data or {}), **result["data"]}
         task = state.task
         observation = state.observation
@@ -455,7 +496,7 @@ class PricingWorkflow:
                     reasons.append(reason)
             if reasons:
                 outcome["rejection_reasons"] = reasons
-        # Persist the final result and pending delivery in the same transaction.
+        # 最终结果和待回传记录在同一次事务中保存，避免只存了一半。
         enabled = self._result_client is not None
         finished = replace(
             state, observation=observation, outcome=outcome, delivery_status="PENDING" if enabled else "DISABLED",
@@ -463,15 +504,16 @@ class PricingWorkflow:
         )
         exhausted = result if status == "FAILED" and result["retryable"] else None
         if not self.store.save(finished, exhausted=exhausted, event=(self._clock(), "OUTCOME", status, None)):
-            # A concurrent MCP claim won. Read its receipt on the next step instead of publishing a stale failure.
+            # 并发 MCP 领取已抢先改变状态；下一步读取对方回执，而不是发布过期失败结论。
             self.store.save(replace(state, next_attempt_at=self._clock() + _IDLE_INTERVAL))
 
     def _deliver(self, state: TaskState, outcome: dict[str, object], permit=None) -> None:
+        """把已保存的最终结果回传给平台，仅重试回传，绝不再次改价。"""
         if self._result_client is None or state.delivery_status not in {"PENDING", "RESEND_PENDING"}:
             raise ValueError("Invalid pending delivery")
         manual = state.delivery_status == "RESEND_PENDING"
-        # A known HTTP response needs only a local write retry. A process restart
-        # loses this cache and can redeliver the original request_id and payload.
+        # 若已拿到 HTTP 响应但本地落库失败，只需重试本地保存；进程重启后缓存丢失，
+        # 可能按原 request_id 再次发送同一报文，接收端需按编号去重。
         key = state.task.request_id
         pending = self._pending_deliveries.get(key)
         if pending is not None and pending[0] == state.delivery_attempts:
