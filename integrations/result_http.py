@@ -11,6 +11,10 @@ import requests
 from .retry_after import retry_after
 
 
+# Longest wait a result receiver may impose through Retry-After (seconds).
+RETRY_AFTER_CAP = 300.0
+
+
 @dataclass(frozen=True)
 class DeliveryAttempt:
     delivered: bool
@@ -48,7 +52,8 @@ class ResultHttpClient:
     def _acknowledgement(self, response: requests.Response) -> DeliveryAttempt:
         status = response.status_code
         if status == 429:
-            return DeliveryAttempt(False, True, status, "HTTP_429", retry_after(response.headers.get("Retry-After"), time()))
+            wait = retry_after(response.headers.get("Retry-After"), time(), cap=RETRY_AFTER_CAP)
+            return DeliveryAttempt(False, True, status, "HTTP_429", wait)
         if not 200 <= status < 300:
             return DeliveryAttempt(False, status == 408 or status >= 500, status, f"HTTP_{status}")
         if self._success_code is None:

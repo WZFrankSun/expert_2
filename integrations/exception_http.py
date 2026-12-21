@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from .result_http import DeliveryAttempt
+from .result_http import RETRY_AFTER_CAP, DeliveryAttempt
 from .retry_after import retry_after
 
 
@@ -30,7 +30,8 @@ class ExceptionHttpClient:
             ) as response:
                 status = response.status_code
                 if not 200 <= status < 300:
-                    wait = retry_after(response.headers.get("Retry-After"), self.clock()) if status == 429 else None
+                    wait = (retry_after(response.headers.get("Retry-After"), self.clock(), cap=RETRY_AFTER_CAP)
+                            if status == 429 else None)
                     return DeliveryAttempt(False, status in (408, 429) or 500 <= status < 600,
                                            status, f"HTTP_{status}", wait)
                 body = bytearray()

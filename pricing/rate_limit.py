@@ -78,11 +78,13 @@ class RateLimits:
             self.reserved[channel] += 1
             return Permit(self, channel)
 
-    def manual_permit(self, channel):
+    def manual_permit(self, channel, timeout=None):
+        """Wait in FIFO order for a manual permit. Return None once `timeout` seconds pass."""
         ticket = object()
         with self.changed:
             queue = self.manual[channel]
             queue.append(ticket)
+            give_up = None if timeout is None else self.clock() + timeout
             try:
                 while True:
                     now = self.clock()
@@ -91,6 +93,8 @@ class RateLimits:
                     if queue[0] is ticket and not aged and self._available(channel, now):
                         self.reserved[channel] += 1
                         return Permit(self, channel)
+                    if give_up is not None and now >= give_up:
+                        return None
                     self.changed.wait(0.03)
             finally:
                 queue.remove(ticket)

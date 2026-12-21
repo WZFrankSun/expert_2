@@ -19,6 +19,8 @@ from .listing import ListingSnapshot, listing_data, read_listing
 from .store import ExecutionRecord, ExecutionStore, SubmissionReceipt
 
 
+# Longest time a direct (MCP or operator) call waits for a shared GET or POST permit (seconds).
+MANUAL_QUOTA_WAIT = 10.0
 _MINOR_UNITS = dict.fromkeys(("EUR", "GBP", "PLN", "SEK", "TRY", "USD", "CAD", "MXN"), 2) | {"JPY": 0}
 _OUTCOMES = {
     "CANCELLED": ("CANCELLED_BEFORE_SUBMISSION", "提交前已取消"),
@@ -147,7 +149,10 @@ class PricingService:
 
     def _read(self, target, *, timeout=None, permit=None):
         if permit is None and self.limits is not None:
-            permit = self.limits.manual_permit("GET")
+            permit = self.limits.manual_permit("GET", timeout=MANUAL_QUOTA_WAIT)
+            if permit is None:
+                # Local quota only. Not an upstream outcome, so neither throttle nor fault accounting.
+                raise UpstreamError("等待刊登读取额度超时", http_status=429)
         try:
             client = permit.bind(self.http) if permit else self.http
             snapshot = read_listing(client, target, timeout=timeout)
@@ -252,7 +257,11 @@ class PricingService:
                 )
                 return tool_result("POST_PENDING" if saved else "SUBMISSION_DEFERRED", "等待重新调度")
             if status == "SUBMITTING" and self.limits is not None:
-                post = self.limits.manual_permit("POST")
+                post = self.limits.manual_permit("POST", timeout=MANUAL_QUOTA_WAIT)
+                if post is None:
+                    # No quota: keep a retryable precheck. Never write SUBMITTING without a permit.
+                    status, preview = "PRECHECK", _execution("PRECHECK", preview["data"], tool_result(
+                        "UPSTREAM_RATE_LIMITED", "刊登服务暂时限流", retryable=True))
             saved = self.store.put_result(
                 access.client_id, request_id, "PRECHECK", status, preview,
                 retry_precheck=status == "PRECHECK", guard=guard,

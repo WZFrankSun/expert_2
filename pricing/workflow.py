@@ -26,6 +26,7 @@ _AWAITING_VERIFICATION = {"SUBMITTED", "UNKNOWN"}
 _IDLE_INTERVAL = 0.25
 _FAULT_DELAYS = (2.0, 5.0, 10.0)
 _RECOVERY_INTERVAL = 30.0
+_LISTING_WAIT = 2.0
 _LOG = logging.getLogger(__name__)
 
 
@@ -257,6 +258,9 @@ class PricingWorkflow:
             return
         if result["code"] == "APPROVAL_REVIEW":
             raise ApprovalReviewRequired
+        if result["code"] == "LISTING_BUSY":
+            self._wait_for_listing(state, result)
+            return
         status = _status(result)
         if status == "CANCELLED":
             # The cancellation transaction already owns the result and invalidated this lease.
@@ -299,6 +303,24 @@ class PricingWorkflow:
             self._finish(state, result, "FAILED")
             return
         self._finish(state, result, "REJECTED")
+
+    def _wait_for_listing(self, state: TaskState, result: ToolResult) -> None:
+        """Queue behind another request on the same listing without spending submission retries."""
+        task, target, _ = state.task.normalized()
+        now = self._clock()
+        hold = self.service.store.listing_hold(target, now, self._policy.verification_timeout)
+        if hold != "LOCKED":
+            self.store.save(replace(state, next_attempt_at=now + _LISTING_WAIT))
+            return
+        data = {"request_id": task.request_id, "approval_id": task.approval_id, "operator_id": task.operator_id,
+                "shop": task.shop, "seller_sku": task.seller_sku, "marketplace": task.marketplace,
+                "new_price": task.new_price}
+        # Retryable on purpose: _finish closes the never-claimed precheck in the same transaction,
+        # so a replay of this request returns the reported failure instead of submitting.
+        self._finish(state, {
+            "ok": False, "retryable": True, "code": "LISTING_LOCKED",
+            "message": "该商品存在待人工核实的调价，处理后请重新下发", "data": data,
+        }, "FAILED")
 
     def _verify(self, lease: WorkLease, deadline: float, permit=None) -> None:
         state = lease.state

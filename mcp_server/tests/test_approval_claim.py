@@ -97,12 +97,14 @@ class ApprovalTests(PricingCase):
 
     def test_exhausted_waiter_does_not_block_fresh_approval(self):
         self.update()
-        now = 0
+        t0 = self.store.get("client", "r").submission_t0
+        now = t0
         workflow = PricingWorkflow(self.service, self.access, clock=lambda: now)
         workflow.enqueue(self.task("waiting"))
-        for now in (0, 2, 7, 17):
+        # Wait while the direct owner is inside its verification window, then fail as locked.
+        for now in (t0, t0 + 61):
             self.assertTrue(workflow.run_once())
-        self.assertEqual(workflow.get("waiting").outcome["status"], "FAILED")
+        self.assertEqual(workflow.get("waiting").outcome["code"], "LISTING_LOCKED")
         self.http.get_item.return_value = quote("42.99")
         self.assertEqual(self.query(request_id="r")["data"]["execution_status"], "CONFIRMED")
         self.assertEqual(self.update(request_id="fresh", approval_id="fresh")["code"], "PRICE_ALREADY_AT_TARGET")
