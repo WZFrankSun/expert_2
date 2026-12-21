@@ -21,6 +21,8 @@ uv run --offline --no-sync python -B -m unittest discover -s mcp_server/tests -v
 
 测试使用模拟刊登响应、临时 SQLite 和本机模拟 HTTP 接收端。根目录的 `test_*.py` 是真实接口示例，请勿用它们代替离线测试。
 
+`uv run` 默认会在运行前检查依赖并同步到 `uv.lock`，可能联网下载。`--no-sync` 跳过这一步，直接使用已经装好的 `.venv`；`--offline` 禁止联网。两者只影响依赖安装，与业务数据无关。首次使用、更新依赖或升级 Python 后，先执行 `uv sync --locked`，之后日常运行和测试都可以带 `--no-sync`。不带 `--no-sync` 也能运行，只是每次多一次检查，依赖缺失时会尝试联网安装。
+
 ## 2. 代码与文档入口
 
 | 位置 | 维护范围 |
@@ -188,6 +190,22 @@ EXCEPTION_RETRY_CODES=
 ## 8. 本地异步任务管理
 
 在服务机器上使用与工作流相同的配置和 SQLite 文件。管理命令不会启动后台调度、执行启动恢复或提交改价。查询需要读权限，补发还需要写权限和启用回传。限制本机账号和数据库文件权限，`--operator` 用于审计，不提供身份认证。证据只填非敏感工单编号。
+
+命令一览如下。每个命令的适用场景、前置条件、输出和退出码见 `docs/运维命令使用手册.md`。服务进程用 `python -m mcp_server` 启动，在其终端按 `Ctrl+C` 停止，这组命令不负责启停。
+
+| 命令 | 读/写 | 用途 |
+|---|---|---|
+| `health` | 读 | 后台心跳、人工暂停、故障域和通知积压 |
+| `kafka-status` | 读 | 最近一次 Kafka 健康快照 |
+| `list <unfinished/unknown/failed/isolated/resolved/cancelled>` | 读 | 按类型列出任务，`--older-than` 单位为秒 |
+| `history <请求号>` | 读 | 任务事件流水 |
+| `pause` / `resume` | 写 | 暂停或恢复自动开始新的调价 |
+| `cancel <请求号...>` | 写 | 取消尚未提交的任务 |
+| `recheck <请求号>` | 读（发一次 GET） | 对已提交未确认的任务回读一次价格 |
+| `review <请求号>` | 写（只记事件） | 记录与证据一致的人工核实结论，不解锁商品 |
+| `release <请求号>` | 写 | 人工核实后释放商品占用，原审批不能复用 |
+| `resend <请求号>` | 写 | 补发一次失败的结果回传 |
+| `exception-status/history/failed/resend` | 读/写 | 异常通知查询与补发，需设置 `NOTICE_SOURCE_ID` 或 `KAFKA_SOURCE_ID` |
 
 ```powershell
 uv run --no-sync python -m mcp_server.admin health

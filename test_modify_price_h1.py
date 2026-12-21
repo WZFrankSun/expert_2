@@ -9,12 +9,12 @@ import config as cfg
 from sp_atomic_client import AtomicClient
 
 # ---- 示例参数 ----
-SHOP_CODE = cfg.SHOPS["H1-A1"]
-SKU = 'W-MB6151WS-1E'
-PRODUCT_TYPE = 'MAKEUP_VANITY'
+SHOP_CODE = cfg.SHOPS["H2-A1"]
+SKU = '0008XK-3'
+# PRODUCT_TYPE = 'MAKEUP_VANITY'
 MARKETPLACE_ID = cfg.MARKETPLACES['DE']
 
-NEW_PRICE = 169.99
+NEW_PRICE = 399.99
 # 执行深度: 1=仅读价 2=提交改价 3=回查确认
 TO_STEP = 1
 # 回查次数与间隔(秒)
