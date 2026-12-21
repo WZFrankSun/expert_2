@@ -4,6 +4,7 @@ import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
+from datetime import UTC, datetime
 from math import isfinite
 from time import time
 
@@ -84,7 +85,7 @@ class TaskAdmin:
         results = []
         with closing(self.store.connect()) as db:
             rows = db.execute("""
-                SELECT t.*, e.status AS execution, e.shop, e.marketplace, e.seller_sku,
+                SELECT t.*, e.status AS execution, e.occupied AS occupied, e.shop, e.marketplace, e.seller_sku,
                     coalesce(start.event_at, (SELECT unixepoch(min(event_at)) FROM execution_events x
                         WHERE x.client_id=t.client_id AND x.request_id=t.request_id)) AS created,
                     final.event_at AS finished,
@@ -120,7 +121,9 @@ class TaskAdmin:
                     reported = None
                 if not self._allowed(shop, market) and not (kind == "isolated" and shop is None):
                     continue
-                resolved = reported == "UNKNOWN" and row["execution"] in {"CONFIRMED", "REJECTED"}
+                # A manual release (occupied cleared on an unverified status) also settles the review.
+                released = row["execution"] in {"SUBMITTED", "UNKNOWN"} and row["occupied"] == 0
+                resolved = reported == "UNKNOWN" and (row["execution"] in {"CONFIRMED", "REJECTED"} or released)
                 pending = reported == "UNKNOWN" and not resolved
                 if not {
                     "unknown": pending or (not reported and row["execution"] == "UNKNOWN"),
@@ -224,3 +227,33 @@ class TaskAdmin:
             if decision != supported:
                 raise ValueError("Review conflicts with verified evidence")
             self.store.event(db, self.client, request_id, self.clock(), "REVIEW", decision, evidence, actor)
+
+    def release(self, request_id: str, actor: str, evidence: str) -> None:
+        """Release the listing of an unresolved submission after a documented manual check.
+
+        The execution keeps its unverified status and the approval stays consumed, so the
+        original approval can never authorize another submission.
+        """
+        actor, evidence = _reference(actor), _reference(evidence)
+        if not self.access.can_write:
+            raise PermissionError("Write permission required")
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            state = self._task(db, request_id)
+            if (state.outcome or {}).get("status") != "UNKNOWN":
+                raise ValueError("Release requires an UNKNOWN outcome")
+            owner = self.client, request_id
+            changed = db.execute("""
+                UPDATE executions SET occupied=0, updated_at=?
+                WHERE client_id=? AND request_id=? AND fingerprint=? AND occupied=1 AND retry_precheck=0
+                  AND status IN ('SUBMITTED','UNKNOWN')
+            """, (datetime.now(UTC).isoformat(), *owner, state.task.normalized()[2])).rowcount
+            if changed != 1:
+                raise ValueError("No unresolved listing to release")
+            ledger = db.execute("""
+                UPDATE approval_executions SET pending=0, consumption='CONSUMED', updated_at=?
+                WHERE client_id=? AND request_id=? AND pending=1 AND stage IN ('SENT','UNKNOWN')
+            """, (datetime.now(UTC).isoformat(), *owner)).rowcount
+            if ledger != 1:
+                raise RuntimeError("Approval history does not match the unresolved submission")
+            self.store.event(db, self.client, request_id, self.clock(), "RELEASE", "RELEASED", evidence, actor)

@@ -213,6 +213,38 @@ class ExecutionStore:
             self._audit(db, client_id, request_id, "PRECHECK", payload, when)
             return Claim("claimed", _record(self._find(db, client_id, request_id)))
 
+    def listing_hold(self, target: Target, now: float, window: float) -> str | None:
+        """Classify the current holder of a listing for a queued waiter.
+
+        ACTIVE: an automatic step still drives the holder to a final status, so wait.
+        LOCKED: only a manual action can release it, so the waiter must not wait forever.
+        None: the listing was released in the meantime.
+        """
+        with closing(self._connect()) as db:
+            tasks = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pricing_tasks'").fetchone()
+            rows = db.execute("""
+                SELECT client_id, request_id, status, occupied, submission_t0 FROM executions
+                WHERE shop_code=? AND seller_sku=? AND marketplace_id=? AND (occupied=1 OR retry_precheck=1)
+            """, (target.shop_code, target.seller_sku, target.marketplace_id)).fetchall()
+            hold = None
+            for row in rows:
+                owner = row["client_id"], row["request_id"]
+                task = db.execute(
+                    "SELECT outcome FROM pricing_tasks WHERE client_id=? AND request_id=?", owner,
+                ).fetchone() if tasks else None
+                if task is not None:
+                    active = task["outcome"] == "null"  # The workflow still owns the holder.
+                else:
+                    # A direct MCP holder has no background driver beyond its in-flight call
+                    # and the caller's verification window.
+                    t0 = row["submission_t0"]
+                    active = (row["status"] == "SUBMITTING" or (row["status"] == "PRECHECK" and row["occupied"])
+                              or (row["status"] in {"SUBMITTED", "UNKNOWN"} and t0 is not None and now < t0 + window))
+                if not active:
+                    return "LOCKED"
+                hold = "ACTIVE"
+            return hold
+
     @staticmethod
     def cancellation_status(db: sqlite3.Connection, client_id: str, task: PricingTask) -> str:
         """Accept only a pristine waiter or a proven precheck under the writer lock."""

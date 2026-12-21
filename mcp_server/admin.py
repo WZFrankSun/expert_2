@@ -59,10 +59,13 @@ def main(argv: list[str] | None = None) -> int:
         ("recheck", "Read the listing once and record verified evidence"),
         ("review", "Record an evidence reference and the verified decision"),
         ("resend", "Queue the saved result of one failed delivery"),
+        ("release", "Release the listing of a manually checked UNKNOWN task"),
     ):
         command = commands.add_parser(action, help=description)
         command.add_argument("request_id")
         command.add_argument("--operator", required=True)
+        if action == "release":
+            command.add_argument("--evidence", required=True, help="Non-sensitive ticket or evidence identifier")
         if action == "review":
             command.add_argument("--decision", choices=("UNKNOWN", "CONFIRMED", "REJECTED"), required=True)
             command.add_argument("--evidence", required=True, help="Non-sensitive ticket or evidence identifier")
@@ -110,6 +113,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "review":
             admin.review(args.request_id, args.operator, args.decision, args.evidence)
             result = {"request_id": args.request_id, "review": args.decision}
+        elif args.action == "release":
+            admin.release(args.request_id, args.operator, args.evidence)
+            result = {"request_id": args.request_id, "listing": "RELEASED"}
         else:
             admin.resend(args.request_id, args.operator)
             result = {"request_id": args.request_id, "delivery_status": "RESEND_PENDING"}

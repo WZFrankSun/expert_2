@@ -181,9 +181,18 @@ uv run --no-sync python -m mcp_server.admin history REQ-001
 uv run --no-sync python -m mcp_server.admin recheck REQ-001 --operator ops01
 uv run --no-sync python -m mcp_server.admin list resolved
 uv run --no-sync python -m mcp_server.admin review REQ-001 --operator ops01 --decision CONFIRMED --evidence TICKET-123
+uv run --no-sync python -m mcp_server.admin release REQ-001 --operator ops01 --evidence TICKET-123
 ```
 
 `recheck` 只对原执行发起 Listing GET，更新本地执行证据。只有金额与币种匹配，或存在可明确归因于本次提交的报价错误，才结束未决执行并释放占用。原始回传保留在 `original_status`，最新结论见 `execution_status`。`review` 记录与证据相符的 CONFIRMED、REJECTED 或 UNKNOWN，无法强制解锁。尚未约定更正协议，不自动向平台更正历史结论。
+
+`release` 用于人工核实后仍无法自动确认的任务。它只接受回传结论为 UNKNOWN、执行仍为 SUBMITTED 或 UNKNOWN 并占用商品的任务，必须提供操作人和工单号，需要写权限。执行后释放该商品，后续调价可以继续提交。执行状态保持不变，原审批记为已消耗、不能复用，事件里记录 `RELEASE`，任务出现在 `list resolved` 中。
+
+### 同一商品排队与限流上限
+
+- 同一店铺、SKU、站点已有调价在途时，后到的队列任务每 2 秒重新检查一次，不消耗提交重试次数。前一条确认或拒绝后，后一条正常提交。
+- 前一条已以 UNKNOWN 转人工，或者 MCP 直接调用的提交超过回查窗口仍未确认时，排队任务以 `FAILED`、`LISTING_LOCKED` 结束并回传。重放同一请求号只返回这一结论，不会提交。人工 `release` 后由平台重新下发。MCP 直接调用遇到在途调价时仍立即返回 `LISTING_BUSY`。
+- 服务端的 `Retry-After` 在刊登 GET 和 POST 上最多采纳 60 秒，在结果回传和异常通知上最多 300 秒，超出部分截断并记录告警。MCP 和运维命令等待共享请求额度最多 10 秒，超时返回可重试的 `UPSTREAM_RATE_LIMITED`。正式改价没有拿到 POST 额度时保留可重试的预查，不写入 SUBMITTING。
 
 ### 补发失败回传
 

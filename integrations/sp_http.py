@@ -15,6 +15,10 @@ from .retry_after import retry_after
 from pricing.contract import Target, normalize_issues
 
 
+# Longest wait a listing-service Retry-After may impose on GET or POST (seconds).
+RETRY_AFTER_CAP = 60.0
+
+
 @lru_cache(maxsize=1)
 def _verification_tls():
     return httpx.create_ssl_context()
@@ -155,7 +159,7 @@ class SpHttpClient:
         if status == 429:
             detected = time()
             raise UpstreamError("Rate limited", http_status=status, detected_at=detected,
-                                retry_at=retry_after(response.headers.get("Retry-After"), detected))
+                                retry_at=retry_after(response.headers.get("Retry-After"), detected, cap=RETRY_AFTER_CAP))
         try:
             body = response.json(parse_float=Decimal)
         except (ValueError, DecimalException, RecursionError):

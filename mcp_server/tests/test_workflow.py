@@ -740,9 +740,11 @@ class WorkflowTests(WorkflowCase):
         other = replace(self.task, request_id="other")
         self.pricing.update_price(self.access, **asdict(other), dry_run=False)
         self.workflow.enqueue(self.task)
-        for delay in (0, 2, 5, 10):
-            state = self.run_step(delay)
-        self.assertEqual(state.outcome["status"], "FAILED")
+        # The direct MCP owner is waited for inside its verification window, then reported as locked.
+        self.assertIsNone(self.run_step().outcome)
+        state = self.run_step(self.policy.verification_timeout + 1)
+        self.assertEqual((state.outcome["status"], state.outcome["code"]), ("FAILED", "LISTING_LOCKED"))
+        self.assertEqual(state.submission_attempts, 0)
         self.assertEqual(self.pricing.store.get(self.access.client_id, "other").status, "SUBMITTED")
         replay = self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
         self.assertEqual(replay["data"]["execution_status"], "FAILED")
