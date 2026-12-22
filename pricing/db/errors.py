@@ -25,6 +25,24 @@ class CommitUncertain(RuntimeError):
     """COMMIT 发出后没有得到明确结果，事务可能已提交也可能未提交；连接已丢弃，必须用新连接回读确认。"""
 
 
+def _db_errors():
+    import pymysql
+    return (pymysql.MySQLError, PoolTimeout, PoolClosed, DatabaseUnavailable, CommitUncertain)
+
+
+def _operational_errors():
+    import pymysql
+    return (pymysql.err.OperationalError, pymysql.err.InterfaceError,
+            PoolTimeout, PoolClosed, DatabaseUnavailable, CommitUncertain)
+
+
+# 可恢复的运行故障（连接、锁、超时、池资源、提交不确定）：等待并探测即可，不代表数据损坏。
+# 其余 MySQLError（数据/完整性/编程错误）对应原 sqlite3.DatabaseError 的非 Operational 分支，工作流应停止并转人工。
+OPERATIONAL_ERRORS = _operational_errors()
+
+# 数据库不可用类异常的统一捕获元组（替代原 sqlite3.Error）；不含业务 RuntimeError。
+DB_ERRORS = _db_errors()
+
 _CONNECTION_CODES = {2002, 2003, 2006, 2013, 2055, 1053, 1927, 4031}
 
 

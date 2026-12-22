@@ -140,34 +140,62 @@ class Pool:
             self._drop(conn)
 
 
+class AdvisoryLockTimeout(RuntimeError):
+    """获取事务级命名锁超时。"""
+
+
 @contextmanager
-def transaction(pool: Pool, timeout=None):
+def transaction(pool: Pool, timeout=None, *, advisory=None):
     """显式事务：BEGIN，正常退出 COMMIT，异常 ROLLBACK。
 
     COMMIT 失败抛 CommitUncertain（连接丢弃，调用方必须用新连接回读确认）；
     ROLLBACK 失败则丢弃连接。不做任何自动重试。
+    advisory 给出名称时，BEGIN 后持有同名 GET_LOCK（用于串行化同一请求编号的跨入口写入），
+    提交或回滚完成后才释放；释放失败则丢弃连接，保证带锁连接不会回到池中。
     """
     conn = pool.acquire(timeout)
     try:
         conn.raw.begin()
         conn.in_transaction = True
+        if advisory is not None:
+            with conn.raw.cursor() as cur:
+                cur.execute("SELECT GET_LOCK(%s, 10)", (advisory,))
+                if cur.fetchone()[0] != 1:
+                    raise AdvisoryLockTimeout(f"无法获得命名锁 {advisory}")
     except BaseException:
         pool.discard(conn)
         raise
+
+    def finish():
+        """事务结束后释放命名锁并归还连接；任何一步失败都丢弃连接。"""
+        conn.in_transaction = False
+        try:
+            if advisory is not None:
+                with conn.raw.cursor() as cur:
+                    cur.execute("SELECT RELEASE_LOCK(%s)", (advisory,))
+                conn.raw.commit()
+            pool.release(conn)
+        except Exception:  # noqa: BLE001
+            pool.discard(conn)
+
     try:
         yield conn
     except BaseException:
         try:
             conn.raw.rollback()
-            conn.in_transaction = False
-            pool.release(conn)
         except Exception:  # noqa: BLE001
             pool.discard(conn)
+        else:
+            finish()
         raise
     try:
         conn.raw.commit()
     except BaseException as exc:
         pool.discard(conn)
         raise CommitUncertain("COMMIT 结果不确定，需用新连接回读确认") from exc
-    conn.in_transaction = False
-    pool.release(conn)
+    finish()
+
+
+def make_pool(params: ConnectParams, size: int, **kw) -> Pool:
+    """按连接参数创建业务连接池（实例锁使用独立连接，不从这里取）。"""
+    return Pool(lambda: open_connection(params), size, **kw)
