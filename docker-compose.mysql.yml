@@ -1,0 +1,21 @@
+# 仅用于本地开发与集成测试的 MySQL 8.0.26，不用于生产。
+# 启动前须提供两个变量，可写在项目根目录的 .env.mysql（已被 .gitignore 忽略，不要提交）：
+#   PRICING_TEST_MYSQL_ROOT_PASSWORD  容器 root 密码，只用于容器初始化
+#   PRICING_TEST_MYSQL_PASSWORD       受限测试账号 pricing_test 的密码
+# 启动命令：docker compose --env-file .env.mysql -f docker-compose.mysql.yml up -d
+services:
+  mysql-test:
+    image: mysql:8.0.26
+    container_name: pricing-mysql-test
+    restart: "no"
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_bin", "--log-bin-trust-function-creators=1"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${PRICING_TEST_MYSQL_ROOT_PASSWORD:?请先设置 PRICING_TEST_MYSQL_ROOT_PASSWORD}
+      PRICING_TEST_MYSQL_PASSWORD: ${PRICING_TEST_MYSQL_PASSWORD:?请先设置 PRICING_TEST_MYSQL_PASSWORD}
+    ports:
+      - "127.0.0.1:3307:3306"
+    volumes:
+      - pricing-mysql-test-data:/var/lib/mysql
+      - ./docker/mysql-init:/docker-entrypoint-initdb.d:ro
+volumes:
+  pricing-mysql-test-data:
