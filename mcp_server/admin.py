@@ -3,31 +3,35 @@
 import argparse
 import json
 import os
-import sqlite3
 import sys
 from pathlib import Path
 from time import time
 
 from integrations.sp_http import SpHttpClient
 from pricing.control_store import ControlStore
+from pricing.db.errors import DB_ERRORS
+from pricing.db.pool import make_pool
 from pricing.notice_admin import NoticeAdmin
 from pricing.notice_store import NoticeStore
 from pricing.operations import TaskAdmin
 from pricing.service import PricingService
 from pricing.store import ExecutionStore
 
-from .settings import load_settings
+from .settings import load_mysql, load_settings
+
+
+def _pool():
+    """本地运维命令使用的小连接池；连接参数只来自环境变量。"""
+    params, _ = load_mysql(os.environ)
+    return make_pool(params, 2)
 
 
 NOTICE_ACTIONS = ("exception-status", "exception-history", "exception-failed", "exception-resend")
 
 
 def _notice_command(args: argparse.Namespace) -> dict | list:
-    path = Path(os.environ.get("MCP_DB_PATH", ".mcp_data/pricing.sqlite3").strip())
-    if not path.is_file():
-        raise ValueError("Check MCP_DB_PATH: existing database required")
     source = os.environ.get("NOTICE_SOURCE_ID", os.environ.get("KAFKA_SOURCE_ID", "")).strip()
-    admin = NoticeAdmin(NoticeStore(path), source)
+    admin = NoticeAdmin(NoticeStore(_pool()), source)
     if args.action == "exception-failed":
         return admin.failed()
     if args.action == "exception-status":
@@ -83,21 +87,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "kafka-status":
             from mq.health import read_snapshot
 
-            path = os.environ.get("MCP_DB_PATH", ".mcp_data/pricing.sqlite3").strip()
-            snapshot = read_snapshot(path, time())
+            snapshot = read_snapshot(_pool(), time())
             print(json.dumps(snapshot, indent=2))
             return int(snapshot["state"] == "UNAVAILABLE")
         settings = load_settings(os.environ)
-        if not settings.db_path.is_file():
-            raise ValueError("Check MCP_DB_PATH: existing database required")
+        pool = make_pool(settings.mysql, 2)
         if args.action in {"pause", "resume"}:
             if not settings.access.can_write:
                 raise PermissionError("Write permission required")
             paused = args.action == "pause"
-            epoch = ControlStore(settings.db_path).set_paused(paused, args.operator)
+            epoch = ControlStore(pool).set_paused(paused, args.operator)
             print(json.dumps({"manual_paused": paused, "pause_epoch": epoch}))
             return 0
-        service = PricingService(SpHttpClient(settings.sp_base_url, settings.sp_api_key), ExecutionStore(settings.db_path))
+        service = PricingService(SpHttpClient(settings.sp_base_url, settings.sp_api_key), ExecutionStore(pool, settings.local_dir))
         admin = TaskAdmin(service, settings.access, can_resend=settings.callback_url is not None,
                           notice_source=settings.notice_source_id)
         if args.action == "health":
@@ -122,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, PermissionError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    except (sqlite3.Error, TypeError, KeyError, RuntimeError) as exc:
+    except (*DB_ERRORS, TypeError, KeyError, RuntimeError) as exc:
         print(f"Operation failed ({type(exc).__name__})", file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))

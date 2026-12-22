@@ -1,5 +1,4 @@
 import re
-import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -14,6 +13,7 @@ from .contract import (
 from .control_store import SubmissionGuard
 from .rate_limit import RateLimits
 from .faults import classify
+from .db.errors import DB_ERRORS, OPERATIONAL_ERRORS
 from .verification import verification_guard
 from .listing import ListingSnapshot, listing_data, read_listing
 from .store import ExecutionRecord, ExecutionStore, SubmissionReceipt
@@ -338,7 +338,9 @@ class PricingService:
             self._pending_receipts[access.client_id, request_id] = receipt
         try:
             self.flush_receipt(access.client_id, request_id)
-        except sqlite3.OperationalError:
+        except DB_ERRORS as exc:
+            if not isinstance(exc, OPERATIONAL_ERRORS):
+                raise
             self.flush_receipt(access.client_id, request_id)
         return self._receipt(access.client_id, request_id)
 

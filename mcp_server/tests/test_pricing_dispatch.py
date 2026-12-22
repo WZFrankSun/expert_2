@@ -94,7 +94,7 @@ class DispatchTests(WorkflowCase):
         self.start(concurrency=1)
         self.workflow.enqueue(replace(self.task, expected_current_price="49.99"))
         self.step()
-        controls = ControlStore(self.path)
+        controls = ControlStore(self.pool)
         controls.set_paused(True, "ops")
         controls.set_paused(False, "ops")
         self.upstream.get_item.return_value = quote("46.00")

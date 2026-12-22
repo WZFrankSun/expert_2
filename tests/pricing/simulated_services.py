@@ -1,15 +1,22 @@
 """Isolated simulated listing service and result receiver for load tests. No network, no real prices."""
 
 import logging
+import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
 
+_ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(_ROOT), str(_ROOT / "tests" / "support")]
+
 import anyio
 import requests
 
+from db import migrate
 from integrations.result_http import ResultHttpClient
+from mysql_env import create_test_database, drop_test_database, load_config
+from pricing.db.pool import ConnectParams, make_pool
 from pricing.service import ClientAccess, PricingService
 from pricing.store import ExecutionStore
 from pricing.workflow import PricingWorkflow, WorkflowPolicy
@@ -119,8 +126,13 @@ def run_batch(count: int, concurrency: int, *, mcp: int = 0, timeout: float | No
     errors = _ErrorCounter()
     logging.getLogger().addHandler(errors)
     timeout = timeout if timeout is not None else 300 + count * 2.0
+    # 每批使用一个独立的随机测试库（受测试账号权限和库名前缀保护），结束后删除；绝不连接业务库。
+    config, database = load_config(), create_test_database()
+    migrate.apply(database.connect)
+    pool = make_pool(ConnectParams(config.host, config.port, config.user, config.password, database.name),
+                     max(20, concurrency * 3))
     with tempfile.TemporaryDirectory() as directory:
-        store = ExecutionStore(Path(directory) / "load.sqlite3")
+        store = ExecutionStore(pool, Path(directory))
         service = PricingService(listing, store)
         access = ClientAccess("load-test", True, True, frozenset({SHOP}), frozenset({MARKET}))
         client = ResultHttpClient("http://receiver.invalid/results", session=receiver)
@@ -151,13 +163,14 @@ def run_batch(count: int, concurrency: int, *, mcp: int = 0, timeout: float | No
             mcp_results.append(result["data"].get("execution_status"))
 
         try:
-            with store.serving():
-                store.recover_on_start()
-                started = time.monotonic()
-                anyio.run(main)
-                states = {task.request_id: workflow.get(task.request_id) for task in tasks}
+            store.recover_on_start()
+            started = time.monotonic()
+            anyio.run(main)
+            states = {task.request_id: workflow.get(task.request_id) for task in tasks}
         finally:
             logging.getLogger().removeHandler(errors)
+            pool.close()
+            drop_test_database(database)
     return build_report(count, concurrency, started, tasks, states, listing, receiver, mcp_results, errors.count)
 
 

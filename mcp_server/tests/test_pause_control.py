@@ -2,7 +2,7 @@
 
 import json
 import os
-import sqlite3
+import pymysql
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -12,18 +12,19 @@ from threading import Event
 
 from pricing.control_store import ControlStore
 from pricing.operations import TaskAdmin
+from pricing.db.tx import tx
 from test_workflow import WorkflowCase, quote
 
 
 class PauseTests(WorkflowCase):
     def setUp(self):
         super().setUp()
-        self.controls = ControlStore(self.path)
+        self.controls = ControlStore(self.pool)
         self.task = replace(self.task, expected_current_price="49.99")
 
     def cli(self, action):
         env = {**os.environ, "MCP_ENABLED": "false", "WORKFLOW_ENABLED": "true",
-               "MCP_DB_PATH": str(self.path), "MCP_CLIENT_ID": self.access.client_id,
+               **self.db_env(), "MCP_CLIENT_ID": self.access.client_id,
                "SP_BASE_URL": "http://example.invalid", "SP_API_KEY": "test-key",
                "MCP_READ_ENABLED": "true", "MCP_WRITE_ENABLED": "true",
                "MCP_ALLOWED_SHOPS": "H4-A1", "MCP_ALLOWED_MARKETPLACES": "FR",
@@ -66,7 +67,7 @@ class PauseTests(WorkflowCase):
         self.workflow.enqueue(self.task)
         self.now += 3601
         self.restart()
-        self.assertEqual(ControlStore(self.path).current(), (True, 1))
+        self.assertEqual(ControlStore(self.pool).current(), (True, 1))
         self.assertFalse(self.workflow.run_once())
         self.upstream.get_item.assert_not_called()
         self.controls.set_paused(False, "ops")
@@ -101,8 +102,8 @@ class PauseTests(WorkflowCase):
         admin = TaskAdmin(self.pricing, self.access)
         self.workflow.enqueue(self.task)
         for manual_first in (True, False):
-            with closing(sqlite3.connect(self.path)) as db, db:
-                db.execute("UPDATE pricing_tasks SET paused_at=?", (self.now,))
+            with tx(self.pool) as db:
+                db.execute("UPDATE pricing_tasks SET paused_at=%s", (self.now,))
             self.controls.set_paused(True, "ops")
             self.assertTrue(admin.health()["manual_paused"])
             self.assertTrue(admin.health()["system_paused"])
@@ -110,7 +111,7 @@ class PauseTests(WorkflowCase):
                 self.controls.set_paused(False, "ops")
                 self.assertTrue(admin.health()["system_paused"])
             else:
-                with closing(sqlite3.connect(self.path)) as db, db:
+                with tx(self.pool) as db:
                     db.execute("UPDATE pricing_tasks SET paused_at=NULL")
                 self.assertTrue(admin.health()["manual_paused"])
             self.assertFalse(self.workflow.run_once())
@@ -125,8 +126,8 @@ class PauseTests(WorkflowCase):
         self.assertEqual(self.controls.set_paused(True, "one"), 1)
         self.assertEqual(self.controls.set_paused(True, "two"), 1)
         self.assertEqual(self.controls.set_paused(False, "three"), 2)
-        with closing(sqlite3.connect(self.path)) as db:
-            rows = db.execute("SELECT actor, epoch, event_at FROM workflow_controls ORDER BY id").fetchall()
+        with tx(self.pool) as db:
+            rows = db.execute("SELECT actor, epoch, event_at FROM workflow_control_events ORDER BY id").fetchall()
         self.assertEqual([(actor, epoch) for actor, epoch, _ in rows], [("one", 1), ("two", 1), ("three", 2)])
         self.assertTrue(all(at > 0 for _, _, at in rows))
 
@@ -153,8 +154,8 @@ class PauseTests(WorkflowCase):
 
     def test_system_pause_during_precheck(self):
         def pause(*args):
-            with closing(sqlite3.connect(self.path)) as db, db:
-                db.execute("UPDATE pricing_tasks SET paused_at=?", (self.now,))
+            with tx(self.pool) as db:
+                db.execute("UPDATE pricing_tasks SET paused_at=%s", (self.now,))
             return quote("49.99")
 
         self.workflow.enqueue(self.task)
@@ -162,7 +163,7 @@ class PauseTests(WorkflowCase):
         self.run_step()
         self.upstream.modify_price.assert_not_called()
         self.assertFalse(self.workflow.run_once())
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with tx(self.pool) as db:
             db.execute("UPDATE pricing_tasks SET paused_at=NULL")
         self.upstream.get_item.side_effect = None
         self.run_step()

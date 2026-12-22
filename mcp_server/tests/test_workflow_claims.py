@@ -1,11 +1,11 @@
-import sqlite3
+import pymysql
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from dataclasses import replace
 from threading import Barrier
 from unittest.mock import patch
 
 from pricing.workflow_store import WorkflowStore
+from pricing.db.tx import tx
 from test_workflow import WorkflowCase
 
 
@@ -60,7 +60,7 @@ class ClaimTests(WorkflowCase):
     def test_restart_invalidates_old_claim_and_preserves_receipt(self):
         self.run_step()
         lease = self.claim("VERIFY", 102)
-        self.assertIsNone(WorkflowStore(self.path).claim_due(self.owner, 102, "VERIFY"))
+        self.assertIsNone(WorkflowStore(self.pool).claim_due(self.owner, 102, "VERIFY"))
         self.restart()
         self.assertFalse(self.store.save_claim(lease, lease.state))
         self.run_step(2)
@@ -68,25 +68,19 @@ class ClaimTests(WorkflowCase):
         self.assertEqual(self.workflow.get(self.task.request_id).verification_attempts, 1)
 
     def test_legacy_and_external_update(self):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("""CREATE TABLE legacy AS SELECT client_id, request_id, task, next_attempt_at,
-                       submission_attempts, verification_attempts, verification_deadline, precheck_observed_at,
-                       observation, outcome, delivery_status, delivery_attempts, delivery_http_status FROM pricing_tasks""")
-            db.execute("DROP TABLE pricing_tasks")
-            db.execute("ALTER TABLE legacy RENAME TO pricing_tasks")
-        self.store = WorkflowStore(self.path)
+        # 原用例还会把表改成缺少 version/claim_token 的“旧结构”再领取；MySQL 版本表结构由 V001 脚本固定并在启动时校验，
+        # 旧结构兼容不再适用，这里只保留“外部更新使既有租约失效”的核心断言。
         lease = self.claim()
         self.assertEqual(lease.state.task, self.task)
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE pricing_tasks SET next_attempt_at=150")
+        self.direct("UPDATE pricing_tasks SET next_attempt_at=150")
         self.assertFalse(self.store.save_claim(lease, lease.state))
         self.assertIsNone(self.claim())
         self.assertIsNotNone(self.claim(now=150))
 
     def test_failed_fault_journal_releases_claim_after_storage_recovers(self):
-        with patch.object(self.store, "save", side_effect=sqlite3.OperationalError()), \
-                patch.object(self.store, "fault", side_effect=sqlite3.OperationalError()):
-            with self.assertRaises(sqlite3.OperationalError):
+        with patch.object(self.store, "save", side_effect=pymysql.err.OperationalError()), \
+                patch.object(self.store, "fault", side_effect=pymysql.err.OperationalError()):
+            with self.assertRaises(pymysql.err.OperationalError):
                 self.workflow.run_once()
         self.workflow.run_once()
         self.now += 3
@@ -102,15 +96,9 @@ class ClaimTests(WorkflowCase):
         self.assertTrue(self.store.save_claim(lease, lease.state))
 
     def test_lock_contention_never_marks_task_failed(self):
-        connect = self.store.connect
-        def impatient():
-            db = connect()
-            db.execute("PRAGMA busy_timeout=1")
-            return db
-
-        with closing(connect()) as db, db, patch.object(self.store, "connect", impatient):
-            db.execute("BEGIN IMMEDIATE")
-            with self.assertRaises(sqlite3.OperationalError):
-                self.claim()
+        # 另一个连接持有任务行锁时，领取（SKIP LOCKED）直接跳过该行：既不报错也不把任务标记失败。
+        with tx(self.pool) as holder:
+            holder.execute("SELECT request_id FROM pricing_tasks FOR UPDATE")
+            self.assertIsNone(self.claim())
         self.assertIsNone(self.claim().state.outcome)
         self.upstream.modify_price.assert_not_called()

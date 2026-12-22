@@ -1,24 +1,22 @@
 import json
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
 from starlette.testclient import TestClient
 
+from dbcase import MySQLTestCase
 from integrations.result_http import ResultHttpClient
 from integrations.sp_http import SpHttpClient
 from mcp_server.server import build_app
 from mcp_server.settings import load_settings
 from pricing.service import PricingService
-from pricing.store import ExecutionStore
 from pricing.workflow import PricingWorkflow, WorkflowPolicy
 from pricing.workflow_store import PricingTask
 from test_update import quote
 
 
-class WorkflowHttpTest(unittest.TestCase):
+class WorkflowHttpTest(MySQLTestCase):
     use_env = False
 
     def test_environment_starts_worker_on_persisted_task(self):
@@ -89,20 +87,19 @@ class WorkflowHttpTest(unittest.TestCase):
         self.addCleanup(receiver_thread.join, 3)
         self.addCleanup(server.shutdown)
         base_url = f"http://127.0.0.1:{server.server_port}"
-        path = Path(self.enterContext(TemporaryDirectory())) / "simulated.sqlite3"
         env = {
             "SP_BASE_URL": base_url,
             "SP_API_KEY": "mock-catalog-key",
             "MCP_CLIENT_ID": "simulated-platform",
             "MCP_CLIENT_TOKEN": "mock-mcp-token",
-            "MCP_DB_PATH": str(path),
+            **self.db_env(),
             "MCP_ALLOWED_SHOPS": "H4-A1",
             "MCP_ALLOWED_MARKETPLACES": "FR",
             "MCP_READ_ENABLED": "true",
             "MCP_WRITE_ENABLED": "true",
         }
         settings = load_settings(env)
-        pricing = PricingService(SpHttpClient(settings.sp_base_url, settings.sp_api_key), ExecutionStore(path))
+        pricing = PricingService(SpHttpClient(settings.sp_base_url, settings.sp_api_key), self.execution_store())
         result_client = ResultHttpClient(f"{base_url}/pricing-results", token="mock-callback-token")
         workflow = PricingWorkflow(pricing, settings.access, result_client, policy=WorkflowPolicy(
             verification_delays=(0.01,), verification_attempts=2, verification_timeout=5.0,

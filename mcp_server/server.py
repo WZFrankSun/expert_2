@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from hmac import compare_digest
@@ -17,6 +18,8 @@ from starlette.types import Receive, Scope, Send
 from integrations.exception_http import ExceptionHttpClient, json_acknowledgement
 from integrations.result_http import ResultHttpClient
 from integrations.sp_http import SpHttpClient
+from pricing.db.instance_lock import InstanceLock, LockNotAcquired
+from pricing.db.pool import make_pool
 from pricing.notice_delivery import NoticeWorker
 from pricing.notice_store import NoticeStore
 from pricing.notices import NoticeEvent, NoticeIngress
@@ -56,7 +59,7 @@ def _notice_spools(settings: Settings, service: PricingService) -> list[tuple[ob
 
 def _reconcile_notices(settings: Settings, service: PricingService) -> int:
     """Run once by the lock owner before any worker starts. A failure never blocks startup."""
-    store = NoticeStore(service.store.path)
+    store = NoticeStore(service.store.pool)
     count = 0
     for root, volume in _notice_spools(settings, service):
         try:
@@ -91,10 +94,12 @@ def build_app(
         if service is not None and service is not workflow.service:
             raise ValueError("The MCP tools and workflow must share the same PricingService")
         service = workflow.service
+    owned_pool = None
     if service is None:
+        owned_pool = make_pool(settings.mysql, settings.mysql_pool_size)
         service = PricingService(
             SpHttpClient(settings.sp_base_url, settings.sp_api_key),
-            ExecutionStore(settings.db_path),
+            ExecutionStore(owned_pool, settings.local_dir),
         )
     if workflow is None and settings.workflow_policy is None:
         service.limits = RateLimits(settings.sp_get_rps, settings.sp_post_rps)
@@ -115,7 +120,7 @@ def build_app(
     elif kafka_runtime is not None:
         raise ValueError("Kafka runtime requires KAFKA_ENABLED")
     # The only exception sender in the process. P1 system and P3 message notices share it.
-    notice_store = NoticeStore(service.store.path)
+    notice_store = NoticeStore(service.store.pool)
     notice_worker = None
     if settings.exception_callback_url is not None:
         if workflow is None:
@@ -153,11 +158,28 @@ def build_app(
 
     @asynccontextmanager
     async def lifespan(_: Starlette):
-        with service.store.serving():
+        loop = asyncio.get_running_loop()
+        scope_holder = []
+
+        def on_lost():
+            # 失去单活实例锁：先关闭业务连接池（之后任何持久化都会失败，不会再发起新的改价），再停止后台工作者。
+            _LOG.critical("Instance lock lost; stopping pricing workers and closing the database pool")
+            service.store.pool.close()
+            for scope in scope_holder:
+                loop.call_soon_threadsafe(scope.cancel)
+
+        instance = InstanceLock(settings.mysql, "serving", on_lost=on_lost)
+        try:
+            await run_in_threadpool(instance.acquire)
+        except LockNotAcquired:
+            _LOG.critical("Another pricing service instance holds the database lock; refusing to start")
+            raise
+        try:
             service.store.recover_on_start()
             if workflow is not None:
                 await run_in_threadpool(_reconcile_notices, settings, service)
             async with sessions.run(), create_task_group() as workers:
+                scope_holder.append(workers.cancel_scope)
                 if workflow is not None:
                     workers.start_soon(workflow.run)
                 if notice_worker is not None:
@@ -171,6 +193,11 @@ def build_app(
                         if kafka_runtime is not None:
                             await kafka_runtime.drain()
                     workers.cancel_scope.cancel()
+        finally:
+            # 先停工作者再释放锁；正常退出不触发 on_lost。
+            await run_in_threadpool(instance.release)
+            if owned_pool is not None:
+                owned_pool.close()
 
     routes = [Route("/mcp", _McpEndpoint(sessions, settings.client_token))] if settings.mcp_enabled else []
     if kafka_runtime is not None:

@@ -1,16 +1,31 @@
 """Local operations on persisted asynchronous tasks. Never submit a price change."""
 
 import json
-import sqlite3
 from collections.abc import Callable
-from contextlib import closing
 from datetime import UTC, datetime
 from math import isfinite
 from time import time
 
 from .control_store import ControlStore
+from .db.tx import Tx, tx
 from .service import ClientAccess, PricingService
 from .workflow_store import TaskState, WorkflowStore, read_state
+
+
+def _with_created(row):
+    """创建时间：优先入队事件时间；缺失时取执行记录最早事件（ISO 字符串，取整秒，与原 unixepoch 语义一致）。"""
+    created = row["start_at"]
+    if created is None and row["first_execution_event"] is not None:
+        created = int(datetime.fromisoformat(row["first_execution_event"]).timestamp())
+    return _Created(row, created)
+
+
+class _Created(dict):
+    """在行上叠加 created 列，其余列名保持不变。"""
+
+    def __init__(self, row, created):
+        super().__init__(zip(row.keys(), row))
+        self["created"] = created
 
 
 def _reference(value: str) -> str:
@@ -27,7 +42,7 @@ class TaskAdmin:
         if not access.can_read:
             raise PermissionError("Read permission required")
         self.service = service
-        self.store = WorkflowStore(service.store.path)
+        self.store = WorkflowStore(service.store.pool)
         self.access = access
         self.client = access.client_id
         self.can_resend = can_resend
@@ -39,8 +54,8 @@ class TaskAdmin:
             return False
         return shop in self.access.allowed_shops and ("GB" if market == "UK" else market) in self.access.allowed_marketplaces
 
-    def _task(self, db: sqlite3.Connection, request_id: str) -> TaskState:
-        row = self.store.find(db, self.client, request_id)
+    def _task(self, db: Tx, request_id: str, *, lock: bool = False) -> TaskState:
+        row = self.store.find(db, self.client, request_id, lock=lock)
         if row is None:
             raise ValueError("Task not found")
         state = read_state(row)
@@ -49,14 +64,13 @@ class TaskAdmin:
         return state
 
     def health(self) -> dict:
-        with closing(self.store.connect()) as db:
-            db.execute("BEGIN")
+        with tx(self.store.pool) as db:
             paused, epoch = ControlStore.read(db)
-            system = db.execute("SELECT 1 FROM pricing_tasks WHERE client_id=? AND paused_at IS NOT NULL LIMIT 1",
+            system = db.execute("SELECT 1 FROM pricing_tasks WHERE client_id=%s AND paused_at IS NOT NULL LIMIT 1",
                                 (self.client,)).fetchone()
             controls = {"manual_paused": paused, "pause_epoch": epoch, "system_paused": system is not None,
                         **self._notice_health(db)}
-            row = db.execute("SELECT * FROM workflow_health WHERE client_id=?", (self.client,)).fetchone()
+            row = db.execute("SELECT * FROM workflow_health WHERE client_id=%s", (self.client,)).fetchone()
         if row is None:
             return {**controls, "healthy": False, "status": "NO_HEARTBEAT"}
         fresh = 0 <= self.clock() - row["heartbeat_at"] <= 60
@@ -65,15 +79,12 @@ class TaskAdmin:
 
     def _notice_health(self, db) -> dict:
         """Sanitized counts and per-domain protection, read from the database mirror only."""
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        domains, backlog = {}, {}
-        if "fault_facts" in tables:
-            for (body,) in db.execute("SELECT body FROM fault_facts WHERE source=? ORDER BY seq", (self.notice_source,)):
-                fact = json.loads(body)
-                domains[fact["domain"]] = "CLOSED" if fact["state"]["opened_at"] is None else "OPEN"
-        if "exception_notices" in tables:
-            backlog = dict(db.execute("""SELECT status, count(*) FROM exception_notices
-                                         WHERE source_id=? AND status<>'SENT' GROUP BY status""", (self.notice_source,)))
+        domains = {}
+        for (body,) in db.execute("SELECT body FROM fault_facts WHERE source=%s ORDER BY seq", (self.notice_source,)):
+            fact = json.loads(body)
+            domains[fact["domain"]] = "CLOSED" if fact["state"]["opened_at"] is None else "OPEN"
+        backlog = dict(db.execute("""SELECT status, count(*) FROM exception_notices
+                                     WHERE source_id=%s AND status<>'SENT' GROUP BY status""", (self.notice_source,)))
         return {"fault_domains": domains, "notice_backlog": backlog}
 
     def tasks(self, kind: str, *, older_than: float = 0) -> list[dict]:
@@ -83,30 +94,31 @@ class TaskAdmin:
             raise ValueError("Age must be a non-negative number of seconds")
         now = self.clock()
         results = []
-        with closing(self.store.connect()) as db:
+        with tx(self.store.pool) as db:
             rows = db.execute("""
                 SELECT t.*, e.status AS execution, e.occupied AS occupied, e.shop, e.marketplace, e.seller_sku,
-                    coalesce(start.event_at, (SELECT unixepoch(min(event_at)) FROM execution_events x
-                        WHERE x.client_id=t.client_id AND x.request_id=t.request_id)) AS created,
-                    final.event_at AS finished,
-                    last.event_at AS delivered_at, last.detail AS delivery_error,
-                    fault.status AS fault_status, fault.detail AS error_type, fault.event_at AS fault_at,
+                    wstart.event_at AS start_at, (SELECT min(event_at) FROM execution_events x
+                        WHERE x.client_id=t.client_id AND x.request_id=t.request_id) AS first_execution_event,
+                    wfinal.event_at AS finished,
+                    wlast.event_at AS delivered_at, wlast.detail AS delivery_error,
+                    wfault.status AS fault_status, wfault.detail AS error_type, wfault.event_at AS fault_at,
                     (SELECT count(*) FROM workflow_events w WHERE w.client_id=t.client_id
                         AND w.request_id=t.request_id AND w.kind='RESEND') AS resends
                 FROM pricing_tasks t
                 LEFT JOIN executions e USING(client_id, request_id)
-                LEFT JOIN workflow_events start ON start.client_id=t.client_id AND start.request_id=t.request_id
-                    AND start.kind='ENQUEUE'
-                LEFT JOIN workflow_events final ON final.client_id=t.client_id AND final.request_id=t.request_id
-                    AND final.kind='OUTCOME'
-                LEFT JOIN workflow_events last ON last.id=(SELECT max(id) FROM workflow_events w
+                LEFT JOIN workflow_events wstart ON wstart.client_id=t.client_id AND wstart.request_id=t.request_id
+                    AND wstart.kind='ENQUEUE'
+                LEFT JOIN workflow_events wfinal ON wfinal.client_id=t.client_id AND wfinal.request_id=t.request_id
+                    AND wfinal.kind='OUTCOME'
+                LEFT JOIN workflow_events wlast ON wlast.id=(SELECT max(id) FROM workflow_events w
                     WHERE w.client_id=t.client_id AND w.request_id=t.request_id AND w.kind IN ('DELIVERY','RESEND'))
-                LEFT JOIN workflow_events fault ON fault.id=(SELECT max(id) FROM workflow_events w
+                LEFT JOIN workflow_events wfault ON wfault.id=(SELECT max(id) FROM workflow_events w
                     WHERE w.client_id=t.client_id AND w.request_id=t.request_id AND w.kind='FAULT')
-                WHERE t.client_id=? AND (? != 'failed' OR t.delivery_status='FAILED')
-                    AND (? != 'isolated' OR fault.status='ISOLATED')
-                ORDER BY created, t.request_id
-            """, (self.client, kind, kind))
+                WHERE t.client_id=%s AND (%s != 'failed' OR t.delivery_status='FAILED')
+                    AND (%s != 'isolated' OR wfault.status='ISOLATED')
+            """, (self.client, kind, kind)).fetchall()
+            rows = sorted((_with_created(row) for row in rows),
+                          key=lambda row: (row["created"] is not None, row["created"] or 0, row["request_id"]))
             for row in rows:
                 isolated = row["fault_status"] == "ISOLATED"
                 try:
@@ -157,38 +169,38 @@ class TaskAdmin:
         if not reason.strip() or not reason.isprintable():
             raise ValueError("A printable cancellation reason is required")
         controls = ControlStore(
-            self.service.store.path, clock=self.clock, callback_enabled=self.can_resend,
+            self.service.store.pool, clock=self.clock, callback_enabled=self.can_resend,
             allowed=lambda shop, market: self.access.can_write and self._allowed(shop, market),
         )
         return [controls.cancel_one(self.client, rid, actor, reason.strip()) for rid in request_ids]
 
     def history(self, request_id: str) -> list[dict]:
-        with closing(self.store.connect()) as db:
+        with tx(self.store.pool) as db:
             self._task(db, request_id)
             return [dict(row) for row in db.execute("""
                 SELECT event_at, kind, status, detail, actor FROM workflow_events
-                WHERE client_id=? AND request_id=? ORDER BY id
+                WHERE client_id=%s AND request_id=%s ORDER BY id
             """, (self.client, request_id))]
 
     def resend(self, request_id: str, actor: str) -> None:
         if not self.can_resend or not self.access.can_write:
             raise PermissionError("Enabled callback and write permission required")
         actor = _reference(actor)
-        with closing(self.store.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            state = self._task(db, request_id)
+        with tx(self.store.pool) as db:
+            state = self._task(db, request_id, lock=True)
             if state.delivery_status != "FAILED" or not state.outcome:
                 raise ValueError("Only failed deliveries with saved results may be resent")
             now = self.clock()
             db.execute("""
-                UPDATE pricing_tasks SET delivery_status='RESEND_PENDING', next_attempt_at=?
-                WHERE client_id=? AND request_id=? AND delivery_status='FAILED'
+                UPDATE pricing_tasks SET delivery_status='RESEND_PENDING', next_attempt_at=%s,
+                    version=version+1, claim_token=NULL
+                WHERE client_id=%s AND request_id=%s AND delivery_status='FAILED'
             """, (now, self.client, request_id))
             self.store.event(db, self.client, request_id, now, "REQUEST_RESEND", "PENDING", actor=actor)
 
     def recheck(self, request_id: str, actor: str) -> dict:
         actor = _reference(actor)
-        with closing(self.store.connect()) as db, db:
+        with tx(self.store.pool) as db:
             state = self._task(db, request_id)
             record = self.service.store.get(self.client, request_id)
             if not record or record.status not in {"SUBMITTED", "UNKNOWN"}:
@@ -203,7 +215,7 @@ class TaskAdmin:
         )
         data = result["data"]
         status = data.get("execution_status", record.status)
-        with closing(self.store.connect()) as db, db:
+        with tx(self.store.pool) as db:
             self.store.event(db, self.client, request_id, self.clock(), "RECHECK", status, result["code"], actor)
         return {
             "status": status, "code": result["code"], "current_price": data.get("current_price") if result["ok"] else None,
@@ -214,12 +226,11 @@ class TaskAdmin:
     def review(self, request_id: str, actor: str, decision: str, evidence: str) -> None:
         """Record a human review, never force-unlock an unresolved listing."""
         actor, evidence = _reference(actor), _reference(evidence)
-        with closing(self.store.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            state = self._task(db, request_id)
+        with tx(self.store.pool) as db:
+            state = self._task(db, request_id, lock=True)
             if (state.outcome or {}).get("status") != "UNKNOWN":
                 raise ValueError("Review requires an UNKNOWN outcome")
-            record = db.execute("SELECT status, fingerprint FROM executions WHERE client_id=? AND request_id=?",
+            record = db.execute("SELECT status, fingerprint FROM executions WHERE client_id=%s AND request_id=%s FOR UPDATE",
                                 (self.client, request_id)).fetchone()
             if not record or record["fingerprint"] != state.task.normalized()[2]:
                 raise ValueError("Missing or unrelated execution")
@@ -237,22 +248,21 @@ class TaskAdmin:
         actor, evidence = _reference(actor), _reference(evidence)
         if not self.access.can_write:
             raise PermissionError("Write permission required")
-        with closing(self.store.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            state = self._task(db, request_id)
+        with tx(self.store.pool) as db:
+            state = self._task(db, request_id, lock=True)
             if (state.outcome or {}).get("status") != "UNKNOWN":
                 raise ValueError("Release requires an UNKNOWN outcome")
             owner = self.client, request_id
             changed = db.execute("""
-                UPDATE executions SET occupied=0, updated_at=?
-                WHERE client_id=? AND request_id=? AND fingerprint=? AND occupied=1 AND retry_precheck=0
+                UPDATE executions SET occupied=0, updated_at=%s
+                WHERE client_id=%s AND request_id=%s AND fingerprint=%s AND occupied=1 AND retry_precheck=0
                   AND status IN ('SUBMITTED','UNKNOWN')
             """, (datetime.now(UTC).isoformat(), *owner, state.task.normalized()[2])).rowcount
             if changed != 1:
                 raise ValueError("No unresolved listing to release")
             ledger = db.execute("""
-                UPDATE approval_executions SET pending=0, consumption='CONSUMED', updated_at=?
-                WHERE client_id=? AND request_id=? AND pending=1 AND stage IN ('SENT','UNKNOWN')
+                UPDATE approval_executions SET pending=0, consumption='CONSUMED', updated_at=%s
+                WHERE client_id=%s AND request_id=%s AND pending=1 AND stage IN ('SENT','UNKNOWN')
             """, (datetime.now(UTC).isoformat(), *owner)).rowcount
             if ledger != 1:
                 raise RuntimeError("Approval history does not match the unresolved submission")

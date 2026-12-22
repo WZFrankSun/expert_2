@@ -7,15 +7,14 @@ with a simulated clock and a mock HTTP receiver. No Kafka, listing or network.
 """
 import asyncio
 import json
-import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from importlib.util import find_spec
-from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+from dbcase import MySQLTestCase
 from integrations.result_http import DeliveryAttempt
 from mq.contract import Record, Source, event_id
 from mq.events import EventStore, NoticeConflict, NoticeFailure, NoticeUnknown
@@ -175,32 +174,31 @@ class StubFidelityTests(unittest.TestCase):
 
 
 @unittest.skipUnless(find_spec("pricing.notice_delivery"), JOINT_NOT_RUN)
-class JointAcceptanceTests(unittest.IsolatedAsyncioTestCase):
+class JointAcceptanceTests(MySQLTestCase, unittest.IsolatedAsyncioTestCase):
     """P3 isolation feeding the real P1 store, spool, worker and resend. Simulated clock only."""
     RETRY = DeliveryAttempt(False, True, 503, "HTTP_503")
     OK = DeliveryAttempt(True, False, 200)
 
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.db = root / "pricing.sqlite3"
-        self.spool = root / "spool"
+        super().setUp()
+        self.spool = self.local_dir / "spool"
         self.spool.mkdir(mode=0o700)
         (self.spool / ".volume-id").write_text("vol")
         self.now = 0.0
-        self.pool = ThreadPoolExecutor(max_workers=2)
-        self.addCleanup(self.pool.shutdown)
+        self.executor = ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(self.executor.shutdown)
         self.workflow = Mock(spec=["enqueue"])
         self.dlq, self.receipts, self.sent, self.replies = [], [], [], []
 
-    def store(self, path=None):
+    def store(self, pool=None):
         from pricing.notice_store import NoticeStore
 
-        return NoticeStore(path or self.db, clock=lambda: self.now)
+        return NoticeStore(pool or self.pool, clock=lambda: self.now)
 
-    def notices(self, path=None):
+    def notices(self, pool=None):
         from pricing.notices import NoticeIngress
 
-        return NoticeIngress(self.store(path), self.spool, "vol")
+        return NoticeIngress(self.store(pool), self.spool, "vol")
 
     def consumer(self, notices):
         """A fresh P3 consumer per process lifetime, sharing only durable state."""
@@ -213,8 +211,8 @@ class JointAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         async def publish(key, payload):
             self.dlq.append(key)
 
-        events = EventStore(save, event_factory=NoticeEvent, executor=self.pool)
-        return Ingress(self.workflow, Dlq(publish, max_bytes=65536), events, executor=self.pool)
+        events = EventStore(save, event_factory=NoticeEvent, executor=self.executor)
+        return Ingress(self.workflow, Dlq(publish, max_bytes=65536), events, executor=self.executor)
 
     def worker(self):
         from pricing.notice_delivery import NoticeWorker
@@ -273,7 +271,9 @@ class JointAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.workflow.enqueue.assert_not_called()
 
     async def test_spool_while_database_unavailable(self):
-        down = self.notices(self.db.parent / "missing" / "pricing.sqlite3")
+        closed = self.new_pool()
+        closed.close()  # 数据库不可用：任何落库都会立刻失败，通知转入本地 spool
+        down = self.notices(closed)
         with self.assertNoLogs("pricing.notice_spool", level="ERROR"):
             self.assertEqual(await self.consumer(down).handle(bad_record()), "ISOLATED")
             self.assertEqual(await self.consumer(down).handle(bad_record()), "ISOLATED")

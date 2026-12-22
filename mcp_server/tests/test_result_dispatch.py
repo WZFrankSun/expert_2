@@ -1,7 +1,7 @@
 """Independent result delivery: saved payloads only, never another price write."""
 
 import json
-import sqlite3
+import pymysql
 import threading
 import time
 from contextlib import closing
@@ -12,6 +12,7 @@ from unittest.mock import patch
 from pricing.dispatch import Dispatcher
 from pricing.operations import TaskAdmin
 from pricing.result_delivery import ResultDispatcher
+from pricing.db.tx import tx
 from test_workflow import WorkflowCase, quote, response
 
 
@@ -40,9 +41,9 @@ class ResultDispatchTests(WorkflowCase):
             "currency": "EUR", "actual_price": None, "actual_currency": None, "checked_at": None,
             "amazon_submission_id": None, "status": status, "code": f"DEMO_{status}", "message": status,
         }
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("""UPDATE pricing_tasks SET outcome=?, delivery_status='PENDING', next_attempt_at=?
-                          WHERE request_id=?""", (json.dumps(outcome, ensure_ascii=False), self.now, task.request_id))
+        with tx(self.pool) as db:
+            db.execute("""UPDATE pricing_tasks SET outcome=%s, delivery_status='PENDING', next_attempt_at=%s
+                          WHERE request_id=%s""", (json.dumps(outcome, ensure_ascii=False), self.now, task.request_id))
 
     def test_cancelled_original_and_retry(self):
         tasks = [replace(self.task, request_id=f"r{i}", approval_id=f"a{i}", seller_sku=f"s{i}") for i in range(6)]
@@ -144,7 +145,7 @@ class ResultDispatchTests(WorkflowCase):
         def flaky(state, **kwargs):
             if state.delivery_status == "DELIVERED" and not failed:
                 failed.append(True)
-                raise sqlite3.OperationalError("database is locked")
+                raise pymysql.err.OperationalError("database is locked")
             return original(state, **kwargs)
 
         with patch.object(self.workflow.store, "save", side_effect=flaky):
@@ -164,8 +165,8 @@ class ResultDispatchTests(WorkflowCase):
         self.workflow._result_client = None
         results = self.start()
         self.workflow.enqueue(self.task)
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE pricing_tasks SET outcome=?, delivery_status='DISABLED', next_attempt_at=NULL",
+        with tx(self.pool) as db:
+            db.execute("UPDATE pricing_tasks SET outcome=%s, delivery_status='DISABLED', next_attempt_at=NULL",
                        (json.dumps({"request_id": self.task.request_id, "status": "CONFIRMED"}),))
         self.assertFalse(results.run_once(self.now))
         self.assertIsInstance(results, ResultDispatcher)

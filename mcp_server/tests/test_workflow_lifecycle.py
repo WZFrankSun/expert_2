@@ -1,7 +1,8 @@
 """One serving instance owns recovery, the notice spool and the single notice sender."""
 
+import asyncio
 import json
-import sqlite3
+import pymysql
 import tempfile
 import unittest
 from contextlib import closing
@@ -13,6 +14,7 @@ from starlette.testclient import TestClient
 from integrations.exception_http import json_acknowledgement
 from mcp_server.server import build_app
 from mcp_server.settings import load_settings
+from dbcase import MySQLTestCase
 from pricing.control_store import ControlStore
 from pricing.notice_delivery import NoticeWorker
 from pricing.notice_store import NoticeStore
@@ -20,6 +22,7 @@ from pricing.notices import NoticeEvent, NoticeIngress, SaveReceipt
 from pricing.operations import TaskAdmin
 from pricing.service import PricingService
 from pricing.store import ExecutionStore
+from pricing.db.tx import tx
 
 
 def notice(event_id="v1:life:p1:DB:OPENED:1.0", source="life"):
@@ -27,8 +30,9 @@ def notice(event_id="v1:life:p1:DB:OPENED:1.0", source="life"):
     return NoticeEvent(event_id, "P1", source, "SYSTEM_FAULT", None, 1.0, "DB_STORAGE_ERROR", "fault", body)
 
 
-class LifecycleTests(unittest.TestCase):
+class LifecycleTests(MySQLTestCase):
     def setUp(self):
+        super().setUp()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.volume = self.root / "state"
         self.volume.mkdir()
@@ -36,7 +40,7 @@ class LifecycleTests(unittest.TestCase):
         self.env = dict(
             SP_BASE_URL="https://invalid.example", SP_API_KEY="test", MCP_CLIENT_ID="client",
             MCP_ENABLED="false", WORKFLOW_ENABLED="true", MCP_READ_ENABLED="true", MCP_WRITE_ENABLED="true",
-            MCP_ALLOWED_SHOPS="H4-A1", MCP_ALLOWED_MARKETPLACES="FR", MCP_DB_PATH=str(self.root / "p.sqlite3"),
+            MCP_ALLOWED_SHOPS="H4-A1", MCP_ALLOWED_MARKETPLACES="FR", **self.db_env(),
             WORKFLOW_STATE_DIR=str(self.volume), NOTICE_VOLUME_ID="life-volume", NOTICE_SOURCE_ID="life",
             EXCEPTION_CALLBACK_ENABLED="true", EXCEPTION_CALLBACK_URL="https://notice.invalid/exception",
             EXCEPTION_CALLBACK_TOKEN="notice-token", EXCEPTION_SUCCESS_CODE="0", EXCEPTION_RETRY_CODES="50001",
@@ -44,7 +48,7 @@ class LifecycleTests(unittest.TestCase):
 
     def app(self, **changes):
         settings = load_settings(self.env | changes)
-        service = PricingService(Mock(), ExecutionStore(settings.db_path))
+        service = PricingService(Mock(), self.execution_store())
         return settings, build_app(settings, service)
 
     def test_startup_once_and_safe_stop(self):
@@ -65,14 +69,43 @@ class LifecycleTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError), TestClient(second):
                     self.fail("a second instance must not start")
             self.assertEqual((len(recovered), workers), (1, ["life"]))
-            ControlStore(settings.db_path).set_paused(True, "ops")
-            NoticeStore(settings.db_path).insert(notice())
+            ControlStore(self.pool).set_paused(True, "ops")
+            NoticeStore(self.pool).insert(notice())
             _, again = self.app()
             with TestClient(again):
                 pass
         self.assertEqual(len(recovered), 2)
-        self.assertEqual(ControlStore(settings.db_path).current()[0], True)
-        self.assertEqual(NoticeStore(settings.db_path).backlog("life"), {"PENDING": 1})
+        self.assertEqual(ControlStore(self.pool).current()[0], True)
+        self.assertEqual(NoticeStore(self.pool).backlog("life"), {"PENDING": 1})
+
+    def test_lost_instance_lock_stops_workers_and_closes_database_pool(self):
+        """单活实例锁丢失（连接被服务端杀掉）：关闭业务连接池，之后任何持久化都失败，不再发起新的改价。"""
+        import time
+        from pricing.db.errors import PoolClosed
+        from pricing.db.instance_lock import lock_name
+
+        stopped = []
+
+        async def worker(self_):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.append(True)
+
+        settings, app = self.app()
+        pool = app.state.workflow.service.store.pool
+        with patch.object(NoticeWorker, "run", worker), TestClient(app):
+            name = lock_name(settings.mysql.database, "serving")
+            holder = self.direct("SELECT IS_USED_LOCK(%s)", (name,))[0][0]
+            self.assertIsNotNone(holder)
+            self.direct("KILL %s", (int(holder),))
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not stopped:
+                time.sleep(0.1)
+            self.assertTrue(stopped, "后台工作者没有因失锁而停止")
+            with self.assertRaises(PoolClosed):
+                app.state.workflow.service.store.get("client", "any")
+        self.assertTrue(pool._closed)
 
     def test_disabled_sender_still_keeps_notices(self):
         env = {k: v for k, v in self.env.items() if not k.startswith("EXCEPTION_")}
@@ -90,7 +123,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_startup_reconciles_spooled_notices(self):
         settings = load_settings(self.env)
-        store = NoticeStore(settings.db_path)
+        store = NoticeStore(self.pool)
         ingress = NoticeIngress(store, self.volume, "life-volume")
         with patch.object(store, "insert", return_value=SaveReceipt.UNAVAILABLE):
             self.assertEqual(ingress.save(notice()), SaveReceipt.SPOOLED)
@@ -132,13 +165,12 @@ class LifecycleTests(unittest.TestCase):
 
     def test_health_reports_notices_and_fault_domains(self):
         settings = load_settings(self.env)
-        service = PricingService(Mock(), ExecutionStore(settings.db_path))
-        NoticeStore(settings.db_path).insert(notice())
-        with closing(sqlite3.connect(settings.db_path)) as db, db:
-            db.execute("CREATE TABLE fault_facts (source TEXT, seq INTEGER, body TEXT, PRIMARY KEY(source, seq))")
+        service = PricingService(Mock(), self.execution_store())
+        NoticeStore(self.pool).insert(notice())
+        with tx(self.pool) as db:
             for seq, (domain, opened) in enumerate((("GET", 5.0), ("DB", 6.0), ("GET", None)), 1):
                 body = {"domain": domain, "state": {"opened_at": opened}, "at": seq}
-                db.execute("INSERT INTO fault_facts VALUES (?,?,?)", ("life", seq, json.dumps(body)))
+                db.execute("INSERT INTO fault_facts (source, seq, body) VALUES (%s,%s,%s)", ("life", seq, json.dumps(body)))
         health = TaskAdmin(service, settings.access, notice_source="life").health()
         self.assertEqual(health["notice_backlog"], {"PENDING": 1})
         self.assertEqual(health["fault_domains"], {"GET": "CLOSED", "DB": "OPEN"})

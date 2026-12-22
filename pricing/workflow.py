@@ -1,5 +1,4 @@
 import logging
-import sqlite3
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
@@ -17,6 +16,7 @@ from .contract import ToolResult
 from .dispatch import Dispatcher
 from .control_store import SubmissionGuard
 from .service import ClientAccess, PricingService, is_price_rejection
+from .db.errors import DB_ERRORS, OPERATIONAL_ERRORS
 from .verification import effective_deadline, verification_due, verification_guard
 from .workflow_store import WorkLease, InvalidTask, PricingTask, TaskState, WorkflowStore
 
@@ -124,7 +124,7 @@ class PricingWorkflow:
         """注入共享业务服务、调用方权限、可选回传客户端和调度策略。"""
         self.service = service
         self.access = access
-        self.store = WorkflowStore(service.store.path, clock=clock)
+        self.store = WorkflowStore(service.store.pool, clock=clock)
         self._result_client = result_client
         self._policy = policy
         self._clock = clock
@@ -155,9 +155,9 @@ class PricingWorkflow:
                 try:
                     processed = await to_thread.run_sync(self._poll, dispatcher)
                 except Exception as exc:
-                    if isinstance(exc, sqlite3.Error):
+                    if isinstance(exc, DB_ERRORS):
                         dispatcher.faults.observe("DB", "DB_ERROR", self._clock())
-                    if isinstance(exc, sqlite3.DatabaseError) and not isinstance(exc, sqlite3.OperationalError):
+                    if isinstance(exc, DB_ERRORS) and not isinstance(exc, OPERATIONAL_ERRORS):
                         self._errors += 1
                         _LOG.critical("Database integrity uncertain; manual review required")
                         return
@@ -166,12 +166,12 @@ class PricingWorkflow:
                     self._errors += 1
                     _LOG.error("workflow storage failure count=%d error=%s", failures, type(exc).__name__)
                     if failures > len(_FAULT_DELAYS):
-                        if isinstance(exc, sqlite3.OperationalError):
+                        if isinstance(exc, OPERATIONAL_ERRORS):
                             await sleep(_RECOVERY_INTERVAL)
                             continue
                         _LOG.critical("workflow suspended until service restart")
                         return
-                    await sleep(self._policy.fault_probe_interval if isinstance(exc, sqlite3.OperationalError)
+                    await sleep(self._policy.fault_probe_interval if isinstance(exc, OPERATIONAL_ERRORS)
                                 else _FAULT_DELAYS[failures - 1])
                     continue
                 failures = 0
@@ -257,7 +257,7 @@ class PricingWorkflow:
         """记录任务异常，先暂存故障事实并立即尝试落库。"""
         self._errors += 1
         # 只有瞬时错误才允许有限重试，其余错误直接隔离等人工排查。
-        transient = isinstance(exc, (sqlite3.OperationalError, TimeoutError, ConnectionError))
+        transient = isinstance(exc, (*OPERATIONAL_ERRORS, TimeoutError, ConnectionError))
         # 如果任务写库和故障日志都失败，则只重试日志，不再领取新任务；
         # 进程在此期间丢失时，由启动恢复兜底。
         self._pending_fault = request_id, self._clock(), type(exc).__name__, transient, version, token
@@ -360,7 +360,7 @@ class PricingWorkflow:
     def _verify(self, lease: WorkLease, deadline: float, permit=None) -> None:
         """在跨进程回查锁保护下执行单次 P3 回查。"""
         state = lease.state
-        with verification_guard(self.store.path, state.task.request_id) as guard:
+        with verification_guard(self.service.store.path, state.task.request_id) as guard:
             self._verify_locked(lease, deadline, guard, permit)
 
     def _verify_locked(self, lease, deadline, guard, permit=None):

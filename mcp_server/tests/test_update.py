@@ -1,11 +1,10 @@
-import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import Mock
+
+from dbcase import MySQLTestCase
 
 from integrations.sp_http import UpstreamError
 from pricing.service import ClientAccess, PricingService
-from pricing.store import ExecutionStore
 
 
 def quote(price="49.99", currency="EUR", issues=None):
@@ -14,10 +13,10 @@ def quote(price="49.99", currency="EUR", issues=None):
     ]}, "issues": issues or []}
 
 
-class PricingCase(unittest.TestCase):
+class PricingCase(MySQLTestCase):
     def setUp(self):
-        temp = self.enterContext(tempfile.TemporaryDirectory())
-        self.store = ExecutionStore(Path(temp) / "state.sqlite3")
+        super().setUp()
+        self.store = self.execution_store()
         self.http = Mock()
         self.http.get_item.return_value = quote()
         self.http.modify_price.return_value = {"status": "ACCEPTED", "submissionId": "s1"}

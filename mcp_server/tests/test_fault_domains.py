@@ -1,4 +1,4 @@
-import sqlite3
+import pymysql
 from contextlib import closing
 from dataclasses import replace
 from unittest.mock import patch
@@ -8,6 +8,7 @@ from mcp_server.settings import _policy
 from pricing.dispatch import Dispatcher
 from pricing.fault_store import FaultStore
 from pricing.faults import FaultController
+from pricing.db.tx import tx
 from test_workflow import WorkflowCase, response
 
 
@@ -93,7 +94,7 @@ class Domains(WorkflowCase):
         c.observe("DB", "DB_ERROR", self.now)
         self.step(29)
         self.upstream.get_item.assert_not_called()
-        with patch.object(self.workflow.store, "connect", side_effect=sqlite3.OperationalError()):
+        with patch.object(self.workflow.store.pool, "acquire", side_effect=pymysql.err.OperationalError()):
             self.step(1)
         self.step(30)
         self.assertFalse(c.allow("DB", self.now))
@@ -172,6 +173,6 @@ class Domains(WorkflowCase):
         self.step(30)
         self.step(30)
         self.step()
-        with closing(sqlite3.connect(self.path)) as db:
+        with tx(self.pool) as db:
             seqs = db.execute("SELECT seq FROM fault_facts ORDER BY seq").fetchall()
         self.assertEqual(seqs, [(i+1,) for i in range(len(c.store.events))])
