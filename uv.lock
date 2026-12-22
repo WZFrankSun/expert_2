@@ -303,6 +303,7 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "aiokafka" },
+    { name = "cryptography" },
     { name = "jsonschema" },
     { name = "mcp" },
     { name = "prometheus-client" },
@@ -315,6 +316,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "aiokafka", specifier = "==0.15.0" },
+    { name = "cryptography", specifier = "==51.0.1" },
     { name = "jsonschema", specifier = ">=4,<5" },
     { name = "mcp", specifier = ">=1.26,<2" },
     { name = "prometheus-client", specifier = ">=0.22,<1" },
