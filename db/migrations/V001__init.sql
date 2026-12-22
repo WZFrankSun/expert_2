@@ -119,7 +119,7 @@ CREATE TABLE workflow_events (
     client_id  VARCHAR(128) NOT NULL,
     request_id VARCHAR(128) NOT NULL,
     kind       VARCHAR(32)  NOT NULL,
-    status     VARCHAR(16)  NOT NULL,
+    status     VARCHAR(32)  NOT NULL,
     detail     LONGTEXT     NULL,
     actor      VARCHAR(128) NULL,
     event_at   DOUBLE       NOT NULL,
@@ -149,6 +149,17 @@ CREATE TABLE workflow_controls (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 -- @@
 INSERT INTO workflow_controls (id, paused, epoch, actor, event_at) VALUES (1, 0, 0, 'init', 0);
+-- @@
+-- 暂停/恢复的审计历史：与 workflow_controls 的单行更新在同一事务内追加，写入时已持有该行锁，因此 id 顺序即操作顺序。
+CREATE TABLE workflow_control_events (
+    id       BIGINT       NOT NULL AUTO_INCREMENT,
+    paused   TINYINT      NOT NULL,
+    epoch    INT          NOT NULL,
+    actor    VARCHAR(128) NOT NULL,
+    event_at DOUBLE       NOT NULL,
+    PRIMARY KEY (id),
+    CONSTRAINT control_events_paused_bool CHECK (paused IN (0, 1))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 -- @@
 CREATE TABLE exception_notices (
     event_id        VARCHAR(128) NOT NULL,

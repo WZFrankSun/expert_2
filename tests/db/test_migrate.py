@@ -108,7 +108,7 @@ class SchemaTests(DatabaseCase):
     def test_all_tables_exist(self):
         names = {r[0] for r in self.run_sql("SHOW TABLES")}
         self.assertTrue({"executions", "execution_events", "approval_executions", "pricing_tasks",
-                         "workflow_events", "workflow_health", "workflow_controls", "exception_notices",
+                         "workflow_events", "workflow_health", "workflow_controls", "workflow_control_events", "exception_notices",
                          "exception_notice_events", "fault_facts", "fault_probe", "kafka_health",
                          "schema_version"} <= names)
 
