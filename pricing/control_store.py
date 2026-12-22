@@ -1,49 +1,41 @@
-"""Service-wide manual control. The last audit entry is the current state."""
-
 import json
-import sqlite3
-from contextlib import closing
 from dataclasses import dataclass
-from pathlib import Path
 from time import time
 
+import pymysql
+
+from .db.tx import Tx, tx
 from .outcomes import build_cancelled
 
 
 class ControlStore:
-    def __init__(self, path: Path, *, clock=time, callback_enabled=False, allowed=None):
+    def __init__(self, pool, *, clock=time, callback_enabled=False, allowed=None):
         self.clock = clock
         self.callback_enabled = callback_enabled
         self.allowed = allowed if allowed is not None else lambda shop, market: True
-        self.path = path
-        with closing(sqlite3.connect(path)) as db:
-            self.initialize(db)
+        self.pool = pool
 
     @staticmethod
-    def initialize(db: sqlite3.Connection) -> None:
-        db.execute("""CREATE TABLE IF NOT EXISTS workflow_controls (
-            id INTEGER PRIMARY KEY, paused INTEGER NOT NULL, epoch INTEGER NOT NULL,
-            actor TEXT NOT NULL, event_at REAL NOT NULL
-        )""")
-
-    @staticmethod
-    def read(db: sqlite3.Connection) -> tuple[bool, int]:
-        row = db.execute("SELECT paused, epoch FROM workflow_controls ORDER BY id DESC LIMIT 1").fetchone()
+    def read(db: Tx, *, lock: bool = False) -> tuple[bool, int]:
+        """workflow_controls 固定单行 id=1，由建表脚本写入。"""
+        row = db.execute("SELECT paused, epoch FROM workflow_controls WHERE id=1" + (" FOR UPDATE" if lock else "")).fetchone()
         return (bool(row[0]), row[1]) if row else (False, 0)
 
     def current(self) -> tuple[bool, int]:
-        with closing(sqlite3.connect(self.path)) as db:
+        with tx(self.pool) as db:
             return self.read(db)
 
     def set_paused(self, paused: bool, actor: str) -> int:
         if type(paused) is not bool or not actor.strip() or len(actor) > 128 or not actor.isprintable():
             raise ValueError("A boolean pause state and printable operator are required")
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            previous, epoch = self.read(db)
+        with tx(self.pool) as db:
+            previous, epoch = self.read(db, lock=True)
+            at = time()
             epoch += int(previous != paused)
-            db.execute("INSERT INTO workflow_controls(paused, epoch, actor, event_at) VALUES (?, ?, ?, ?)",
-                       (paused, epoch, actor.strip(), time()))
+            db.execute("UPDATE workflow_controls SET paused=%s, epoch=%s, actor=%s, event_at=%s WHERE id=1",
+                       (int(paused), epoch, actor.strip(), at))
+            db.execute("INSERT INTO workflow_control_events (paused, epoch, actor, event_at) VALUES (%s,%s,%s,%s)",
+                       (int(paused), epoch, actor.strip(), at))
             return epoch
 
     def cancel_one(self, client_id: str, request_id: str, actor: str, reason: str) -> dict:
@@ -53,11 +45,9 @@ class ControlStore:
         error = {"request_id": request_id, "operation_result": "STORAGE_ERROR", "code": "STORAGE_ERROR",
                  "previous_status": None, "cancelled_at": None}
         try:
-            with closing(sqlite3.connect(self.path)) as db, db:
-                db.row_factory = sqlite3.Row
-                db.execute("BEGIN IMMEDIATE")
+            with tx(self.pool) as db:
                 now = self.clock()
-                row = WorkflowStore.find(db, *owner)
+                row = WorkflowStore.find(db, *owner, lock=True)
                 state, previous, code = self._candidate(db, row)
                 result = "REFUSED"
                 cancelled_at = None
@@ -76,12 +66,12 @@ class ControlStore:
                            "previous_status": previous, "cancelled_at": cancelled_at}
                 self._audit_cancel(db, owner, now, actor, reason, attempt)
                 return attempt
-        except (sqlite3.Error, RuntimeError):
-            # The entire transaction rolled back. Record only the failed attempt if writable.
+        except (pymysql.MySQLError, RuntimeError, OSError):
+            # 整个事务已回滚（提交结果不确定时同样按失败处理，不自动重试）；可写时只记录失败的尝试。
             try:
-                with closing(sqlite3.connect(self.path)) as db, db:
+                with tx(self.pool) as db:
                     self._audit_cancel(db, owner, self.clock(), actor, reason, error)
-            except sqlite3.Error:
+            except (pymysql.MySQLError, RuntimeError, OSError):
                 return {**error, "audit_saved": False}
             return error
 
@@ -126,10 +116,10 @@ class SubmissionGuard:
     version: int
     token: str
 
-    def allows(self, db: sqlite3.Connection, client_id: str, request_id: str) -> bool:
+    def allows(self, db: Tx, client_id: str, request_id: str) -> bool:
         if ControlStore.read(db) != (False, self.epoch):
             return False
         return db.execute("""
-            SELECT 1 FROM pricing_tasks WHERE client_id=? AND request_id=? AND stage='PRECHECK'
-                AND version=? AND claim_token=? AND paused_at IS NULL AND outcome='null'
+            SELECT 1 FROM pricing_tasks WHERE client_id=%s AND request_id=%s AND stage='PRECHECK'
+                AND version=%s AND claim_token=%s AND paused_at IS NULL AND outcome='null'
         """, (client_id, request_id, self.version, self.token)).fetchone() is not None
