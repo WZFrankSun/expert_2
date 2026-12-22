@@ -1,6 +1,6 @@
 """Bounded notice delivery. The worker never consumes Kafka or invokes pricing."""
 import logging
-import sqlite3
+from .db.errors import DB_ERRORS
 from threading import BoundedSemaphore, Lock
 
 import anyio
@@ -51,7 +51,7 @@ class NoticeWorker:
                 self.pending[lease.token] = (lease, finished, error, due)
                 self._flush(lease.token)
             return True
-        except sqlite3.Error:
+        except DB_ERRORS:
             _LOG.error("Notice storage unavailable")
             return False
         finally:

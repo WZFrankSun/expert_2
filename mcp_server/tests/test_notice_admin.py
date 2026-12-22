@@ -11,16 +11,18 @@ from unittest.mock import Mock, patch
 from integrations.result_http import DeliveryAttempt
 from mcp_server import admin
 from pricing.notice_delivery import NoticeWorker
+from dbcase import MySQLTestCase
 from pricing.notice_store import NoticeStore
 from test_notice_store import event
 
 
-class AdminTests(unittest.TestCase):
+class AdminTests(MySQLTestCase):
     def setUp(self):
+        super().setUp()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "notices.db"
-        self.store = NoticeStore(self.path, clock=lambda: 1)
+        self.store = NoticeStore(self.pool, clock=lambda: 1)
         self.store.insert(event())
         self.client = Mock()
         self.client.send.return_value = DeliveryAttempt(False, False, 403)
@@ -42,7 +44,7 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(ops.status("ev1")["status"], "PENDING")
         self.assertFalse(ops.failed())
         self.client.send.return_value = DeliveryAttempt(False, True, 503)
-        worker = NoticeWorker(NoticeStore(self.path, clock=lambda: 2), "test", self.client)
+        worker = NoticeWorker(NoticeStore(self.pool, clock=lambda: 2), "test", self.client)
         self.assertTrue(worker.run_once(2))
         self.assertFalse(worker.run_once(100))
         self.assertEqual(ops.failed()[0]["manual_attempts"], 1)
@@ -71,7 +73,7 @@ class AdminTests(unittest.TestCase):
             ops.resend("ev1", "admin")
 
     def test_cli_no_business_clients(self):
-        env = {"MCP_DB_PATH": str(self.path), "NOTICE_SOURCE_ID": "test"}
+        env = {**self.db_env(), "NOTICE_SOURCE_ID": "test"}
         with patch.dict(os.environ, env, clear=True), patch.object(admin, "PricingService") as service, \
                 patch.object(admin, "SpHttpClient") as http, patch.object(admin, "load_settings") as settings:
             for args in (["exception-failed"], ["exception-status", "ev1"], ["exception-history", "ev1"],
