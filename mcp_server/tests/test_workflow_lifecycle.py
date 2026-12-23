@@ -25,6 +25,9 @@ from pricing.store import ExecutionStore
 from pricing.db.tx import tx
 
 
+ROOT = Path(__file__).resolve().parents[2]
+
+
 def notice(event_id="v1:life:p1:DB:OPENED:1.0", source="life"):
     body = json.dumps({"event_id": event_id}).encode()
     return NoticeEvent(event_id, "P1", source, "SYSTEM_FAULT", None, 1.0, "DB_STORAGE_ERROR", "fault", body)
@@ -106,6 +109,35 @@ class LifecycleTests(MySQLTestCase):
             with self.assertRaises(PoolClosed):
                 app.state.workflow.service.store.get("client", "any")
         self.assertTrue(pool._closed)
+
+    def test_process_exits_after_losing_the_instance_lock(self):
+        """真实进程：锁连接被服务端断开后，进程必须自己以非 0 退出码结束，才能由外部重启。"""
+        import os
+        import socket
+        import subprocess
+        import sys
+        import time
+        from pricing.db.instance_lock import lock_name
+
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        env = {**{k: v for k, v in self.env.items() if not k.startswith("EXCEPTION_")}, "MCP_PORT": str(port)}
+        process = subprocess.Popen([sys.executable, "-B", "-m", "mcp_server"], cwd=ROOT, env={**os.environ, **env},
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf8")
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.kill)
+        name, holder, deadline = lock_name(env["PRICING_MYSQL_DATABASE"], "serving"), None, time.monotonic() + 30
+        while holder is None and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.2)
+            holder = self.direct("SELECT IS_USED_LOCK(%s)", (name,))[0][0]
+        self.assertIsNotNone(holder, "服务没有启动成功")
+        self.direct("KILL %s", (int(holder),))
+        try:
+            code = process.wait(20)
+        except subprocess.TimeoutExpired:
+            self.fail("失锁 20 秒后进程仍在运行")
+        self.assertEqual(code, 75)
 
     def test_startup_requires_the_matching_schema(self):
         """只校验、不建表：版本缺失、多余或脚本被改都拒绝启动，也不执行启动恢复。"""

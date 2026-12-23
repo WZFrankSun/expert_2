@@ -177,6 +177,9 @@ def build_app(
             service.store.pool.close()
             for scope in scope_holder:
                 loop.call_soon_threadsafe(scope.cancel)
+            # 工作者停止后进程已无用处：通知入口退出，由外部守护重启并重新取锁。
+            app.state.instance_lost = True
+            app.state.request_exit()
 
         instance = InstanceLock(settings.mysql, "serving", on_lost=on_lost)
         try:
@@ -217,6 +220,8 @@ def build_app(
         routes.extend(monitoring_routes(kafka_runtime.health, settings.monitoring_token))
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.workflow = workflow
+    app.state.instance_lost = False
+    app.state.request_exit = lambda: None  # 由进程入口替换为“停止 HTTP 服务”
     app.state.notice_worker = notice_worker
     app.router.redirect_slashes = False
     return app
