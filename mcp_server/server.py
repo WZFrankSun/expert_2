@@ -15,11 +15,12 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
+from db import migrate
 from integrations.exception_http import ExceptionHttpClient, json_acknowledgement
 from integrations.result_http import ResultHttpClient
 from integrations.sp_http import SpHttpClient
 from pricing.db.instance_lock import InstanceLock, LockNotAcquired
-from pricing.db.pool import make_pool
+from pricing.db.pool import make_pool, open_connection
 from pricing.notice_delivery import NoticeWorker
 from pricing.notice_store import NoticeStore
 from pricing.notices import NoticeEvent, NoticeIngress
@@ -84,6 +85,15 @@ class _McpEndpoint:
             await response(scope, receive, send)
             return
         await self._sessions.handle_request(scope, receive, send)
+
+
+def _verify_schema(settings: Settings) -> None:
+    """启动只核对表结构版本，不建表；不一致时抛 SchemaVersionError 拒绝启动。"""
+    conn = open_connection(settings.mysql)
+    try:
+        migrate.verify(conn)
+    finally:
+        conn.close()
 
 
 def build_app(
@@ -175,6 +185,7 @@ def build_app(
             _LOG.critical("Another pricing service instance holds the database lock; refusing to start")
             raise
         try:
+            await run_in_threadpool(_verify_schema, settings)
             service.store.recover_on_start()
             if workflow is not None:
                 await run_in_threadpool(_reconcile_notices, settings, service)

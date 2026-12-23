@@ -5,9 +5,15 @@
 - 用 GET_LOCK 防止多个迁移进程同时执行。
 - MySQL 的 DDL 会隐式提交，不能回滚：失败的脚本标记 FAILED，之后一律拒绝继续，由人工处理，不盲目重试。
 - 已执行脚本的校验值（SHA-256）必须与文件一致，不允许修改已执行的脚本。
+
+命令：python -m db.migrate apply 建表或升级；python -m db.migrate verify 只核对版本。
+连接信息读取 PRICING_MYSQL_*，apply 请使用有建表权限的部署账号。
 """
+import argparse
 import hashlib
+import os
 import re
+import sys
 from pathlib import Path
 
 DEFAULT_DIR = Path(__file__).resolve().parent / "migrations"
@@ -31,7 +37,8 @@ def _scripts(directory):
 
 
 def _checksum(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    # 统一换行后再计算：Windows 检出为 CRLF、容器内为 LF，不应被当成脚本被修改。
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def _statements(path):
@@ -54,6 +61,17 @@ def _check_state(state, scripts):
             raise SchemaVersionError(f"版本 {version} 的脚本在执行后被修改")
 
 
+def _check_trigger_permission(cur):
+    """建表脚本含触发器。条件不满足时在改动任何表之前拒绝，避免 DDL 执行到一半失败、需要人工清理。"""
+    cur.execute("SELECT @@log_bin, @@log_bin_trust_function_creators")
+    if tuple(cur.fetchone()) != (1, 0):
+        return
+    cur.execute("SHOW GRANTS")
+    if not any(re.search(r"\bSUPER\b|ALL PRIVILEGES ON \*\.\*", row[0]) for row in cur.fetchall()):
+        raise SchemaVersionError("服务器开启了 binlog，建触发器需要管理员先设置 log_bin_trust_function_creators=1，"
+                                 "或改用有 SUPER 权限的账号")
+
+
 def apply(connect, directory=DEFAULT_DIR):
     """执行全部尚未执行的脚本。connect 返回指向目标库的新连接。"""
     scripts = _scripts(directory)
@@ -73,7 +91,10 @@ def apply(connect, directory=DEFAULT_DIR):
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin""")
             state = _read_state(cur)
             _check_state(state, scripts)
-            for version in sorted(set(scripts) - set(state)):
+            pending = sorted(set(scripts) - set(state))
+            if pending:
+                _check_trigger_permission(cur)
+            for version in pending:
                 path = scripts[version]
                 cur.execute("INSERT INTO schema_version VALUES (%s, %s, %s, 'RUNNING', UTC_TIMESTAMP(6), NULL)",
                             (version, path.name, _checksum(path)))
@@ -110,3 +131,37 @@ def verify(conn, directory=DEFAULT_DIR):
     finally:
         cur.close()
         conn.commit()
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m db.migrate", description="Create or check the pricing schema")
+    parser.add_argument("action", choices=("apply", "verify"))
+    action = parser.parse_args(argv).action
+    from mcp_server.settings import load_mysql
+    from pricing.db.errors import DB_ERRORS
+    from pricing.db.pool import open_connection
+
+    try:
+        params, _ = load_mysql(os.environ)
+        if action == "apply":
+            apply(lambda: open_connection(params))
+        conn = open_connection(params)
+        try:
+            verify(conn)
+        finally:
+            conn.close()
+    except (SchemaVersionError, ValueError) as exc:
+        print(f"{action} failed: {exc}", file=sys.stderr)
+        return 1
+    except DB_ERRORS as exc:
+        # 只输出异常类型和错误码，不输出可能含账号信息的原文。
+        cause = exc.__cause__ or exc
+        code = cause.args[0] if cause.args and isinstance(cause.args[0], int) else "-"
+        print(f"{action} failed: {type(exc).__name__} code={code}", file=sys.stderr)
+        return 1
+    print(f"{action} succeeded: database={params.database} version={max(_scripts(DEFAULT_DIR), default=0)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

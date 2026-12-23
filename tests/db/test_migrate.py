@@ -1,4 +1,6 @@
 """版本化建表与初始化命令的测试，需要真实 MySQL 8.0.26 测试容器。"""
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -37,6 +39,41 @@ class DatabaseCase(unittest.TestCase):
             return rows
 
 
+class MigrationCommandTests(DatabaseCase):
+    """独立初始化命令：python -m db.migrate apply|verify。"""
+
+    def command(self, *args, **changes):
+        cfg = self.db.config
+        env = {**os.environ, "PRICING_MYSQL_HOST": cfg.host, "PRICING_MYSQL_PORT": str(cfg.port),
+               "PRICING_MYSQL_USER": cfg.user, "PRICING_MYSQL_PASSWORD": cfg.password,
+               "PRICING_MYSQL_DATABASE": self.db.name, "PYTHONIOENCODING": "utf8", **changes}
+        done = subprocess.run([sys.executable, "-B", "-m", "db.migrate", *args], cwd=ROOT, env=env, timeout=60,
+                              capture_output=True, text=True, encoding="utf8")
+        self.assertNotIn(cfg.password, done.stdout + done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        return done.returncode, done.stdout + done.stderr
+
+    def test_apply_then_verify(self):
+        code, output = self.command("verify")
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.run_sql("SHOW TABLES"), (), "verify 不得建表")
+        for _ in range(2):
+            code, output = self.command("apply")
+            self.assertEqual(code, 0, output)
+        self.assertEqual(self.command("verify")[0], 0)
+        self.assertEqual(self.run_sql("SELECT version, status FROM schema_version"), ((1, "SUCCEEDED"),))
+
+    def test_failures_are_reported_without_secrets(self):
+        self.assertEqual(self.command("apply", PRICING_MYSQL_PASSWORD="wrong-password")[0], 1)
+        self.assertEqual(self.command("apply", PRICING_MYSQL_DATABASE="")[0], 1)
+        self.command("apply")
+        self.run_sql("UPDATE schema_version SET status='FAILED'")
+        for action in ("apply", "verify"):
+            code, output = self.command(action)
+            self.assertEqual(code, 1)
+            self.assertIn("FAILED", output)
+
+
 class MigrationRunnerTests(DatabaseCase):
     def scripts(self, tmp, **files):
         for name, body in files.items():
@@ -50,6 +87,14 @@ class MigrationRunnerTests(DatabaseCase):
         self.assertEqual(rows, ((1, "SUCCEEDED", 64),))
         with self.connect() as conn:
             migrate.verify(conn, REAL)
+
+    def test_checksum_ignores_line_endings(self):
+        """Windows 检出为 CRLF、容器内为 LF 时，同一脚本的校验值必须一致。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            unix, dos = Path(tmp, "a.sql"), Path(tmp, "b.sql")
+            unix.write_bytes(b"SELECT 1;\n-- @@\nSELECT 2;\n")
+            dos.write_bytes(b"SELECT 1;\r\n-- @@\r\nSELECT 2;\r\n")
+            self.assertEqual(migrate._checksum(unix), migrate._checksum(dos))
 
     def test_concurrent_apply_runs_once(self):
         errors = []
@@ -77,6 +122,33 @@ class MigrationRunnerTests(DatabaseCase):
                 migrate.apply(self.connect, d)
             with self.connect() as conn, self.assertRaises(migrate.SchemaVersionError):
                 migrate.verify(conn, d)
+
+    def test_missing_trigger_permission_is_reported_before_any_change(self):
+        """开启 binlog 且未放开触发器时，普通建表账号会在中途失败；必须在建任何业务表之前拒绝。"""
+        class Cursor:
+            def __init__(self, raw):
+                self.raw, self.fixed = raw, None
+
+            def __getattr__(self, name):
+                return getattr(self.raw, name)
+
+            def execute(self, sql, args=None):
+                self.fixed = (1, 0) if "@@log_bin" in sql else None
+                return self.raw.execute(sql, args)
+
+            def fetchone(self):
+                return self.fixed or self.raw.fetchone()
+
+        def connect():
+            conn = self.connect()
+            cursor = conn.cursor
+            conn.cursor = lambda: Cursor(cursor())
+            return conn
+
+        with self.assertRaisesRegex(migrate.SchemaVersionError, "log_bin_trust_function_creators"):
+            migrate.apply(connect)
+        self.assertEqual(self.run_sql("SELECT COUNT(*) FROM schema_version"), ((0,),))
+        migrate.apply(self.connect)  # 条件满足后可直接重试，无需人工清理
 
     def test_changed_script_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -107,6 +107,33 @@ class LifecycleTests(MySQLTestCase):
                 app.state.workflow.service.store.get("client", "any")
         self.assertTrue(pool._closed)
 
+    def test_startup_requires_the_matching_schema(self):
+        """只校验、不建表：版本缺失、多余或脚本被改都拒绝启动，也不执行启动恢复。"""
+        from db.migrate import SchemaVersionError
+
+        saved = self.direct("SELECT version, script, checksum, status, started_at, finished_at FROM schema_version")
+
+        def restore():
+            self.direct("DELETE FROM schema_version")
+            for row in saved:
+                self.direct("INSERT INTO schema_version VALUES (%s, %s, %s, %s, %s, %s)", row)
+
+        self.addCleanup(restore)
+        for change in ("DELETE FROM schema_version", "UPDATE schema_version SET checksum='changed'",
+                       "UPDATE schema_version SET status='FAILED'",
+                       "INSERT INTO schema_version VALUES (999, 'V999__future.sql', 'x', 'SUCCEEDED', '', '')"):
+            with self.subTest(change=change), patch.object(ExecutionStore, "recover_on_start") as recover:
+                restore()
+                self.direct(change)
+                _, app = self.app()
+                with self.assertRaises(SchemaVersionError), TestClient(app):
+                    pass
+                recover.assert_not_called()
+        restore()
+        _, app = self.app()
+        with TestClient(app):
+            pass
+
     def test_disabled_sender_still_keeps_notices(self):
         env = {k: v for k, v in self.env.items() if not k.startswith("EXCEPTION_")}
         self.env = env
