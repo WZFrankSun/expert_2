@@ -8,7 +8,8 @@ from time import time
 from integrations.sp_http import SpHttpClient, SubmissionResponse, UpstreamError
 
 from .contract import (
-    Target, TargetError, ToolResult, format_money, normalize_issues, parse_amount, request_fingerprint, resolve_target,
+    MAX_APPROVAL_ID, Target, TargetError, ToolResult, format_money, normalize_issues, parse_amount,
+    request_fingerprint, resolve_target,
 )
 from .control_store import SubmissionGuard
 from .rate_limit import RateLimits
@@ -234,6 +235,8 @@ class PricingService:
             target = _authorized_target(access, shop, seller_sku, marketplace, write=True)
             if not (_is_identifier(approval_id) and _is_identifier(operator_id)):
                 return tool_result("APPROVAL_REQUIRED", "缺少运营确认记录或操作人")
+            if len(approval_id) > MAX_APPROVAL_ID:
+                return tool_result("INVALID_ARGUMENT", f"审批编号超过 {MAX_APPROVAL_ID} 个字符")
             if not _is_identifier(request_id, 128) or type(dry_run) is not bool:
                 return tool_result("INVALID_ARGUMENT", "请求编号或试运行标记无效")
             price = parse_amount(new_price)

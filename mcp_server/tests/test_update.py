@@ -46,6 +46,14 @@ class UpdateTests(PricingCase):
         self.assertEqual(result["data"]["execution_status"], "REJECTED")
         self.assertEqual(self.update(request_id="r2", approval_id="new")["data"]["execution_status"], "SUBMITTED")
 
+    def test_fields_longer_than_the_database_columns_are_rejected(self):
+        self.target["seller_sku"] = "s" * 255
+        self.assertEqual(self.update(approval_id="a" * 128)["data"]["execution_status"], "SUBMITTED")
+        self.assertEqual(self.update(request_id="r2", approval_id="a" * 129)["code"], "INVALID_ARGUMENT")
+        self.target["seller_sku"] = "s" * 256
+        self.assertEqual(self.update(request_id="r3")["code"], "INVALID_ARGUMENT")
+        self.http.modify_price.assert_called_once()
+
     def test_recorded_submission_and_normalized_replay(self):
         self.assertEqual(self.update()["data"]["amazon_submission_id"], "s1")
         self.assertEqual(self.update(new_price="042.990")["data"]["execution_status"], "SUBMITTED")

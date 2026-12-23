@@ -8,6 +8,10 @@ from typing import TypedDict
 from config import MARKETPLACES, SHOPS
 
 
+# 与数据库列宽一致（db/migrations/V001__init.sql）：超长在入口拒绝，不能等写库时才失败。
+MAX_APPROVAL_ID, MAX_SELLER_SKU = 128, 255
+
+
 @dataclass(frozen=True)
 class Target:
     shop: str
@@ -34,6 +38,8 @@ class TargetError(ValueError):
 def resolve_target(shop: str, seller_sku: str, marketplace: str) -> Target:
     if not isinstance(seller_sku, str) or not seller_sku.strip() or seller_sku in {".", ".."}:
         raise TargetError("INVALID_ARGUMENT", "请提供有效的 Seller SKU")
+    if len(seller_sku) > MAX_SELLER_SKU:
+        raise TargetError("INVALID_ARGUMENT", f"Seller SKU 超过 {MAX_SELLER_SKU} 个字符")
     shop_code = SHOPS.get(shop)
     if shop_code is None:
         raise TargetError("UNSUPPORTED_SHOP", "店铺未配置")
@@ -113,6 +119,8 @@ class PricingTask:
 
     def normalized(self) -> tuple["PricingTask", Target, str]:
         target = resolve_target(self.shop, self.seller_sku, self.marketplace)
+        if isinstance(self.approval_id, str) and len(self.approval_id) > MAX_APPROVAL_ID:
+            raise TargetError("INVALID_ARGUMENT", f"审批编号超过 {MAX_APPROVAL_ID} 个字符")
         price = parse_amount(self.new_price)
         expected = parse_amount(self.expected_current_price) if self.expected_current_price is not None else None
         task = replace(
