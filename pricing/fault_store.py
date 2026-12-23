@@ -1,4 +1,4 @@
-"""Append-only fault facts, independent of the business SQLite connection."""
+"""Append-only fault facts, independent of the business database."""
 import json
 import logging
 from hashlib import sha256
@@ -15,8 +15,17 @@ def initial():
                 next_probe=None, last_probe=None, successes=0)
 
 
+LOCAL_VOLUME = "local"  # 本机试用目录的固定标识
+
+
+def local_journal(local_dir: Path) -> Path:
+    """未配置 WORKFLOW_STATE_DIR 时，本机试用的故障日志目录。"""
+    return Path(local_dir).absolute() / "faults"
+
+
 class FaultStore:
-    def __init__(self, path: Path, source: str, root=None, volume_id=None):
+    def __init__(self, root: Path, source: str, volume_id: str | None = None):
+        """volume_id 为空表示本机试用，目录可自动创建；正式目录必须给出卷标识，缺失即停止，绝不新建。"""
         self.lock = RLock()
         self.source = source
         self.prefix = "fault-" + sha256(source.encode()).hexdigest() + "-"
@@ -25,10 +34,8 @@ class FaultStore:
         self.synced = -1
         self.unsafe = False
         try:
-            if root is None:
-                # Local mode follows the existing database, never the system temp directory.
-                root = path.absolute().with_name(path.name + ".faults")
-                volume_id = "local-" + path.name
+            if volume_id is None:
+                volume_id = LOCAL_VOLUME
                 if not root.exists():
                     root.mkdir(mode=0o700, parents=True)
                     (root / ".volume-id").write_text(volume_id, encoding="utf8")

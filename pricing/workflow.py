@@ -361,7 +361,7 @@ class PricingWorkflow:
     def _verify(self, lease: WorkLease, deadline: float, permit=None) -> None:
         """在跨进程回查锁保护下执行单次 P3 回查。"""
         state = lease.state
-        with verification_guard(self.service.store.path, state.task.request_id) as guard:
+        with verification_guard(self.service.store.local_dir, state.task.request_id) as guard:
             self._verify_locked(lease, deadline, guard, permit)
 
     def _verify_locked(self, lease, deadline, guard, permit=None):

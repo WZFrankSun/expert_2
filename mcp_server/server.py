@@ -21,7 +21,10 @@ from integrations.result_http import ResultHttpClient
 from integrations.sp_http import SpHttpClient
 from pricing.db.instance_lock import InstanceLock, LockNotAcquired
 from pricing.db.pool import make_pool, open_connection
+from pricing.durable import DurableFiles, StateDirError
+from pricing.fault_store import LOCAL_VOLUME, FaultStore, local_journal
 from pricing.notice_delivery import NoticeWorker
+from pricing.notice_spool import damaged
 from pricing.notice_store import NoticeStore
 from pricing.notices import NoticeEvent, NoticeIngress
 from pricing.rate_limit import RateLimits
@@ -45,10 +48,9 @@ def _notice_spools(settings: Settings, service: PricingService) -> list[tuple[ob
         if policy.state_dir is not None:
             spools.append((policy.state_dir, policy.volume_id))
         else:
-            path = service.store.path
-            local = path.absolute().with_name(path.name + ".faults")
+            local = local_journal(service.store.local_dir)
             if local.exists():
-                spools.append((local, "local-" + path.name))
+                spools.append((local, LOCAL_VOLUME))
     if settings.spool_dir is not None and settings.volume_id is not None:
         spools.append((settings.spool_dir, settings.volume_id))
     unique = []
@@ -85,6 +87,30 @@ class _McpEndpoint:
             await response(scope, receive, send)
             return
         await self._sessions.handle_request(scope, receive, send)
+
+
+def _verify_state(settings: Settings, service: PricingService) -> None:
+    """启动前校验故障日志与通知暂存目录。任何问题都拒绝启动：丢失历史会让暂停状态和待补通知静默归零。"""
+    policy = settings.workflow_policy
+    directories = {}
+    if policy is not None:
+        label = "WORKFLOW_STATE_DIR"
+        if policy.state_dir is None:
+            label = "PRICING_LOCAL_DIR"
+            _LOG.warning("WORKFLOW_STATE_DIR is not set; fault journal stays under PRICING_LOCAL_DIR (local trial only)")
+            root, volume = local_journal(service.store.local_dir), None
+        else:
+            root, volume = policy.state_dir, policy.volume_id
+            directories[label] = DurableFiles(root, volume)
+            directories[label].ready(label)
+        if FaultStore(root, policy.source_id or settings.access.client_id, volume).unsafe:
+            raise StateDirError(f"{label} 故障日志损坏或不可读：{root}")
+    if settings.spool_dir is not None:
+        directories["NOTICE_SPOOL_DIR"] = DurableFiles(settings.spool_dir, settings.volume_id)
+        directories["NOTICE_SPOOL_DIR"].ready("NOTICE_SPOOL_DIR")
+    for label, files in directories.items():
+        if names := damaged(files):
+            raise StateDirError(f"{label} 有 {len(names)} 个暂存通知损坏：{files.root}（{names[0]}）")
 
 
 def _verify_schema(settings: Settings) -> None:
@@ -189,6 +215,7 @@ def build_app(
             raise
         try:
             await run_in_threadpool(_verify_schema, settings)
+            await run_in_threadpool(_verify_state, settings, service)
             service.store.recover_on_start()
             if workflow is not None:
                 await run_in_threadpool(_reconcile_notices, settings, service)

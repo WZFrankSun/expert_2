@@ -45,10 +45,6 @@ class Env:
     pool: Any
     local_dir: Path
 
-    @property
-    def path(self) -> Path:  # 本地状态锚点（故障日志、回查互斥），不是数据库文件
-        return self.local_dir / "pricing.state"
-
 
 @dataclass
 class Trace:

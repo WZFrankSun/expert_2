@@ -59,7 +59,7 @@ class LifecycleTests(MySQLTestCase):
         original = ExecutionStore.recover_on_start
 
         def recover(store):
-            recovered.append(store.path)
+            recovered.append(store.local_dir)
             return original(store)
 
         async def run(worker):
@@ -165,6 +165,60 @@ class LifecycleTests(MySQLTestCase):
         _, app = self.app()
         with TestClient(app):
             pass
+
+    def refuse(self, reason):
+        """启动必须失败且不执行启动恢复；错误里要能看出是哪个目录、什么问题。"""
+        from pricing.durable import StateDirError
+
+        _, app = self.app()
+        with patch.object(ExecutionStore, "recover_on_start") as recover:
+            with self.assertRaisesRegex(StateDirError, reason), TestClient(app):
+                pass
+        recover.assert_not_called()
+
+    def test_state_directory_problems_refuse_startup(self):
+        from pricing.fault_store import FaultStore
+
+        marker = self.volume / ".volume-id"
+        marker.write_text("another-volume", encoding="utf8")
+        self.refuse("WORKFLOW_STATE_DIR.*标识")
+        marker.write_text("life-volume", encoding="utf8")
+        with patch("pricing.durable.DurableFiles._write", side_effect=PermissionError("read-only")):
+            self.refuse("WORKFLOW_STATE_DIR.*不可写")
+
+        FaultStore(self.volume, "life", "life-volume").append("GET", 1.0, "AUTH", {"version": 0, "opened_at": 1.0})
+        journal = next(self.volume.glob("fault-*.json"))
+        saved = journal.read_bytes()
+        journal.write_bytes(saved + b"x")
+        self.refuse("WORKFLOW_STATE_DIR.*故障日志")
+        journal.write_bytes(saved)
+
+        store = NoticeStore(self.pool)
+        with patch.object(store, "insert", return_value=SaveReceipt.UNAVAILABLE):
+            NoticeIngress(store, self.volume, "life-volume").save(notice())
+        pending = next(self.volume.glob("*.pending"))
+        saved = pending.read_bytes()
+        pending.write_bytes(saved[:-1])
+        self.refuse("WORKFLOW_STATE_DIR.*通知")
+        self.assertEqual(pending.read_bytes(), saved[:-1], "损坏的文件要保留给人工核对")
+        pending.write_bytes(saved)
+
+        moved = self.volume.rename(self.root / "elsewhere")
+        self.refuse("WORKFLOW_STATE_DIR.*不存在")
+        self.assertFalse(self.volume.exists(), "正式目录缺失时不得自动新建")
+        moved.rename(self.volume)
+        _, app = self.app()
+        with patch.object(NoticeWorker, "run", lambda worker: asyncio.sleep(0)), TestClient(app):
+            pass
+
+    def test_local_mode_creates_its_own_directory_and_warns(self):
+        self.env = {k: v for k, v in self.env.items()
+                    if not k.startswith("EXCEPTION_") and k not in ("WORKFLOW_STATE_DIR", "NOTICE_VOLUME_ID")}
+        self.env["PRICING_LOCAL_DIR"] = str(self.root / "new" / "local")
+        _, app = self.app(PRICING_LOCAL_DIR=self.env["PRICING_LOCAL_DIR"])
+        with self.assertLogs("mcp_server.server", "WARNING") as logs, TestClient(app):
+            pass
+        self.assertIn("WORKFLOW_STATE_DIR", "".join(logs.output))
 
     def test_disabled_sender_still_keeps_notices(self):
         env = {k: v for k, v in self.env.items() if not k.startswith("EXCEPTION_")}

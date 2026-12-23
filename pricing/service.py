@@ -211,7 +211,7 @@ class PricingService:
         if request_id is not None:
             if not _is_identifier(request_id, 128):
                 return tool_result("INVALID_ARGUMENT", "请求编号无效")
-            with verification_guard(self.store.path, request_id) as guard:
+            with verification_guard(self.store.local_dir, request_id) as guard:
                 if guard is None:
                     return tool_result("VERIFICATION_BUSY", "该任务正在回查", retryable=True)
                 return self._verify(access.client_id, request_id, target)

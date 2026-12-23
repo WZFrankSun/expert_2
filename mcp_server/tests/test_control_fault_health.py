@@ -111,7 +111,7 @@ class FaultProbeTests(MySQLTestCase):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(__import__("shutil").rmtree, root, True)
         (root / ".volume-id").write_text("vol", encoding="utf8")
-        self.store = FaultStore(Path("unused.db"), "src", root, "vol")
+        self.store = FaultStore(root, "src", "vol")
         self.assertFalse(self.store.unsafe)
 
     def test_probe_replays_missing_facts_and_reads_back_token(self):

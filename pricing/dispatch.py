@@ -5,7 +5,7 @@ import logging
 
 from integrations.sp_http import UpstreamError
 from .db.errors import DB_ERRORS, is_outage
-from .fault_store import FaultStore
+from .fault_store import FaultStore, local_journal
 from .notice_store import NoticeStore
 from .notices import NoticeIngress, SystemEvents, SystemNoticePublisher
 from .faults import FaultController
@@ -26,8 +26,9 @@ class Dispatcher:
         workflow.service.backoff = next(iter(policy.submission_retry_delays), 2)
         self.waiting = {}
         self.read_probe = None
-        store = FaultStore(workflow.service.store.path, policy.source_id or workflow.access.client_id,
-                           policy.state_dir, policy.volume_id)
+        store = FaultStore(policy.state_dir or local_journal(workflow.service.store.local_dir),
+                           policy.source_id or workflow.access.client_id,
+                           policy.volume_id if policy.state_dir else None)
         workflow.store.faults = store
         workflow.store.policy = policy
         workflow.store.callback_enabled = workflow._result_client is not None

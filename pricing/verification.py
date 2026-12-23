@@ -106,9 +106,9 @@ class ReadGuard:
 
 
 @contextmanager
-def verification_guard(path: Path, request_id: str):
-    directory = path.with_name(path.name + ".verify")
-    directory.mkdir(mode=0o700, exist_ok=True)
+def verification_guard(local_dir: Path, request_id: str):
+    directory = local_dir / "verify"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     file = (directory / sha256(request_id.encode()).hexdigest()).open("a+b")
     try:
         if os.name == "nt":

@@ -21,6 +21,7 @@ class LifespanTests(MySQLTestCase):
     def setUp(self):
         super().setUp()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / ".volume-id").write_text("test-volume", encoding="utf8")  # 启动校验要求目录已按标识准备好
         self.registration = self.root / "source.json"
         self.registration.write_text(json.dumps(dict(source_id="dev", topic_instance_id="v1",
                                                      topic="prices", group_id="test", offsets={"0": 2})))
@@ -204,7 +205,6 @@ class LifespanTests(MySQLTestCase):
 
     def test_default_runtime_bootstrap_failure(self):
         # The default runtime uses the P1 ingress injected by build_app on the provisioned volume.
-        (self.root / ".volume-id").write_text("test-volume")
         dlq = AsyncMock()
         dlq.start.side_effect = PermissionError("test-only")
         stopped = threading.Event()

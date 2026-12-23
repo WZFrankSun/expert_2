@@ -20,7 +20,7 @@ class SystemNoticeTests(WorkflowCase):
     source = "offline-env"
 
     def build(self):
-        store = FaultStore(self.path, self.source)
+        store = FaultStore(self.local_dir / "faults", self.source)
         controller = FaultController(store, self.policy)
         notices = NoticeStore(self.pool)
         ingress = NoticeIngress(notices, store.files.root, store.files.volume_id)

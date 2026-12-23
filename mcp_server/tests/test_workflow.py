@@ -28,7 +28,6 @@ def response(status: int) -> requests.Response:
 class WorkflowCase(MySQLTestCase):
     def setUp(self):
         super().setUp()
-        self.path = self.local_dir / "pricing.state"  # 本地状态锚点（故障日志、回查互斥），不是数据库文件
         self.now = 100.0
         self.upstream = Mock(spec=SpHttpClient)
         self.upstream.get_item.return_value = quote("49.99")

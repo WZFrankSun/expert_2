@@ -105,8 +105,8 @@ class ExecutionStore:
 
     def __init__(self, pool: Pool, local_dir: Path):
         self.pool = pool
-        # 本地状态（回查互斥文件、故障日志）的锚点路径，不再是数据库文件；显式目录解耦见 Task 8。
-        self.path = Path(local_dir) / "pricing.state"
+        # 本机工作目录：回查互斥文件；未配置 WORKFLOW_STATE_DIR 时也存放试用故障日志。
+        self.local_dir = Path(local_dir)
 
     @staticmethod
     def _find(db: Tx, client_id: str, request_id: str, *, lock: bool = False):

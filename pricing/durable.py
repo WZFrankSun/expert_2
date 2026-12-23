@@ -3,6 +3,11 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from uuid import uuid4
+
+
+class StateDirError(RuntimeError):
+    """持久目录缺失、标识不符、不可写或内容损坏：拒绝启动，由人工核对。"""
 
 
 class DurableFiles:
@@ -71,6 +76,21 @@ class DurableFiles:
         self._barrier()
         if dest.read_bytes() != body:
             raise ValueError("Inconsistent persistent record")
+
+    def ready(self, label: str) -> None:
+        """启动前校验：目录已挂载、标识一致且可写。只报告问题，不创建目录。"""
+        if not self.root.is_dir():
+            raise StateDirError(f"{label} 不存在：{self.root}")
+        try:
+            self.check()
+        except (OSError, ValueError) as exc:
+            raise StateDirError(f"{label} 卷标识或目录权限不符：{self.root}") from exc
+        key = "startup-check-" + uuid4().hex
+        try:
+            self.publish(key, b"ok")
+            self.complete(key)
+        except (OSError, ValueError) as exc:
+            raise StateDirError(f"{label} 不可写：{self.root}") from exc
 
     def complete(self, key: str) -> None:
         self.check()
