@@ -79,7 +79,7 @@ class Tx:
 @contextmanager
 def tx(pool, *, request_lock=None, timeout=None):
     """显式事务，yield Tx。request_lock 给出请求编号时，在事务内持有同名 GET_LOCK，直到提交或回滚之后才释放。"""
-    with transaction(pool, timeout, advisory=None if request_lock is None else f"pricing_req:{request_lock}") as conn:
+    with transaction(pool, timeout, advisory=request_lock) as conn:
         t = Tx(conn)
         try:
             yield t

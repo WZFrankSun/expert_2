@@ -54,7 +54,7 @@ class OperationsTests(WorkflowCase):
             for delay in (2, 5, 10):
                 self.now += delay
                 self.assertTrue(self.workflow.run_once())
-        self.now += 999
+        # 重试预算用完即停；此后只由恢复周期重新拉起，见 test_storage_faults.RecoveryTests。
         self.assertFalse(self.workflow.run_once())
         history = self.admin().history(self.task.request_id)
         self.assertEqual(history[-1]["status"], "ISOLATED")

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from .contract import PricingTask, ToolResult
 from .control_store import ControlStore
+from .db.errors import TRANSIENT_NAMES, CommitUncertain
 from .db.pool import Pool
 from .db.tx import Tx, tx
 from .verification import effective_deadline, pause_delta
@@ -96,6 +97,7 @@ class WorkflowStore:
     def __init__(self, pool: Pool, *, clock: Callable[[], float] = time):
         self.pool = pool
         self._clock = clock
+        self._lost_claims: list[tuple[str, str]] = []
 
     @staticmethod
     def event(db, client_id, request_id, now, kind, status, detail=None, actor=None):
@@ -129,6 +131,9 @@ class WorkflowStore:
                     or outcome.get("marketplace") != state.task.marketplace):
                 return None
             return state
+        if row["fingerprint"] is None:
+            # 领取前就中断，尚无执行记录：没有 SUBMITTING 就不可能提交过，从预查重新开始。
+            return state if state.stage == "PRECHECK" and state.submission_t0 is None else None
         if state.task.normalized()[2] != row["fingerprint"]:
             return None
         data = json.loads(row["result"])["data"]
@@ -158,7 +163,7 @@ class WorkflowStore:
     def resume_storage_faults(self, client_id: str, now: float, timeout: float) -> None:
         """恢复最近一次持久化阶段，不重放已经完成的提交。"""
         with tx(self.pool) as db:
-            rows = db.execute("""
+            rows = db.execute(f"""
                 SELECT t.*, e.fingerprint, e.result, e.status, e.occupied, e.submission_t0 AS execution_t0
                 FROM pricing_tasks t LEFT JOIN executions e USING(client_id, request_id)
                 JOIN workflow_events f ON f.id = (
@@ -166,9 +171,9 @@ class WorkflowStore:
                     AND w.request_id=t.request_id AND w.kind='FAULT')
                 WHERE t.client_id=%s AND t.next_attempt_at IS NULL
                   AND t.delivery_status IN ('NOT_READY','PENDING','RESEND_PENDING')
-                  AND f.status='ISOLATED' AND f.detail='OperationalError'
+                  AND f.status='ISOLATED' AND f.detail IN ({", ".join(["%s"] * len(TRANSIENT_NAMES))})
                 FOR UPDATE OF t
-            """, (client_id,)).fetchall()
+            """, (client_id, *TRANSIENT_NAMES)).fetchall()
             for row in rows:
                 try:
                     state = self._resume_state(row, now, timeout)
@@ -401,6 +406,23 @@ class WorkflowStore:
 
     def claim_due(self, client_id: str, now: float, kind: str) -> WorkLease | None:
         """原子领取一条到期任务，通过 version + 唯一 token 防止并发重复领取。"""
+        token = uuid4().hex
+        try:
+            return self._claim_due(client_id, now, kind, token)
+        except CommitUncertain:
+            # 令牌可能已经写入，但没有线程拿到它；登记后由维护步骤释放，否则该任务再也不会被领取。
+            self._lost_claims.append((client_id, token))
+            raise
+
+    def release_lost_claims(self) -> None:
+        """释放提交结果不确定的领取。这些令牌从未交给工作线程，释放后按数据库中的阶段重新领取。"""
+        while self._lost_claims:
+            with tx(self.pool) as db:
+                db.execute("UPDATE pricing_tasks SET claim_token=NULL, version=version+1 "
+                           "WHERE client_id=%s AND claim_token=%s", self._lost_claims[0])
+            self._lost_claims.pop(0)
+
+    def _claim_due(self, client_id: str, now: float, kind: str, token: str) -> WorkLease | None:
         with tx(self.pool) as db:
             # 服务崩溃可能留下已受理但尚未安排首次回查的执行记录。
             paused, epoch = ControlStore.read(db)
@@ -411,7 +433,6 @@ class WorkflowStore:
                 state = read_state(row)
             except (TypeError, ValueError, KeyError, AttributeError, RecursionError) as exc:
                 raise InvalidTask(row) from exc
-            token = uuid4().hex
             updated = db.execute("""
                 UPDATE pricing_tasks SET claim_token=%s, version=version+1
                 WHERE client_id=%s AND request_id=%s AND stage=%s AND version=%s AND claim_token IS NULL

@@ -12,10 +12,13 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from .errors import CommitUncertain, DatabaseUnavailable, PoolClosed, PoolTimeout
+from .errors import AdvisoryLockTimeout, CommitUncertain, DatabaseUnavailable, PoolClosed, PoolTimeout
 
 STRICT_SQL_MODE = ("STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,"
                    "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION")
+ADVISORY_TIMEOUT = 10  # 等待事务级命名锁的上限（秒）
+# 命名锁最长 64 字符且整台服务器共用：对“库名 + 请求编号”取摘要，既不超长，也不会与同服务器的其他库互相阻塞。
+ADVISORY_NAME = "SHA2(CONCAT(DATABASE(), '|', %s), 256)"
 
 
 @dataclass(frozen=True)
@@ -132,16 +135,16 @@ class Pool:
         self._drop(conn)
         self._slots.release()
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def close(self) -> None:
         self._closed = True
         with self._lock:
             idle, self._idle = list(self._idle), deque()
         for conn in idle:
             self._drop(conn)
-
-
-class AdvisoryLockTimeout(RuntimeError):
-    """获取事务级命名锁超时。"""
 
 
 @contextmanager
@@ -159,7 +162,7 @@ def transaction(pool: Pool, timeout=None, *, advisory=None):
         conn.in_transaction = True
         if advisory is not None:
             with conn.raw.cursor() as cur:
-                cur.execute("SELECT GET_LOCK(%s, 10)", (advisory,))
+                cur.execute(f"SELECT GET_LOCK({ADVISORY_NAME}, %s)", (advisory, ADVISORY_TIMEOUT))
                 if cur.fetchone()[0] != 1:
                     raise AdvisoryLockTimeout(f"无法获得命名锁 {advisory}")
     except BaseException:
@@ -172,7 +175,7 @@ def transaction(pool: Pool, timeout=None, *, advisory=None):
         try:
             if advisory is not None:
                 with conn.raw.cursor() as cur:
-                    cur.execute("SELECT RELEASE_LOCK(%s)", (advisory,))
+                    cur.execute(f"SELECT RELEASE_LOCK({ADVISORY_NAME})", (advisory,))
                 conn.raw.commit()
             pool.release(conn)
         except Exception:  # noqa: BLE001

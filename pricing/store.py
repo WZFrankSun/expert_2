@@ -365,11 +365,10 @@ class ExecutionStore:
         """在正式提交事务中再次校验预查仍有效，并消费预查标记转为 SUBMITTING。"""
         owner = client_id, task.request_id
         with tx(self.pool) as db:
-            if not guard.allows(db, *owner):
-                return None
+            # 先锁任务行再校验：与取消互斥，校验通过后任务不会在本事务内被改动。
             epoch = db.execute("SELECT post_epoch FROM pricing_tasks WHERE client_id=%s AND request_id=%s FOR UPDATE",
                                owner).fetchone()[0]
-            if epoch is None:
+            if epoch is None or not guard.allows(db, *owner):
                 return None
             if self.cancellation_status(db, client_id, task) != "PRECHECK":
                 raise approval.ApprovalReviewRequired("Missing precheck ownership")
@@ -382,6 +381,22 @@ class ExecutionStore:
             if not self._put(db, *owner, "PRECHECK", "SUBMITTING", preview, False):
                 raise RuntimeError("Precheck lost ownership")
             return preview
+
+    def close_unsent(self, client_id: str, request_id: str) -> None:
+        """结束“SUBMITTING 落库结果不确定、但确定没有发出 POST”的请求。
+
+        加锁读会等待原事务真正结束：若 SUBMITTING 已生效，据实记为未发送的失败并归还审批与占用；
+        若未生效则保持原状，由正常重试继续。
+        """
+        with tx(self.pool) as db:
+            row = self._find(db, client_id, request_id, lock=True)
+            if row is None or row["status"] != "SUBMITTING":
+                return
+            result: ToolResult = {
+                "ok": False, "code": "PRICE_UPDATE_FAILED", "message": "提交前数据库异常，已确认未发送改价请求",
+                "retryable": False, "data": {**_record(row).result["data"], "execution_status": "FAILED"},
+            }
+            self._put(db, client_id, request_id, "SUBMITTING", "FAILED", result, False, True)
 
     def save_receipt(self, client_id: str, request_id: str, receipt: SubmissionReceipt) -> bool:
         """保存一次正式提交受理回执，校验状态与计时字段的一致性。"""
@@ -419,6 +434,10 @@ class ExecutionStore:
                 return False
             saved = self._put(db, client_id, request_id, expected_status, status, result, retry_precheck,
                               known_not_submitted)
+            if saved and retry_precheck:
+                # 释放占用即作废已暂存的预查，否则任务会带着旧标记进入提交并被判为证据不足。
+                db.execute("UPDATE pricing_tasks SET post_epoch=NULL "
+                           "WHERE client_id=%s AND request_id=%s AND post_epoch IS NOT NULL", (client_id, request_id))
             if saved and ready_at is not None:
                 # 价格快照保存在 executions.result 中；这里只释放任务步骤，不释放商品占用。
                 db.execute("""UPDATE pricing_tasks SET post_epoch=%s, ready_at=%s, fault_version=0, claim_token=NULL,

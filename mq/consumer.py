@@ -6,7 +6,7 @@ from contextlib import AsyncExitStack
 from itertools import count
 from time import monotonic, time
 
-from pricing.db.errors import DB_ERRORS, OPERATIONAL_ERRORS
+from pricing.db.errors import DB_ERRORS, is_transient
 from pricing.db.tx import tx
 from pricing.store import InvalidStoredRequest
 
@@ -354,7 +354,7 @@ class KafkaRuntime:
                 except Exception as exc:
                     self.health.observe(time(), {}, running=False, last_poll=self.health.last_poll)
                     if not (getattr(exc, "retriable", False)
-                            or isinstance(exc, (TimeoutError, *OPERATIONAL_ERRORS))):
+                            or isinstance(exc, TimeoutError) or is_transient(exc)):
                         _LOG.error("kafka_runtime_unavailable reason=%s", type(exc).__name__)
                         return
                     retry.fail(monotonic(), "kafka_start")

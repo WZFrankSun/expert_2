@@ -4,7 +4,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import logging
 
 from integrations.sp_http import UpstreamError
-from .db.errors import DB_ERRORS
+from .db.errors import DB_ERRORS, is_outage
 from .fault_store import FaultStore
 from .notice_store import NoticeStore
 from .notices import NoticeIngress, SystemEvents, SystemNoticePublisher
@@ -50,7 +50,7 @@ class Dispatcher:
             if future.done():
                 del self.active[future]
                 error = future.exception()
-                if isinstance(error, DB_ERRORS):
+                if is_outage(error):
                     self.faults.observe("DB", "DB_ERROR", self.workflow._clock())
                 self.workflow._completed(lease, error)
 
@@ -108,8 +108,9 @@ class Dispatcher:
             if not self.database_ready(now):
                 return 0
             return self._tick(now)
-        except DB_ERRORS:
-            self.faults.observe("DB", "DB_ERROR", now)
+        except DB_ERRORS as error:
+            if is_outage(error):
+                self.faults.observe("DB", "DB_ERROR", now)
             raise
 
     def database_ready(self, now):

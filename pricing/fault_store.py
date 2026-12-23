@@ -30,7 +30,7 @@ class FaultStore:
                 root = path.absolute().with_name(path.name + ".faults")
                 volume_id = "local-" + path.name
                 if not root.exists():
-                    root.mkdir(mode=0o700)
+                    root.mkdir(mode=0o700, parents=True)
                     (root / ".volume-id").write_text(volume_id, encoding="utf8")
             self.files = DurableFiles(root, volume_id)
             self.files.check()

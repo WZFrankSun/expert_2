@@ -16,9 +16,12 @@ class ControlStore:
         self.pool = pool
 
     @staticmethod
-    def read(db: Tx, *, lock: bool = False) -> tuple[bool, int]:
-        """workflow_controls 固定单行 id=1，由建表脚本写入。"""
-        row = db.execute("SELECT paused, epoch FROM workflow_controls WHERE id=1" + (" FOR UPDATE" if lock else "")).fetchone()
+    def read(db: Tx, *, lock: str = "") -> tuple[bool, int]:
+        """workflow_controls 固定单行 id=1，由建表脚本写入。
+
+        lock="FOR UPDATE" 用于修改；lock="FOR SHARE" 用于提交前校验，使暂停命令等待在途的提交事务结束。
+        """
+        row = db.execute("SELECT paused, epoch FROM workflow_controls WHERE id=1 " + lock).fetchone()
         return (bool(row[0]), row[1]) if row else (False, 0)
 
     def current(self) -> tuple[bool, int]:
@@ -29,7 +32,7 @@ class ControlStore:
         if type(paused) is not bool or not actor.strip() or len(actor) > 128 or not actor.isprintable():
             raise ValueError("A boolean pause state and printable operator are required")
         with tx(self.pool) as db:
-            previous, epoch = self.read(db, lock=True)
+            previous, epoch = self.read(db, lock="FOR UPDATE")
             at = time()
             epoch += int(previous != paused)
             db.execute("UPDATE workflow_controls SET paused=%s, epoch=%s, actor=%s, event_at=%s WHERE id=1",
@@ -117,7 +120,7 @@ class SubmissionGuard:
     token: str
 
     def allows(self, db: Tx, client_id: str, request_id: str) -> bool:
-        if ControlStore.read(db) != (False, self.epoch):
+        if ControlStore.read(db, lock="FOR SHARE") != (False, self.epoch):
             return False
         return db.execute("""
             SELECT 1 FROM pricing_tasks WHERE client_id=%s AND request_id=%s AND stage='PRECHECK'

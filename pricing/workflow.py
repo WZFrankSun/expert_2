@@ -16,7 +16,7 @@ from .contract import ToolResult
 from .dispatch import Dispatcher
 from .control_store import SubmissionGuard
 from .service import ClientAccess, PricingService, is_price_rejection
-from .db.errors import DB_ERRORS, OPERATIONAL_ERRORS
+from .db.errors import DB_ERRORS, fault_name, is_outage, is_transient
 from .verification import effective_deadline, verification_due, verification_guard
 from .workflow_store import WorkLease, InvalidTask, PricingTask, TaskState, WorkflowStore
 
@@ -31,7 +31,7 @@ _AWAITING_VERIFICATION = {"SUBMITTED", "UNKNOWN"}
 _IDLE_INTERVAL = 0.25
 # 任务异常时的有限退避间隔（秒），耗尽后转入隔离。
 _FAULT_DELAYS = (2.0, 5.0, 10.0)
-# 定期尝试恢复因 SQLite OperationalError 隔离的任务，间隔 30 秒。
+# 定期尝试恢复因可恢复的数据库故障而隔离的任务，间隔 30 秒。
 _RECOVERY_INTERVAL = 30.0
 # 同商品被其他任务占有时，排队任务再次检查占用的等待秒数。
 _LISTING_WAIT = 2.0
@@ -155,9 +155,9 @@ class PricingWorkflow:
                 try:
                     processed = await to_thread.run_sync(self._poll, dispatcher)
                 except Exception as exc:
-                    if isinstance(exc, DB_ERRORS):
+                    if is_outage(exc):
                         dispatcher.faults.observe("DB", "DB_ERROR", self._clock())
-                    if isinstance(exc, DB_ERRORS) and not isinstance(exc, OPERATIONAL_ERRORS):
+                    if isinstance(exc, DB_ERRORS) and not is_transient(exc):
                         self._errors += 1
                         _LOG.critical("Database integrity uncertain; manual review required")
                         return
@@ -166,12 +166,12 @@ class PricingWorkflow:
                     self._errors += 1
                     _LOG.error("workflow storage failure count=%d error=%s", failures, type(exc).__name__)
                     if failures > len(_FAULT_DELAYS):
-                        if isinstance(exc, OPERATIONAL_ERRORS):
+                        if is_transient(exc):
                             await sleep(_RECOVERY_INTERVAL)
                             continue
                         _LOG.critical("workflow suspended until service restart")
                         return
-                    await sleep(self._policy.fault_probe_interval if isinstance(exc, OPERATIONAL_ERRORS)
+                    await sleep(self._policy.fault_probe_interval if is_outage(exc)
                                 else _FAULT_DELAYS[failures - 1])
                     continue
                 failures = 0
@@ -206,7 +206,8 @@ class PricingWorkflow:
         return worked
 
     def _maintain(self, now):
-        """每次领取任务前的维护：补写暂存故障、定期恢复因存储异常隔离的任务。"""
+        """每次领取任务前的维护：释放丢失的领取、补写暂存故障、定期恢复因存储异常隔离的任务。"""
+        self.store.release_lost_claims()
         if self._pending_fault is not None:
             self._flush_fault()
         if now >= self._recovery_due:
@@ -257,10 +258,10 @@ class PricingWorkflow:
         """记录任务异常，先暂存故障事实并立即尝试落库。"""
         self._errors += 1
         # 只有瞬时错误才允许有限重试，其余错误直接隔离等人工排查。
-        transient = isinstance(exc, (*OPERATIONAL_ERRORS, TimeoutError, ConnectionError))
+        transient = is_transient(exc) or isinstance(exc, (TimeoutError, ConnectionError))
         # 如果任务写库和故障日志都失败，则只重试日志，不再领取新任务；
         # 进程在此期间丢失时，由启动恢复兜底。
-        self._pending_fault = request_id, self._clock(), type(exc).__name__, transient, version, token
+        self._pending_fault = request_id, self._clock(), fault_name(exc), transient, version, token
         self._flush_fault()
 
     def _flush_fault(self) -> None:
