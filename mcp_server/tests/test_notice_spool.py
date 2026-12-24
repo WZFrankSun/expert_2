@@ -4,20 +4,22 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from dbcase import MySQLTestCase
 from pricing import notices
 from pricing.notice_store import NoticeStore
 from test_notice_store import event
 
 
-class SpoolTests(unittest.TestCase):
+class SpoolTests(MySQLTestCase):
     def setUp(self):
+        super().setUp()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         self.volume = root / "volume"
         self.volume.mkdir(mode=0o700)
         (self.volume / ".volume-id").write_text("test")
-        self.store = NoticeStore(root / "test.db")
+        self.store = NoticeStore(self.pool)
         self.assertTrue(hasattr(notices, "NoticeIngress"))
         self.ingress = self.restart()
 

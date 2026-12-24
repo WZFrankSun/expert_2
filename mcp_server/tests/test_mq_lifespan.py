@@ -8,23 +8,26 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from starlette.testclient import TestClient
 
+from dbcase import MySQLTestCase
 from mcp_server.server import build_app
 from mcp_server.settings import load_settings
 from mq.consumer import KafkaRuntime
 from mq.contract import Record
 from pricing.service import PricingService
-from pricing.store import ExecutionStore
+from pricing.db.instance_lock import InstanceLock, LockNotAcquired
 
 
-class LifespanTests(unittest.TestCase):
+class LifespanTests(MySQLTestCase):
     def setUp(self):
+        super().setUp()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / ".volume-id").write_text("test-volume", encoding="utf8")  # 启动校验要求目录已按标识准备好
         self.registration = self.root / "source.json"
         self.registration.write_text(json.dumps(dict(source_id="dev", topic_instance_id="v1",
                                                      topic="prices", group_id="test", offsets={"0": 2})))
         self.env = dict(SP_BASE_URL="https://invalid.example", SP_API_KEY="test",
                         MCP_CLIENT_ID="test", MCP_CLIENT_TOKEN="client",
-                        MCP_DB_PATH=str(self.root / "test.sqlite"), WORKFLOW_ENABLED="true",
+                        **self.db_env(), WORKFLOW_ENABLED="true",
                         MCP_READ_ENABLED="true", MCP_WRITE_ENABLED="true",
                         MCP_ALLOWED_SHOPS="H4-A1", MCP_ALLOWED_MARKETPLACES="FR",
                         KAFKA_ENABLED="true", KAFKA_TOPIC="prices", KAFKA_GROUP_ID="test",
@@ -35,7 +38,7 @@ class LifespanTests(unittest.TestCase):
                         NOTICE_SPOOL_DIR=str(self.root), NOTICE_VOLUME_ID="test-volume",
                         MONITORING_ENABLED="true", MONITORING_TOKEN="observe")
         self.settings = load_settings(self.env)
-        self.store = ExecutionStore(self.settings.db_path)
+        self.store = self.execution_store()
         self.service = PricingService(Mock(), self.store)
 
     def test_shared_service_and_shutdown(self):
@@ -48,9 +51,8 @@ class LifespanTests(unittest.TestCase):
 
         async def drain():
             order.append("drain")
-            with self.assertRaises(RuntimeError):
-                with self.store.serving():
-                    self.fail("service owner released too early")
+            with self.assertRaises(LockNotAcquired):  # 此时仍持有单活实例锁，不能被第二个实例拿走
+                InstanceLock(self.settings.mysql, "serving").acquire()
 
         runtime.run, runtime.drain = run, drain
         app = build_app(self.settings, self.service, kafka_runtime=runtime)
@@ -63,8 +65,9 @@ class LifespanTests(unittest.TestCase):
                 self.assertEqual(client.get("/health/live", headers={"Authorization": "Bearer observe"}).status_code, 200)
                 recover.assert_called_once()
         self.assertEqual(order, ["run", "drain"])
-        with self.store.serving():
-            pass
+        released = InstanceLock(self.settings.mysql, "serving")
+        released.acquire()  # 应用退出后实例锁已释放
+        released.release()
 
     def test_one_sender_and_shared_notice_store(self):
         from pricing.notices import NoticeEvent
@@ -202,7 +205,6 @@ class LifespanTests(unittest.TestCase):
 
     def test_default_runtime_bootstrap_failure(self):
         # The default runtime uses the P1 ingress injected by build_app on the provisioned volume.
-        (self.root / ".volume-id").write_text("test-volume")
         dlq = AsyncMock()
         dlq.start.side_effect = PermissionError("test-only")
         stopped = threading.Event()

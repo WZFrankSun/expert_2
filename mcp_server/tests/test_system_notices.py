@@ -1,7 +1,7 @@
 """P1 fault transitions become one durable notice each, through the shared P1/P3 ingress."""
 
 import json
-import sqlite3
+import pymysql
 from contextlib import closing
 from unittest.mock import patch
 
@@ -12,6 +12,7 @@ from pricing.faults import FaultController
 from pricing.notice_delivery import NoticeWorker
 from pricing.notice_store import NoticeStore
 from pricing.notices import NoticeIngress, SaveReceipt, SystemEvents, SystemNoticePublisher
+from pricing.db.tx import tx
 from test_workflow import WorkflowCase
 
 
@@ -19,19 +20,17 @@ class SystemNoticeTests(WorkflowCase):
     source = "offline-env"
 
     def build(self):
-        store = FaultStore(self.path, self.source)
+        store = FaultStore(self.local_dir / "faults", self.source)
         controller = FaultController(store, self.policy)
-        notices = NoticeStore(self.path)
+        notices = NoticeStore(self.pool)
         ingress = NoticeIngress(notices, store.files.root, store.files.volume_id)
         return controller, SystemNoticePublisher(store, ingress, SystemEvents(self.source)), notices
 
     def rows(self):
-        with closing(sqlite3.connect(self.path)) as db:
-            db.row_factory = sqlite3.Row
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if "exception_notices" not in tables:
-                return []
-            return [dict(r) for r in db.execute("SELECT event_id, original, status FROM exception_notices ORDER BY rowid")]
+        with tx(self.pool) as db:
+            # 按首次落库（STORED 审计事件）顺序返回，等价于原来的 rowid 顺序。
+            return [dict(r) for r in db.execute("""SELECT n.event_id, n.original, n.status FROM exception_notices n
+                JOIN exception_notice_events h ON h.event_id=n.event_id AND h.action='STORED' ORDER BY h.id""")]
 
     def payloads(self):
         from pricing.notices import NoticeEvent

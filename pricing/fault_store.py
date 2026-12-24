@@ -1,12 +1,12 @@
-"""Append-only fault facts, independent of the business SQLite connection."""
+"""Append-only fault facts, independent of the business database."""
 import json
 import logging
-from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
 
+from .db.tx import tx
 from .durable import DurableFiles
 
 
@@ -15,8 +15,17 @@ def initial():
                 next_probe=None, last_probe=None, successes=0)
 
 
+LOCAL_VOLUME = "local"  # 本机试用目录的固定标识
+
+
+def local_journal(local_dir: Path) -> Path:
+    """未配置 WORKFLOW_STATE_DIR 时，本机试用的故障日志目录。"""
+    return Path(local_dir).absolute() / "faults"
+
+
 class FaultStore:
-    def __init__(self, path: Path, source: str, root=None, volume_id=None):
+    def __init__(self, root: Path, source: str, volume_id: str | None = None):
+        """volume_id 为空表示本机试用，目录可自动创建；正式目录必须给出卷标识，缺失即停止，绝不新建。"""
         self.lock = RLock()
         self.source = source
         self.prefix = "fault-" + sha256(source.encode()).hexdigest() + "-"
@@ -25,12 +34,10 @@ class FaultStore:
         self.synced = -1
         self.unsafe = False
         try:
-            if root is None:
-                # Local mode follows the existing database, never the system temp directory.
-                root = path.absolute().with_name(path.name + ".faults")
-                volume_id = "local-" + path.name
+            if volume_id is None:
+                volume_id = LOCAL_VOLUME
                 if not root.exists():
-                    root.mkdir(mode=0o700)
+                    root.mkdir(mode=0o700, parents=True)
                     (root / ".volume-id").write_text(volume_id, encoding="utf8")
             self.files = DurableFiles(root, volume_id)
             self.files.check()
@@ -103,28 +110,33 @@ class FaultStore:
             return False
         return True
 
-    def sync(self, connect):
+    def sync(self, pool):
         with self.lock:
             if self.synced != len(self.events) and self.verified():
-                if self.probe_database(connect):
+                if self.probe_database(pool):
                     self.synced = len(self.events)
 
-    def probe_database(self, connect):
-        """A committed write plus readback, including replay of every missing fact."""
-        with self.lock, closing(connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("SELECT 1 FROM pricing_tasks LIMIT 1")
-            db.execute("""CREATE TABLE IF NOT EXISTS fault_facts (
-                source TEXT, seq INTEGER, body TEXT, PRIMARY KEY(source, seq))""")
-            saved = db.execute("SELECT seq,body FROM fault_facts WHERE source=? ORDER BY seq DESC LIMIT 1",
-                               (self.source,)).fetchone()
-            count = saved[0] if saved else 0
-            if count and (count > len(self.events) or json.loads(saved[1]) != self.events[count-1]):
-                self.stop()
-                return False
-            db.executemany("INSERT INTO fault_facts VALUES (?,?,?)",
-                           [(self.source, e["sequence"], json.dumps(e)) for e in self.events[count:]])
-            db.execute("CREATE TABLE IF NOT EXISTS fault_probe (source TEXT PRIMARY KEY, token TEXT)")
-            token = uuid4().hex
-            db.execute("INSERT OR REPLACE INTO fault_probe VALUES (?,?)", (self.source, token))
-            return db.execute("SELECT token FROM fault_probe WHERE source=?", (self.source,)).fetchone()[0] == token
+    def probe_database(self, pool):
+        """一次已提交的写入加回读，并补写所有缺失的故障事实。
+
+        写入事务提交后，用另一个新事务回读 token：提交结果不确定（CommitUncertain）时不会当作成功，
+        调用方按数据库故障处理；下一轮探测会重新补写并回读。
+        """
+        with self.lock:
+            with tx(pool) as db:
+                db.execute("SELECT 1 FROM pricing_tasks LIMIT 1")
+                saved = db.execute("SELECT seq,body FROM fault_facts WHERE source=%s ORDER BY seq DESC LIMIT 1",
+                                   (self.source,)).fetchone()
+                count = saved[0] if saved else 0
+                if count and (count > len(self.events) or json.loads(saved[1]) != self.events[count-1]):
+                    self.stop()
+                    return False
+                if self.events[count:]:
+                    db.executemany("INSERT INTO fault_facts (source, seq, body) VALUES (%s,%s,%s)",
+                                   [(self.source, e["sequence"], json.dumps(e)) for e in self.events[count:]])
+                token = uuid4().hex
+                db.execute("INSERT INTO fault_probe (source, token) VALUES (%s,%s) AS new "
+                           "ON DUPLICATE KEY UPDATE token=new.token", (self.source, token))
+            with tx(pool) as db:
+                row = db.execute("SELECT token FROM fault_probe WHERE source=%s", (self.source,)).fetchone()
+            return row is not None and row[0] == token

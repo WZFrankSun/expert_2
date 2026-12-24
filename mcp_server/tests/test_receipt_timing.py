@@ -1,7 +1,8 @@
-import sqlite3
+import pymysql
 from contextlib import closing
 from dataclasses import asdict
 from unittest.mock import patch
+from pricing.db.tx import tx
 
 from integrations.sp_http import SubmissionResponse, UpstreamError
 from test_workflow import WorkflowCase, quote
@@ -56,16 +57,20 @@ class ReceiptTests(WorkflowCase):
         self.receiver.post.assert_called_once()
 
     def test_retry_uses_original_time_and_atomic_write(self):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("""CREATE TRIGGER reject_t0 BEFORE UPDATE OF submission_t0 ON pricing_tasks
-                         BEGIN SELECT RAISE(ABORT, 'no write'); END""")
-        with self.assertRaises(sqlite3.IntegrityError):
+        self.direct("""CREATE TRIGGER reject_t0 BEFORE UPDATE ON pricing_tasks FOR EACH ROW
+                       FOLLOWS invalidate_work_claim
+                       BEGIN
+                           IF NOT (NEW.submission_t0 <=> OLD.submission_t0) THEN
+                               SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'no write';
+                           END IF;
+                       END""")
+        self.addCleanup(self.direct, "DROP TRIGGER IF EXISTS reject_t0")
+        with self.assertRaises(pymysql.MySQLError):
             self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
         record = self.pricing.store.get(self.access.client_id, self.task.request_id)
         self.assertEqual(record.status, "SUBMITTING")
         self.assertIsNone(record.submission_t0)
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("DROP TRIGGER reject_t0")
+        self.direct("DROP TRIGGER reject_t0")
         self.now = 10
         self.pricing.flush_receipt(self.access.client_id, self.task.request_id)
         self.assertEqual(self.workflow.get(self.task.request_id).submission_t0, 0)

@@ -1,22 +1,20 @@
 import json
-import sqlite3
-import tempfile
-from contextlib import closing
+import pymysql
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
-from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import Mock, patch
 
 import requests
 
+from dbcase import MySQLTestCase
 from integrations.result_http import ResultHttpClient
 from integrations.sp_http import SpHttpClient, UpstreamError
 from pricing.service import ClientAccess, PricingService
-from pricing.store import ExecutionStore
 from pricing.workflow import PricingWorkflow, WorkflowPolicy
 from pricing.workflow_store import PricingTask
+from pricing.db.tx import tx
 from test_update import quote
 
 
@@ -27,10 +25,9 @@ def response(status: int) -> requests.Response:
     return reply
 
 
-class WorkflowCase(unittest.TestCase):
+class WorkflowCase(MySQLTestCase):
     def setUp(self):
-        directory = self.enterContext(tempfile.TemporaryDirectory())
-        self.path = Path(directory) / "pricing.sqlite3"
+        super().setUp()
         self.now = 100.0
         self.upstream = Mock(spec=SpHttpClient)
         self.upstream.get_item.return_value = quote("49.99")
@@ -47,9 +44,8 @@ class WorkflowCase(unittest.TestCase):
         self.restart()
 
     def restart(self):
-        self.pricing = PricingService(self.upstream, ExecutionStore(self.path), clock=lambda: self.now)
-        with self.pricing.store.serving():
-            self.pricing.store.recover_on_start()
+        self.pricing = PricingService(self.upstream, self.execution_store(), clock=lambda: self.now)
+        self.pricing.store.recover_on_start()
         client = ResultHttpClient("http://receiver.invalid/mocked-results", session=self.receiver)
         self.workflow = PricingWorkflow(self.pricing, self.access, client, policy=self.policy, clock=lambda: self.now)
 
@@ -167,7 +163,7 @@ class WorkflowTests(WorkflowCase):
 
     def test_double_precheck_write_failure_then_concurrent_replay(self):
         self.workflow.enqueue(self.task)
-        with patch.object(self.pricing.store, "put_result", side_effect=sqlite3.OperationalError()) as writes:
+        with patch.object(self.pricing.store, "put_result", side_effect=pymysql.err.OperationalError()) as writes:
             self.run_step()
         self.assertEqual(writes.call_count, 2)
         self.upstream.modify_price.assert_not_called()
@@ -195,7 +191,7 @@ class WorkflowTests(WorkflowCase):
 
         def fail_outcome(state, **kwargs):
             if state.outcome:
-                raise sqlite3.OperationalError("outcome unavailable")
+                raise pymysql.err.OperationalError("outcome unavailable")
             return save(state, **kwargs)
 
         with patch.object(self.workflow.store, "save", fail_outcome):
@@ -231,7 +227,7 @@ class WorkflowTests(WorkflowCase):
                 self.upstream.get_item.return_value = quote("42.99" if status == "NO_CHANGE" else "49.99")
                 self.upstream.modify_price.side_effect = [response_body]
                 self.workflow.enqueue(self.task)
-                with patch.object(self.workflow.store, "save", side_effect=sqlite3.OperationalError()):
+                with patch.object(self.workflow.store, "save", side_effect=pymysql.err.OperationalError()):
                     for delay in (0, 2, 5, 10):
                         self.run_step(delay)
                 self.restart()
@@ -254,7 +250,7 @@ class WorkflowTests(WorkflowCase):
     def test_recovered_task_gets_fresh_fault_budget(self):
         self._isolate_receipt()
         self.restart()
-        with patch.object(self.workflow.store, "save", side_effect=sqlite3.OperationalError()):
+        with patch.object(self.workflow.store, "save", side_effect=pymysql.err.OperationalError()):
             for delay, expected in ((0, 2), (2, 5), (5, 10)):
                 self.assertEqual(self.run_step(delay).next_attempt_at, self.now + expected)
         self.upstream.get_item.return_value = quote("42.99")
@@ -264,10 +260,10 @@ class WorkflowTests(WorkflowCase):
 
     def test_successful_step_resets_consecutive_storage_errors(self):
         self.workflow.enqueue(self.task)
-        with patch.object(self.workflow.store, "save", side_effect=sqlite3.OperationalError()):
+        with patch.object(self.workflow.store, "save", side_effect=pymysql.err.OperationalError()):
             self.run_step()
         self.run_step(2)
-        with patch.object(self.workflow.store, "save", side_effect=sqlite3.OperationalError()):
+        with patch.object(self.workflow.store, "save", side_effect=pymysql.err.OperationalError()):
             self.assertEqual(self.run_step(2).next_attempt_at, self.now + 2)
         self.upstream.modify_price.assert_called_once()
 
@@ -276,7 +272,7 @@ class WorkflowTests(WorkflowCase):
         self.run_step()
         self.upstream.get_item.return_value = quote("42.99")
         original = self.run_step(2).outcome
-        with patch.object(self.workflow.store, "save", side_effect=sqlite3.OperationalError()):
+        with patch.object(self.workflow.store, "save", side_effect=pymysql.err.OperationalError()):
             for delay in (0, 2, 5, 10):
                 state = self.run_step(delay)
         self.assertIsNone(state.next_attempt_at)
@@ -293,7 +289,7 @@ class WorkflowTests(WorkflowCase):
 
         def fail(*args, **kwargs):
             if args[3] == status:
-                raise sqlite3.OperationalError("simulated write failure")
+                raise pymysql.err.OperationalError("simulated write failure")
             return save(*args, **kwargs)
 
         return patch.object(self.pricing.store, "put_result", fail)
@@ -337,8 +333,7 @@ class WorkflowTests(WorkflowCase):
 
     def test_corrupt_isolated_receipt_stays_isolated(self):
         self._isolate_receipt()
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE pricing_tasks SET task='broken'")
+        self.direct("UPDATE pricing_tasks SET task='broken'")
         self.restart()
         self.assertFalse(self.workflow.run_once())
         self.upstream.modify_price.assert_called_once()
@@ -349,8 +344,7 @@ class WorkflowTests(WorkflowCase):
         self.workflow.enqueue(self.task)
         with self._fail_transition("SUBMITTED"):
             self.run_step()
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE pricing_tasks SET verification_deadline=?", (self.now + 60,))
+        self.direct("UPDATE pricing_tasks SET verification_deadline=%s", (self.now + 60,))
         self._assert_restart_requires_manual_check()
 
     def test_pending_submission_restart_cannot_reset_window(self):
@@ -361,7 +355,7 @@ class WorkflowTests(WorkflowCase):
             return {"status": "ACCEPTED", "submissionId": "s1"}
 
         self.upstream.modify_price.side_effect = accepted
-        with self._fail_transition("SUBMITTED"), self.assertRaises(sqlite3.OperationalError):
+        with self._fail_transition("SUBMITTED"), self.assertRaises(pymysql.err.OperationalError):
             self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
         self._assert_restart_requires_manual_check()
 
@@ -416,7 +410,7 @@ class WorkflowTests(WorkflowCase):
         def interrupt_write(*args, **kwargs):
             if args[3] == "SUBMITTED" and len(failures) < count:
                 failures.append(True)
-                raise sqlite3.OperationalError("temporary write failure")
+                raise pymysql.err.OperationalError("temporary write failure")
             return save(*args, **kwargs)
 
         with patch.object(self.pricing.store, "put_result", interrupt_write):
@@ -483,8 +477,7 @@ class WorkflowTests(WorkflowCase):
         state = self.run_step()
         self.assertEqual(state.outcome["status"], "UNKNOWN")
         self.assertIsNone(state.verification_deadline)
-        with closing(sqlite3.connect(self.path)) as db:
-            self.assertEqual(db.execute("SELECT occupied FROM executions").fetchone()[0], 1)
+        self.assertEqual(self.direct("SELECT occupied FROM executions")[0][0], 1)
         self.upstream.get_item.assert_called_once()
         self.upstream.modify_price.assert_called_once()
 
@@ -705,13 +698,13 @@ class WorkflowTests(WorkflowCase):
         self.workflow.enqueue(self.task)
         for delay in (0, 2, 5):
             self.run_step(delay)
-        with closing(sqlite3.connect(self.path)) as db:
-            db.execute("""CREATE TRIGGER stop_save BEFORE UPDATE ON pricing_tasks
-                          BEGIN SELECT RAISE(ABORT, 'simulated failure'); END""")
-            with self.assertRaises(sqlite3.IntegrityError):
-                self.run_step(10)
-            self.assertEqual(db.execute("SELECT status, retry_precheck FROM executions").fetchone(), ("PRECHECK", 1))
-            self.assertIsNone(db.execute("SELECT 1 FROM execution_events WHERE status='FAILED'").fetchone())
+        self.direct("""CREATE TRIGGER stop_save BEFORE UPDATE ON pricing_tasks FOR EACH ROW
+                       FOLLOWS invalidate_work_claim SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'simulated failure'""")
+        self.addCleanup(self.direct, "DROP TRIGGER IF EXISTS stop_save")
+        with self.assertRaises(pymysql.MySQLError):
+            self.run_step(10)
+        self.assertEqual(tuple(self.direct("SELECT status, retry_precheck FROM executions")[0]), ("PRECHECK", 1))
+        self.assertEqual(self.direct("SELECT 1 FROM execution_events WHERE status='FAILED'"), ())
         self.assertIsNone(self.workflow.get(self.task.request_id).outcome)
         self.receiver.post.assert_not_called()
 
@@ -756,8 +749,7 @@ class WorkflowTests(WorkflowCase):
         access = replace(self.access, allowed_marketplaces=frozenset({"GB"}))
         worker = PricingWorkflow(self.pricing, access, clock=lambda: self.now)
         worker.enqueue(canonical)
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE pricing_tasks SET task = ?", (json.dumps(asdict(legacy)),))
+        self.direct("UPDATE pricing_tasks SET task = %s", (json.dumps(asdict(legacy)),))
         self.assertEqual(worker.enqueue(canonical).task, legacy)
         self.pricing.update_price(access, **asdict(canonical), dry_run=False)
         self.assertTrue(worker.run_once())
@@ -768,9 +760,8 @@ class WorkflowTests(WorkflowCase):
         self.upstream.get_item.side_effect = UpstreamError("timeout")
         self.workflow.enqueue(self.task)
         self.run_step()
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE pricing_tasks SET outcome = ?, next_attempt_at = NULL, delivery_status = 'DELIVERED'",
-                       (json.dumps({"status": "FAILED", "code": "UPSTREAM_READ_FAILED", "message": "timeout"}),))
+        self.direct("UPDATE pricing_tasks SET outcome = %s, next_attempt_at = NULL, delivery_status = 'DELIVERED'",
+                    (json.dumps({"status": "FAILED", "code": "UPSTREAM_READ_FAILED", "message": "timeout"}),))
         self.restart()
         self.upstream.get_item.side_effect = None
         replay = self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)

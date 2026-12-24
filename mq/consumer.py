@@ -1,12 +1,13 @@
 """Single poll owner with independent, serial partition workers."""
 import asyncio
 import logging
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, closing
+from contextlib import AsyncExitStack
 from itertools import count
 from time import monotonic, time
 
+from pricing.db.errors import DB_ERRORS, is_transient
+from pricing.db.tx import tx
 from pricing.store import InvalidStoredRequest
 
 from .events import EventStore, NoticeConflict
@@ -223,12 +224,12 @@ class _MeasuredDlq:
         self.health.record("DLQ_ACK", time())
 
 
-def _shared_notices(settings):
+def _shared_notices(pool, settings):
     # Supplied by P1. There is deliberately no in-memory or local fallback.
     from pricing.notice_store import NoticeStore
     from pricing.notices import NoticeEvent, NoticeIngress
 
-    store = NoticeStore(settings.db_path)
+    store = NoticeStore(pool)
     return NoticeIngress(store, settings.spool_dir, settings.volume_id), NoticeEvent
 
 
@@ -256,9 +257,11 @@ class KafkaRuntime:
     def bind(self, workflow):
         if self.workflow is not None and self.workflow is not workflow:
             raise ValueError("Kafka must share the pricing workflow")
-        if workflow.service.store.path.resolve() != self.settings.db_path.resolve():
-            raise ValueError("Kafka and workflow must share the database")
+        # 数据库连接池只取自工作流自身，Kafka 不另建连接，因此天然与工作流共用同一个库。
         self.workflow = workflow
+
+    def _db_pool(self):
+        return self.workflow.service.store.pool
 
     def _registration(self, tp):
         cfg = self.settings.kafka
@@ -267,10 +270,8 @@ class KafkaRuntime:
         return None
 
     def _probe(self):
-        uri = self.settings.db_path.resolve().as_uri() + "?mode=rw"
-        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.rollback()
+        with tx(self._db_pool()) as db:
+            db.execute("SELECT 1")
         return True
 
     def _refresh(self):
@@ -285,8 +286,8 @@ class KafkaRuntime:
 
     async def _persist(self):
         try:
-            await self._io(write_snapshot, self.settings.db_path, self.health.snapshot(time()))
-        except (OSError, sqlite3.Error):
+            await self._io(write_snapshot, self._db_pool(), self.health.snapshot(time()))
+        except (OSError, *DB_ERRORS):
             if self.health.storage_ok:
                 _LOG.error("kafka_snapshot_unavailable")
             self.health.storage_ok = False
@@ -297,7 +298,7 @@ class KafkaRuntime:
         while True:
             try:
                 counts = await self._io(self._refresh)
-            except (OSError, sqlite3.Error):
+            except (OSError, *DB_ERRORS):
                 if not loop._database.failures:
                     loop._database.fail(loop.clock(), "database")
                     for tp in loop.states:
@@ -318,7 +319,7 @@ class KafkaRuntime:
     async def _session(self):
         cfg = self.settings.kafka
         if self.notices is None:
-            self.notices = _shared_notices(self.settings)
+            self.notices = _shared_notices(self._db_pool(), self.settings)
         notices, factory = self.notices
         await self._io(self._refresh)
         events = EventStore(notices.save, event_factory=factory, executor=self._pool)
@@ -353,7 +354,7 @@ class KafkaRuntime:
                 except Exception as exc:
                     self.health.observe(time(), {}, running=False, last_poll=self.health.last_poll)
                     if not (getattr(exc, "retriable", False)
-                            or isinstance(exc, (TimeoutError, sqlite3.OperationalError))):
+                            or isinstance(exc, TimeoutError) or is_transient(exc)):
                         _LOG.error("kafka_runtime_unavailable reason=%s", type(exc).__name__)
                         return
                     retry.fail(monotonic(), "kafka_start")

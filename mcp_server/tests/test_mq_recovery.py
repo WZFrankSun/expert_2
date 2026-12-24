@@ -4,7 +4,6 @@ import json
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
@@ -16,14 +15,17 @@ from mcp_server.tools import call_pricing_tool
 from mq.consumer import ConsumerLoop, KafkaRuntime
 from mq.contract import decode
 from mq.ingress import Ingress
-from mq_fakes import ACCESS, SOURCE, TASK, TP, Broker, Trace, notices_at, record, run_case, service_at
+from dbcase import MySQLTestCase
+from mq_fakes import ACCESS, SOURCE, TASK, TP, Broker, Env, Trace, notices_at, record, run_case, service_at
 from test_update import quote
 
 
-class RecoveryTests(unittest.TestCase):
+class RecoveryTests(MySQLTestCase):
     def case(self, fault):
+        # 每个故障场景都从全新的库状态和全新的本地目录开始，与原来每次新建 SQLite 文件等价。
+        self.reset_data()
         with tempfile.TemporaryDirectory() as root:
-            return run_case(fault, Path(root) / "test.sqlite")
+            return run_case(fault, Env(self.pool, Path(root)))
 
     def test_restart_matrix(self):
         for fault in ("rollback", "db_unavailable", "commit_timeout", "ack_lost"):
@@ -83,17 +85,16 @@ class RecoveryTests(unittest.TestCase):
         from pricing.notice_delivery import NoticeWorker
         from pricing.notices import NoticeEvent
 
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        path = root / "pricing.sqlite"
+        env = self.env()
         trace, upstream = Trace(), Mock()
         upstream.get_item.return_value = quote("42.99")
-        workflow = service_at(path, trace, upstream)
-        notices = notices_at(path, trace)
+        workflow = service_at(env, trace, upstream)
+        notices = notices_at(env, trace)
         blocked, release, progress, done = Event(), Event(), Event(), Event()
         settings = Settings("127.0.0.1", 8012, ("testserver",), (), "client", ACCESS,
-                            "https://listing.invalid", "test", path, workflow_policy=workflow._policy,
+                            "https://listing.invalid", "test", self.params(), workflow_policy=workflow._policy,
                             kafka=KafkaSettings(SOURCE, "test", "dead", {}), monitoring_token="observe",
-                            registered_offsets=((0, 0), (1, 0)))
+                            registered_offsets=((0, 0), (1, 0)), local_dir=env.local_dir)
 
         def slow(payload):
             blocked.set()
@@ -150,22 +151,21 @@ class RecoveryTests(unittest.TestCase):
         upstream.modify_price.assert_not_called()
 
 
-class SharedExecutionTests(unittest.TestCase):
+class SharedExecutionTests(MySQLTestCase):
     def setUp(self):
-        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "test.sqlite"
+        super().setUp()
         self.trace = Trace()
         self.upstream = Mock()
         self.upstream.get_item.return_value = quote("49.99")
         self.upstream.modify_price.return_value = {"status": "ACCEPTED", "submissionId": "s1"}
-        self.workflow = service_at(self.path, self.trace, self.upstream)
-        self.enterContext(self.workflow.service.store.serving())
+        self.workflow = service_at(self.env(), self.trace, self.upstream)
         self.workflow.service.store.recover_on_start()
-        self.pool = self.enterContext(ThreadPoolExecutor(3))
+        self.executor = self.enterContext(ThreadPoolExecutor(3))
 
     def consume(self, message):
         async def step():
             broker = Broker(self.trace, message, "")
-            ingress = Ingress(self.workflow, None, None, executor=self.pool)
+            ingress = Ingress(self.workflow, None, None, executor=self.executor)
             loop = ConsumerLoop(broker, ingress, probe=Mock())
             await loop.assigned({TP})
             await loop.step()
@@ -191,7 +191,7 @@ class SharedExecutionTests(unittest.TestCase):
 
         self.consume(record())
         self.upstream.get_item.side_effect = slow
-        future = self.pool.submit(self.workflow.run_once)
+        future = self.executor.submit(self.workflow.run_once)
         try:
             self.assertTrue(entered.wait(3))
             self.assertEqual(self.mcp(request_id="other", approval_id="new"), "LISTING_BUSY")
@@ -207,7 +207,7 @@ class SharedExecutionTests(unittest.TestCase):
             broker.commit = AsyncMock()
             dlq, events = AsyncMock(), AsyncMock()
             dlq.publish.side_effect = TimeoutError()
-            ingress = Ingress(self.workflow, dlq, events, executor=self.pool)
+            ingress = Ingress(self.workflow, dlq, events, executor=self.executor)
             loop = ConsumerLoop(broker, ingress, probe=AsyncMock())
             await loop.assigned({TP, ("prices", 1)})
             for _ in range(2):
@@ -256,12 +256,11 @@ class SharedExecutionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.workflow.run_once()
             stopped.assert_called_once()
-        self.workflow = service_at(self.path, self.trace, self.upstream)
+        self.workflow = service_at(self.env(), self.trace, self.upstream)
         store = self.workflow.service.store
         store.recover_on_start()
-        with closing(store._connect()) as db:
-            row = db.execute("SELECT stage, consumption FROM approval_executions WHERE request_id='r'").fetchone()
-            self.assertEqual(tuple(row), ("UNKNOWN", "LOCKED"))
+        row = self.direct("SELECT stage, consumption FROM approval_executions WHERE request_id='r'")[0]
+        self.assertEqual(tuple(row), ("UNKNOWN", "LOCKED"))
         self.assertEqual(self.mcp(request_id="new", approval_id="new"), "LISTING_BUSY")
         self.upstream.get_item.return_value = quote("42.99")
         self.workflow.service.get_price(ACCESS, shop=TASK.shop, marketplace=TASK.marketplace,
@@ -273,7 +272,7 @@ class SharedExecutionTests(unittest.TestCase):
     def test_paused_claim_resume(self):
         from pricing.control_store import ControlStore
 
-        control = ControlStore(self.path)
+        control = ControlStore(self.pool)
         control.set_paused(True, "offline")
         self.consume(record())
         self.workflow.run_once()

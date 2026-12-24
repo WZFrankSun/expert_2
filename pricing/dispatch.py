@@ -2,10 +2,10 @@
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import logging
-import sqlite3
 
 from integrations.sp_http import UpstreamError
-from .fault_store import FaultStore
+from .db.errors import DB_ERRORS, is_outage
+from .fault_store import FaultStore, local_journal
 from .notice_store import NoticeStore
 from .notices import NoticeIngress, SystemEvents, SystemNoticePublisher
 from .faults import FaultController
@@ -26,8 +26,9 @@ class Dispatcher:
         workflow.service.backoff = next(iter(policy.submission_retry_delays), 2)
         self.waiting = {}
         self.read_probe = None
-        store = FaultStore(workflow.service.store.path, policy.source_id or workflow.access.client_id,
-                           policy.state_dir, policy.volume_id)
+        store = FaultStore(policy.state_dir or local_journal(workflow.service.store.local_dir),
+                           policy.source_id or workflow.access.client_id,
+                           policy.volume_id if policy.state_dir else None)
         workflow.store.faults = store
         workflow.store.policy = policy
         workflow.store.callback_enabled = workflow._result_client is not None
@@ -38,7 +39,7 @@ class Dispatcher:
         self.notices = None
         files = getattr(store, "files", None)
         if files is not None and not store.unsafe:
-            ingress = NoticeIngress(NoticeStore(workflow.service.store.path), files.root, files.volume_id)
+            ingress = NoticeIngress(NoticeStore(workflow.service.store.pool), files.root, files.volume_id)
             self.notices = SystemNoticePublisher(store, ingress, SystemEvents(store.source))
 
     def _reap(self):
@@ -50,7 +51,7 @@ class Dispatcher:
             if future.done():
                 del self.active[future]
                 error = future.exception()
-                if isinstance(error, sqlite3.Error):
+                if is_outage(error):
                     self.faults.observe("DB", "DB_ERROR", self.workflow._clock())
                 self.workflow._completed(lease, error)
 
@@ -108,8 +109,9 @@ class Dispatcher:
             if not self.database_ready(now):
                 return 0
             return self._tick(now)
-        except sqlite3.Error:
-            self.faults.observe("DB", "DB_ERROR", now)
+        except DB_ERRORS as error:
+            if is_outage(error):
+                self.faults.observe("DB", "DB_ERROR", now)
             raise
 
     def database_ready(self, now):
@@ -119,8 +121,8 @@ class Dispatcher:
         if not self.faults.allow("DB", now, probe=True):
             return False
         try:
-            ok = self.faults.store.probe_database(self.workflow.store.connect)
-        except sqlite3.Error:
+            ok = self.faults.store.probe_database(self.workflow.store.pool)
+        except DB_ERRORS:
             ok = False
         self.faults.observe("DB", "SUCCESS" if ok else "DB_ERROR", self.workflow._clock())
         return self.faults.allow("DB", now)
@@ -152,7 +154,7 @@ class Dispatcher:
 
     def _tick(self, now):
         flow = self.workflow
-        self.faults.store.sync(flow.store.connect)
+        self.faults.store.sync(flow.store.pool)
         if self.faults.store.unsafe:
             return 0
         flow._maintain(now)

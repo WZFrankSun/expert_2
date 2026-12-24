@@ -3,7 +3,7 @@ import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from .contract import Source
+from .contract import Record, Source, event_id
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,8 @@ def load_kafka(env: Mapping[str, str]) -> KafkaSettings | None:
     if enabled != "true":
         raise ValueError("Invalid KAFKA_ENABLED")
     source = Source(required("SOURCE_ID"), required("TOPIC_INSTANCE_ID"), required("TOPIC"))
+    if len(event_id(Record(source, 99999, 2**63 - 1, None, None))) > 128:
+        raise ValueError("Kafka source, topic instance and topic names are too long for event IDs")
     dlq = required("DLQ_TOPIC")
     if dlq.strip() != dlq or dlq == source.topic:
         raise ValueError("Invalid DLQ topic")

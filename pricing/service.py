@@ -1,5 +1,4 @@
 import re
-import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -9,11 +8,13 @@ from time import time
 from integrations.sp_http import SpHttpClient, SubmissionResponse, UpstreamError
 
 from .contract import (
-    Target, TargetError, ToolResult, format_money, normalize_issues, parse_amount, request_fingerprint, resolve_target,
+    MAX_APPROVAL_ID, Target, TargetError, ToolResult, format_money, normalize_issues, parse_amount,
+    request_fingerprint, resolve_target,
 )
 from .control_store import SubmissionGuard
 from .rate_limit import RateLimits
 from .faults import classify
+from .db.errors import CommitUncertain, DB_ERRORS, PoolClosed, is_transient
 from .verification import verification_guard
 from .listing import ListingSnapshot, listing_data, read_listing
 from .store import ExecutionRecord, ExecutionStore, SubmissionReceipt
@@ -138,6 +139,8 @@ class PricingService:
         self._release_lock = Lock()
         self._pending_releases: dict[tuple[str, str], ToolResult] = {}
         self._pending_receipts: dict[tuple[str, str], SubmissionReceipt] = {}
+        # SUBMITTING 落库结果不确定、且本进程确定没有发出 POST 的请求。
+        self._unsent: set[tuple[str, str]] = set()
 
     def _release_interrupted(self, client_id: str, request_id: str, result: ToolResult) -> None:
         """把中断的预查写回可重试状态并记录待释放结果，防止误释放新持有者的占用。"""
@@ -149,11 +152,15 @@ class PricingService:
         self._pending_releases.pop(key)
 
     def flush_receipt(self, client_id: str, request_id: str) -> None:
-        """重放因落库失败而暂存的提交回执，只执行带条件的 SQLite 写入。"""
+        """重放因落库失败而暂存的提交回执，只执行带条件的数据库写入。"""
         # 受理回执写库失败时执行仍处于 SUBMITTING 占用状态；这里只重放带前置状态条件的
         # 条件更新。若进程丢失，由启动恢复把中断的 SUBMITTING 转为 UNKNOWN 后回查。
         key = (client_id, request_id)
         with self._receipt_lock:
+            if key in self._unsent:
+                # 持锁处理，保证同编号的新提交只能在旧的不确定状态了结之后开始。
+                self.store.close_unsent(client_id, request_id)
+                self._unsent.discard(key)
             pending = self._pending_receipts.get(key)
         if pending is not None:
             self.store.save_receipt(client_id, request_id, pending)
@@ -205,7 +212,7 @@ class PricingService:
         if request_id is not None:
             if not _is_identifier(request_id, 128):
                 return tool_result("INVALID_ARGUMENT", "请求编号无效")
-            with verification_guard(self.store.path, request_id) as guard:
+            with verification_guard(self.store.local_dir, request_id) as guard:
                 if guard is None:
                     return tool_result("VERIFICATION_BUSY", "该任务正在回查", retryable=True)
                 return self._verify(access.client_id, request_id, target)
@@ -228,6 +235,8 @@ class PricingService:
             target = _authorized_target(access, shop, seller_sku, marketplace, write=True)
             if not (_is_identifier(approval_id) and _is_identifier(operator_id)):
                 return tool_result("APPROVAL_REQUIRED", "缺少运营确认记录或操作人")
+            if len(approval_id) > MAX_APPROVAL_ID:
+                return tool_result("INVALID_ARGUMENT", f"审批编号超过 {MAX_APPROVAL_ID} 个字符")
             if not _is_identifier(request_id, 128) or type(dry_run) is not bool:
                 return tool_result("INVALID_ARGUMENT", "请求编号或试运行标记无效")
             price = parse_amount(new_price)
@@ -242,13 +251,20 @@ class PricingService:
             data["reason"] = reason
         if not dry_run:
             fingerprint = request_fingerprint(target, approval_id, operator_id, price, expected, reason)
+            interrupted = _execution("PRECHECK", data, tool_result("UPSTREAM_READ_FAILED", "预查中断", retryable=True))
             with self._release_lock:
+                self.flush_receipt(access.client_id, request_id)
                 pending = self._pending_releases.get((access.client_id, request_id))
                 if pending is not None:
                     self._release_interrupted(access.client_id, request_id, pending)
-                claim = self.store.claim(
-                    access.client_id, request_id, fingerprint, target, _execution("PRECHECK", data), guard=guard,
-                )
+                try:
+                    claim = self.store.claim(
+                        access.client_id, request_id, fingerprint, target, _execution("PRECHECK", data), guard=guard,
+                    )
+                except CommitUncertain:
+                    # 占用可能已经生效却没有持有者：登记为待释放，下次同编号调用先恢复为可重试预查。
+                    self._pending_releases[access.client_id, request_id] = interrupted
+                    raise
             if claim.kind == "cancelled":
                 return _execution("CANCELLED", data)
             if claim.kind == "deferred":
@@ -268,7 +284,7 @@ class PricingService:
                     return self._receipt(access.client_id, request_id)
                 return claim.record.result
 
-        post = None
+        post = status = None
         try:
             status, preview = self._precheck(target, price, expected, data, dry_run, permit)
             if dry_run:
@@ -290,14 +306,15 @@ class PricingService:
                 access.client_id, request_id, "PRECHECK", status, preview,
                 retry_precheck=status == "PRECHECK", guard=guard,
             )
-        except Exception:
+        except Exception as exc:
             if post:
                 post.release()
             # 只有 P1 持有者才能释放中断的预查；带条件的状态写入不会回滚已经提交的
             # SUBMITTING 状态转换（即已发出的提交不能被误判为未提交）。
             if not dry_run:
-                interrupted = _execution("PRECHECK", data, tool_result("UPSTREAM_READ_FAILED", "预查中断", retryable=True))
                 with self._release_lock:
+                    if status == "SUBMITTING" and isinstance(exc, CommitUncertain):
+                        self._mark_unsent(access.client_id, request_id)
                     self._release_interrupted(access.client_id, request_id, interrupted)
             raise
         if not saved:
@@ -314,13 +331,28 @@ class PricingService:
         """对已保存预查快照的任务执行正式提交，先再次校验预查所有权。"""
         target = _authorized_target(access, task.shop, task.seller_sku, task.marketplace, write=True)
         price = parse_amount(task.new_price)
-        preview = self.store.start_ready(access.client_id, task, guard)
+        self.flush_receipt(access.client_id, task.request_id)
+        try:
+            preview = self.store.start_ready(access.client_id, task, guard)
+        except CommitUncertain:
+            # 未确认 SUBMITTING 已落库就绝不提交；先登记“确定未发送”，下次处理时据实了结。
+            self._mark_unsent(access.client_id, task.request_id)
+            raise
         if preview is None:
             return tool_result("SUBMISSION_DEFERRED", "等待重新预查")
         return self._send(access, task.request_id, target, price, preview, permit)
 
+    def _mark_unsent(self, client_id: str, request_id: str) -> None:
+        with self._receipt_lock:
+            self._unsent.add((client_id, request_id))
+
     def _send(self, access, request_id, target, price, preview, permit):
         """执行一次 P2 提交，并把受理回执（含异常时的 UNKNOWN）持久化后返回。"""
+        if self.store.pool.closed:
+            # 已失去单活实例锁或正在退出：不再发出改价，由接管实例把 SUBMITTING 转为 UNKNOWN 后回查。
+            if permit:
+                permit.release()
+            raise PoolClosed("服务正在停止，未发送改价请求")
         try:
             client = permit.bind(self.http) if permit else self.http
             receipt = self._submit(client, target, price, preview["data"], permit)
@@ -338,7 +370,9 @@ class PricingService:
             self._pending_receipts[access.client_id, request_id] = receipt
         try:
             self.flush_receipt(access.client_id, request_id)
-        except sqlite3.OperationalError:
+        except DB_ERRORS as exc:
+            if not is_transient(exc):
+                raise
             self.flush_receipt(access.client_id, request_id)
         return self._receipt(access.client_id, request_id)
 

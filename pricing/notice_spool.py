@@ -21,6 +21,16 @@ def _header(raw):
     return f"1:{len(raw)}:{sha256(raw).hexdigest()}\n".encode()
 
 
+def damaged(files) -> list[str]:
+    """列出内容与摘要不符的暂存通知；文件原样保留，供人工核对。"""
+    names = []
+    for path in files.root.glob("*.pending"):
+        header, _, raw = path.read_bytes().partition(b"\n")
+        if header + b"\n" != _header(raw):
+            names.append(path.name)
+    return sorted(names)
+
+
 def save(store, files, event: NoticeEvent) -> SaveReceipt:
     key = _key(event)
     raw = event.encode()

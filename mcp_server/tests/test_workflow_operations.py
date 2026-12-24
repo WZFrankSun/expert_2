@@ -1,7 +1,7 @@
 import io
 import json
 import os
-import sqlite3
+import pymysql
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
 from dataclasses import replace
@@ -12,6 +12,8 @@ import anyio
 from integrations.result_http import ResultHttpClient
 from mcp_server.admin import main
 from pricing.operations import TaskAdmin
+from pricing.db.errors import DatabaseUnavailable
+from pricing.db.tx import tx
 from test_workflow import WorkflowCase, quote, response
 
 
@@ -23,8 +25,8 @@ class OperationsTests(WorkflowCase):
     def test_bad_row_cannot_starve_other_tasks_or_terminate_worker(self):
         self.workflow.enqueue(self.task)
         self.workflow.enqueue(replace(self.task, request_id="z"))
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE pricing_tasks SET task='broken' WHERE request_id=?", (self.task.request_id,))
+        with tx(self.pool) as db:
+            db.execute("UPDATE pricing_tasks SET task='broken' WHERE request_id=%s", (self.task.request_id,))
         self.upstream.get_item.return_value = quote("42.99")
 
         async def exercise():
@@ -44,15 +46,15 @@ class OperationsTests(WorkflowCase):
 
     def test_temporary_task_errors_back_off_and_stop_after_restart(self):
         self.workflow.enqueue(self.task)
-        with patch.object(self.workflow, "_submit", side_effect=sqlite3.OperationalError("private message")):
+        with patch.object(self.workflow, "_submit", side_effect=pymysql.err.OperationalError("private message")):
             self.assertTrue(self.workflow.run_once())
             self.assertFalse(self.workflow.run_once())
         self.restart()
-        with patch.object(self.workflow, "_submit", side_effect=sqlite3.OperationalError("private message")):
+        with patch.object(self.workflow, "_submit", side_effect=pymysql.err.OperationalError("private message")):
             for delay in (2, 5, 10):
                 self.now += delay
                 self.assertTrue(self.workflow.run_once())
-        self.now += 999
+        # 重试预算用完即停；此后只由恢复周期重新拉起，见 test_storage_faults.RecoveryTests。
         self.assertFalse(self.workflow.run_once())
         history = self.admin().history(self.task.request_id)
         self.assertEqual(history[-1]["status"], "ISOLATED")
@@ -151,13 +153,13 @@ class OperationsTests(WorkflowCase):
         self.run_step()
         self.upstream.get_item.return_value = quote("42.99")
         delays = []
-        connect = self.workflow.store.connect
+        acquire = self.pool.acquire
 
-        def temporary_outage():
-            db = connect()
+        def temporary_outage(*args, **kwargs):
+            # 原用例用只读库模拟存储故障；MySQL 下改为连接池暂时拿不到连接，持续到第 2 次休眠之后。
             if len(delays) < 2:
-                db.execute("PRAGMA query_only=ON")
-            return db
+                raise DatabaseUnavailable("simulated outage")
+            return acquire(*args, **kwargs)
 
         async def exercise():
             async def advance(delay):
@@ -171,7 +173,7 @@ class OperationsTests(WorkflowCase):
                 with patch("pricing.workflow.sleep", advance):
                     await self.workflow.run()
 
-        with patch.object(self.workflow.store, "connect", temporary_outage):
+        with patch.object(self.pool, "acquire", temporary_outage):
             anyio.run(exercise)
         # Initial failure, one failed probe, then two consecutive successful probes.
         self.assertEqual(delays[:3], [30, 30, 30])
@@ -180,7 +182,7 @@ class OperationsTests(WorkflowCase):
 
     def test_unrecoverable_store_failure_stops_worker_without_killing_lifespan(self):
         wait = AsyncMock()
-        with patch.object(self.workflow.store, "due_row", side_effect=sqlite3.DatabaseError("corrupt")), \
+        with patch.object(self.workflow.store, "due_row", side_effect=pymysql.err.DatabaseError("corrupt")), \
                 patch("pricing.workflow.sleep", wait), self.assertLogs("pricing.workflow", level="CRITICAL"):
             anyio.run(self.workflow.run)
         wait.assert_not_awaited()
@@ -198,7 +200,7 @@ class OperationsTests(WorkflowCase):
         self.run_step()
         self.admin().resend(self.task.request_id, "operator-2")
         self.receiver.post.return_value = response(204)
-        with patch.object(self.workflow.store, "save", side_effect=sqlite3.OperationalError()):
+        with patch.object(self.workflow.store, "save", side_effect=pymysql.err.OperationalError()):
             for delay in (0, 2, 5, 10):
                 self.run_step(delay)
         self.assertEqual(self.run_step(60).delivery_status, "DELIVERED")
@@ -208,7 +210,7 @@ class OperationsTests(WorkflowCase):
 
     def test_missing_resend_payload_is_isolated_and_never_treated_as_new_task(self):
         self.workflow.enqueue(self.task)
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with tx(self.pool) as db:
             db.execute("UPDATE pricing_tasks SET delivery_status='RESEND_PENDING'")
         self.assertTrue(self.workflow.run_once())
         self.assertFalse(self.workflow.run_once())
@@ -224,7 +226,7 @@ class OperationsTests(WorkflowCase):
         self.run_step()
         self.run_step()
         env = {
-            "MCP_ENABLED": "false", "WORKFLOW_ENABLED": "true", "MCP_DB_PATH": str(self.path),
+            "MCP_ENABLED": "false", "WORKFLOW_ENABLED": "true", **self.db_env(),
             "SP_BASE_URL": "http://example.invalid", "SP_API_KEY": "test-key", "MCP_CLIENT_ID": self.access.client_id,
             "MCP_READ_ENABLED": "true", "MCP_WRITE_ENABLED": "true", "MCP_ALLOWED_SHOPS": "H4-A1",
             "MCP_ALLOWED_MARKETPLACES": "FR", "RESULT_CALLBACK_ENABLED": "true",
@@ -256,14 +258,14 @@ class OperationsTests(WorkflowCase):
         issue = {"severity": "ERROR", "submissionId": "old", "attributeNames": ["our_price"]}
         self.upstream.get_item.return_value = quote(issues=[issue])
         self.assertEqual(admin.recheck(rid, "alice")["status"], "SUBMITTED")
-        with closing(sqlite3.connect(self.path)) as db:
+        with tx(self.pool) as db:
             self.assertEqual(db.execute("SELECT occupied FROM executions").fetchone()[0], 1)
         self.upstream.get_item.return_value = quote(issues=[dict(issue, submissionId="s1")])
         self.assertEqual(admin.recheck(rid, "alice")["status"], "REJECTED")
         admin.review(rid, "alice", "REJECTED", "ticket-123")
         resolved = admin.tasks("resolved")[0]
         self.assertEqual((resolved["original_status"], resolved["execution_status"]), ("UNKNOWN", "REJECTED"))
-        with closing(sqlite3.connect(self.path)) as db:
+        with tx(self.pool) as db:
             self.assertEqual(db.execute("SELECT occupied FROM executions").fetchone()[0], 0)
         self.assertFalse(self.workflow.run_once())
         self.upstream.modify_price.assert_called_once()

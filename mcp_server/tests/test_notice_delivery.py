@@ -1,26 +1,24 @@
-import sqlite3
-import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
 import anyio
+import pymysql
 import requests
 
+from dbcase import MySQLTestCase
 from integrations.result_http import DeliveryAttempt
 from pricing.notice_store import NoticeStore
 from test_notice_store import event
 
 
-class DeliveryTests(unittest.TestCase):
+class DeliveryTests(MySQLTestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        super().setUp()
         self.now = 0
-        self.store = NoticeStore(Path(tmp.name) / "test.db", clock=lambda: self.now)
+        self.store = NoticeStore(self.pool, clock=lambda: self.now)
         self.store.insert(event())
         self.client = Mock()
 
@@ -41,7 +39,7 @@ class DeliveryTests(unittest.TestCase):
     def test_ack_write_failure_retries_local_save_only(self):
         worker = self.worker()
         self.client.send.return_value = DeliveryAttempt(True, False)
-        with patch.object(self.store, "finish", side_effect=sqlite3.OperationalError):
+        with patch.object(self.store, "finish", side_effect=pymysql.err.OperationalError):
             self.assertFalse(worker.run_once(0))
         self.assertTrue(worker.run_once(100))
         self.assertEqual(self.client.send.call_count, 1)

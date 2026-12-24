@@ -1,15 +1,15 @@
 import json
 import unittest
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 
 from starlette.testclient import TestClient
 
+from dbcase import MySQLTestCase
 from mcp_server.server import build_app
 from mcp_server.settings import load_settings
 from pricing.service import PricingService
-from pricing.store import ExecutionStore
+from pricing.db.instance_lock import InstanceLock, LockNotAcquired
+from pricing.db.pool import make_pool
 from test_update import quote
 
 
@@ -33,7 +33,22 @@ class ListenerSettingsTests(unittest.TestCase):
             "SP_API_KEY": "fixture-only",
             "MCP_CLIENT_ID": "monitor-platform",
             "MCP_CLIENT_TOKEN": "fixture-token",
+            # 仅用于配置解析；加载设置不会建立数据库连接。
+            "PRICING_MYSQL_HOST": "db.invalid", "PRICING_MYSQL_USER": "svc",
+            "PRICING_MYSQL_PASSWORD": "fixture-secret", "PRICING_MYSQL_DATABASE": "pricing",
         }
+
+    def test_mysql_settings_are_required_and_secret_is_not_exposed(self):
+        settings = load_settings(self.environ)
+        self.assertEqual((settings.mysql.host, settings.mysql.port, settings.mysql.database), ("db.invalid", 3306, "pricing"))
+        self.assertNotIn("fixture-secret", repr(settings))
+        self.assertNotIn("fixture-secret", repr(settings.mysql))
+        for key in ("PRICING_MYSQL_HOST", "PRICING_MYSQL_USER", "PRICING_MYSQL_PASSWORD", "PRICING_MYSQL_DATABASE"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                load_settings({k: v for k, v in self.environ.items() if k != key})
+        for key, value in (("PRICING_MYSQL_PORT", "0"), ("PRICING_MYSQL_PORT", "abc"), ("PRICING_MYSQL_POOL_SIZE", "0")):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                load_settings(self.environ | {key: value})
 
     def test_default_listener_matches_local_workbuddy_port(self):
         settings = load_settings(self.environ)
@@ -79,16 +94,15 @@ class ListenerSettingsTests(unittest.TestCase):
         self.assertIn("http://localhost:8020", settings.allowed_origins)
 
 
-class McpTests(unittest.TestCase):
+class McpTests(MySQLTestCase):
     def setUp(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
-        path = root / "state.sqlite3"
+        super().setUp()
         self.settings = load_settings({
             "SP_BASE_URL": "https://upstream.invalid",
             "SP_API_KEY": "fixture-only",
             "MCP_CLIENT_ID": "monitor-platform",
             "MCP_CLIENT_TOKEN": "fixture-token",
-            "MCP_DB_PATH": str(path),
+            **self.db_env(),
             "MCP_ALLOWED_HOSTS": "testserver",
             "MCP_ALLOWED_ORIGINS": "http://testserver",
             "MCP_ALLOWED_SHOPS": "H4-A1",
@@ -97,7 +111,8 @@ class McpTests(unittest.TestCase):
             "MCP_WRITE_ENABLED": "true",
         })
         self.http = Mock()
-        self.store = ExecutionStore(path)
+        self.store = self.execution_store(make_pool(self.settings.mysql, 4))
+        self.addCleanup(self.store.pool.close)
         self.app = build_app(self.settings, PricingService(self.http, self.store))
         self.client = self.enterContext(TestClient(self.app))
 
@@ -144,6 +159,6 @@ class McpTests(unittest.TestCase):
         self.http.modify_price.assert_called_once()
 
     def test_same_database_cannot_have_two_serving_processes(self):
-        with self.assertRaises(RuntimeError):
-            with ExecutionStore(self.settings.db_path).serving():
-                self.fail("a second runtime must not recover active reservations")
+        # TestClient 已进入应用生命周期并持有实例锁；第二个实例必须被拒绝，不能恢复在途占用。
+        with self.assertRaises(LockNotAcquired):
+            InstanceLock(self.settings.mysql, "serving").acquire()

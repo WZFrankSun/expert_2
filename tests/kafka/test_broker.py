@@ -4,42 +4,50 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic, sleep
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+import pymysql
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT), str(ROOT / "tests" / "support")]
+
+from db_case import MySQLTestCase
+from mysql_env import load_config
 from mq.consumer import ConsumerLoop
 from mq.contract import Source, event_id
 from mq.events import EventStore
 from mq.ingress import Ingress
 from mq.kafka import KafkaDlq, KafkaTransport
 from mq.settings import KafkaSettings
+from pricing.db.pool import ConnectParams, make_pool
 from pricing.service import ClientAccess, PricingService
 from pricing.store import ExecutionStore
 from pricing.workflow import PricingWorkflow
 
 ENDPOINT = "127.0.0.1:39192"
+CONTAINER = os.environ.get("P3_TEST_CONTAINER", "export2-p3-test-broker-1")  # 归属仍由标签、镜像和端口核对
 IMAGE = "apache/kafka@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837"
 PYTHON = "python@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e"
 DOCKER = ["docker", "--host", "npipe:////./pipe/dockerDesktopLinuxEngine"]
 CLIENT = dict(bootstrap_servers=ENDPOINT, request_timeout_ms=10000)
 
 
-def docker(*args, data=None):
-    return subprocess.check_output([*DOCKER, *args], input=data, timeout=60).decode().strip()
+def docker(*args, data=None, env=None):
+    return subprocess.check_output([*DOCKER, *args], input=data, timeout=60,
+                                   env={**os.environ, **(env or {})}).decode().strip()
 
 
 def guard(env):
@@ -47,7 +55,7 @@ def guard(env):
     if (env.get("P3_DOCKER_TEST") != "1" or env.get("P3_TEST_ENDPOINT") != ENDPOINT
             or not re.fullmatch("p3-[0-9a-f]{16}", prefix)):
         raise RuntimeError("Explicit local test opt-in, endpoint and unique prefix required")
-    info, = json.loads(docker("inspect", "export2-p3-test-broker-1"))
+    info, = json.loads(docker("inspect", CONTAINER))
     if (info["Config"]["Labels"].get("p3.test.owner") != prefix
             or info["Config"]["Image"] != IMAGE
             or info["NetworkSettings"]["Ports"]["39192/tcp"] != [{"HostIp": "127.0.0.1", "HostPort": "39192"}]
@@ -97,7 +105,7 @@ class TracedTransport(KafkaTransport):
         await super().commit(tp, next_offset, epoch)
 
 
-class BrokerTests(unittest.IsolatedAsyncioTestCase):
+class BrokerTests(MySQLTestCase, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         prefix, self.container = await asyncio.to_thread(guard, os.environ)
         self.name = prefix + "-" + uuid4().hex[:12]
@@ -114,14 +122,13 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         await self.producer.start()
         self.addAsyncCleanup(self.producer.stop)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.pool = self.enterContext(ThreadPoolExecutor(4))
+        self.executor = self.enterContext(ThreadPoolExecutor(4))
         self.http = Mock()
-        self.store = ExecutionStore(self.root / "tasks.db")
-        self.enterContext(self.store.serving())
+        self.store = ExecutionStore(self.pool, self.local_dir)
         self.store.recover_on_start()
         access = ClientAccess("local", True, True, frozenset({"H4-A1"}), frozenset({"FR"}))
         self.workflow = PricingWorkflow(PricingService(self.http, self.store), access)
-        self.ingress = Ingress(self.workflow, None, None, executor=self.pool)
+        self.ingress = Ingress(self.workflow, None, None, executor=self.executor)
         self.addCleanup(self.http.modify_price.assert_not_called)
         self.addCleanup(self.http.get_item.assert_not_called)
 
@@ -224,9 +231,7 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(seen[p], list(range(starts[p], ends[p])))
                 self.assertEqual(peaks[p], 1)
             self.assertGreaterEqual(peaks["all"], 2)
-            with closing(sqlite3.connect(self.store.path)) as db:
-                self.assertEqual(db.execute("SELECT COUNT(DISTINCT request_id), COUNT(*) FROM pricing_tasks").fetchone(),
-                                 (501, 501))
+            self.assertEqual(self.direct("SELECT COUNT(DISTINCT request_id), COUNT(*) FROM pricing_tasks"), ((501, 501),))
             times = [t for t, _, _ in transport.fetches]
             gap = max(b-a for a, b in zip(times, times[1:]))
             self.assertLess(gap, 300)
@@ -344,11 +349,8 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         item, new_item = delivered
         self.assertEqual(replace(item, source=fresh.source, timestamp_ms=new_item.timestamp_ms), new_item)
         self.assertNotEqual(event_id(item), event_id(new_item))
-        with closing(sqlite3.connect(self.root / "audit.db")) as db:
-            db.execute("CREATE TABLE audit (id TEXT PRIMARY KEY)")
-            for source in (self.cfg.source, fresh.source, replace(fresh.source, source_id="other")):
-                db.execute("INSERT INTO audit VALUES (?)", (event_id(replace(item, source=source)),))
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM audit").fetchone()[0], 3)
+        sources = (self.cfg.source, fresh.source, replace(fresh.source, source_id="other"))
+        self.assertEqual(len({event_id(replace(item, source=source)) for source in sources}), 3)
 
     async def topic_id(self):
         output = await asyncio.to_thread(docker, "exec", self.container, "/opt/kafka/bin/kafka-topics.sh",
@@ -373,9 +375,8 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         await self.initialize()
         await self.send(0, 7)
         # The child has its own serving lease. Simulate process loss after enqueue.
-        path = self.root / "crash.db"
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-B", str(Path(__file__).resolve()), "--child", self.name, str(path),
+            sys.executable, "-B", str(Path(__file__).resolve()), "--child", self.name, self._db.name, str(self.root),
             env=dict(os.environ, PYTHONPATH=str(Path.cwd())))
         try:
             self.assertEqual(await asyncio.wait_for(proc.wait(), 40), 73)
@@ -383,25 +384,19 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             if proc.returncode is None:
                 proc.kill()
                 await proc.wait()
-        with closing(sqlite3.connect(path)) as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM pricing_tasks").fetchone()[0], 1)
-        store = ExecutionStore(path)
-        with store.serving():
-            store.recover_on_start()
-            workflow = PricingWorkflow(PricingService(self.http, store), self.workflow.access)
-            ingress = Ingress(workflow, None, None, executor=self.pool)
-            replay = []
+        self.assertEqual(self.direct("SELECT COUNT(*) FROM pricing_tasks"), ((1,),))
+        self.store.recover_on_start()
+        replay = []
 
-            async def handle(rec):
-                replay.append(await ingress.handle(rec))
-                return replay[-1]
+        async def handle(rec):
+            replay.append(await self.ingress.handle(rec))
+            return replay[-1]
 
-            async with self.running(Mock(handle=handle)) as (transport, loop):
-                await wait_for(lambda: loop.states[self.parts[0]].confirmed == 1)
-                self.assertEqual(replay, ["DUPLICATE"])
-                self.assertEqual((await transport.positions(self.parts[0]))[0], 1)
-        with closing(sqlite3.connect(path)) as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM pricing_tasks").fetchone()[0], 1)
+        async with self.running(Mock(handle=handle)) as (transport, loop):
+            await wait_for(lambda: loop.states[self.parts[0]].confirmed == 1)
+            self.assertEqual(replay, ["DUPLICATE"])
+            self.assertEqual((await transport.positions(self.parts[0]))[0], 1)
+        self.assertEqual(self.direct("SELECT COUNT(*) FROM pricing_tasks"), ((1,),))
 
     async def test_dlq_and_recreated_spool(self):
         await self.initialize()
@@ -411,7 +406,7 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         await failed.start()
         await failed.stop()
         events = Mock()
-        async with self.running(Ingress(self.workflow, failed, events, executor=self.pool)) as (t, loop):
+        async with self.running(Ingress(self.workflow, failed, events, executor=self.executor)) as (t, loop):
             await wait_for(lambda: loop.states[self.parts[1]].confirmed == 1
                            and loop.states[self.parts[0]].phase == "BACKOFF")
             self.assertEqual((await t.positions(self.parts[0]))[0], 0)
@@ -431,11 +426,11 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             return receipt
 
         from types import SimpleNamespace
-        store = EventStore(save, event_factory=SimpleNamespace, executor=self.pool)
+        store = EventStore(save, event_factory=SimpleNamespace, executor=self.executor)
         dlq = KafkaDlq(self.cfg, max_bytes=64000)
         await dlq.start()
         try:
-            async with self.running(Ingress(self.workflow, dlq, store, executor=self.pool)) as (t, loop):
+            async with self.running(Ingress(self.workflow, dlq, store, executor=self.executor)) as (t, loop):
                 await wait_for(lambda: loop.states[self.parts[0]].confirmed == 1)
                 self.assertEqual(receipts, ["SPOOLED"])
                 self.assertEqual((await t.positions(self.parts[0]))[0], 1)
@@ -448,8 +443,8 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             msg = await asyncio.wait_for(reader.getone(tp), 10)
             self.assertEqual(msg.key.decode(), json.loads(msg.value)["event_id"])
             self.assertEqual((await reader.end_offsets([tp]))[tp], 1)
-        self.assertEqual(await asyncio.to_thread(app, volume, "recover"), "1 0 1")
-        self.assertEqual(await asyncio.to_thread(app, volume, "recover"), "0 0 1")
+        self.assertEqual(await asyncio.to_thread(app, volume, "recover", None, self._db.name), "1 0 1")
+        self.assertEqual(await asyncio.to_thread(app, volume, "recover", None, self._db.name), "0 0 1")
         self.assertIsNone(self.workflow.get("r-1"))
         self.assertIsNotNone(self.workflow.get("r-2"))
 
@@ -518,18 +513,19 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(guard(self.OK), (self.PREFIX, "c1"))
 
 
-def app(volume, mode, event=None):
-    # Feed only the four committed P1 files and synthetic input. No workspace mounts.
-    modules = {name: subprocess.check_output(
-        ["git", "show", "6e4729f:pricing/" + name + ".py"]).decode()
-        for name in ("notice_store", "notices", "notice_spool", "durable")}
+def app(volume, mode, event=None, database=None):
+    """在一次性容器里运行当前的通知模块。没有 database 时容器断网，数据库是真的连不上。"""
+    names = ("notice_store", "notices", "notice_spool", "durable", "db/__init__", "db/errors", "db/pool", "db/tx")
+    modules = {name: (ROOT / "pricing" / (name + ".py")).read_text(encoding="utf8") for name in names}
     program = f"modules={modules!r}\nmode={mode!r}\nvolume={volume!r}\nfields={vars(event) if event else None!r}\n"
     program += """
+import os
 from pathlib import Path
 package = Path("pricing")
-package.mkdir()
+(package / "db").mkdir(parents=True)
 for name, code in modules.items():
-    (package / (name + ".py")).write_text(code)
+    (package / (name + ".py")).write_text(code, encoding="utf8")
+from pricing.db.pool import ConnectParams, make_pool
 from pricing.notice_store import NoticeStore
 from pricing.notices import NoticeIngress, NoticeEvent
 root = Path("/data")
@@ -537,10 +533,9 @@ if mode == "init":
     root.chmod(0o700)
     (root / ".volume-id").write_text(volume)
 else:
-    db = root / "db"
-    if mode == "recover":
-        db.mkdir(exist_ok=True)
-    inbox = NoticeIngress(NoticeStore(db / "events.sqlite"), root, volume)
+    pool = make_pool(ConnectParams("127.0.0.1", 3306, os.environ.get("P3_MYSQL_USER", ""),
+                                   os.environ.get("P3_MYSQL_PASSWORD", ""), os.environ.get("P3_MYSQL_DATABASE", "")), 1)
+    inbox = NoticeIngress(NoticeStore(pool), root, volume)
     if mode == "missing":
         try:
             inbox.files.check()
@@ -552,18 +547,27 @@ else:
         print(inbox.reconcile("local"), inbox.reconcile("local"), inbox.store.backlog("local")["PENDING"])
 """
     mount = [] if mode == "missing" else ["--mount", f"type=volume,source={volume},target=/data"]
-    return docker("run", "--rm", "-i", "--network", "none", "--pull", "never",
-                  "--workdir", "/tmp", *mount, PYTHON, "python", "-B", "-", data=program.encode())
+    network, env = "none", {}
+    if database is not None:
+        config = load_config()
+        network = "container:" + docker("ps", "-q", "--filter", f"publish={config.port}")
+        env = dict(P3_MYSQL_USER=config.user, P3_MYSQL_PASSWORD=config.password, P3_MYSQL_DATABASE=database)
+    return docker("run", "--rm", "-i", "--network", network, "--pull", "never", "-e", "PYTHONPATH=/opt/lib",
+                  *(arg for name in env for arg in ("-e", name)),  # 只传变量名，取值不出现在命令行
+                  "--mount", f"type=bind,source={Path(pymysql.__file__).parent},target=/opt/lib/pymysql,readonly",
+                  "--workdir", "/tmp", *mount, PYTHON, "python", "-B", "-", data=program.encode(), env=env)
 
 
-async def child(name, path):
+async def child(name, database, root):
     prefix, _ = guard(os.environ)
-    if (not re.fullmatch(prefix + "-[0-9a-f]{12}", name) or path.name != "crash.db"
-            or path.exists() or path.resolve().parent.parent != Path(tempfile.gettempdir()).resolve()):
+    if (not re.fullmatch(prefix + "-[0-9a-f]{12}", name) or not re.fullmatch("pricing_test_[0-9a-f]{16}", database)
+            or root.resolve().parent != Path(tempfile.gettempdir()).resolve()):
         raise RuntimeError("Unexpected group")
     cfg = KafkaSettings(Source("local", "first", name), name + "-group", name + "-dlq", CLIENT)
-    store = ExecutionStore(path)
-    with store.serving(), ThreadPoolExecutor(1) as pool:
+    config = load_config()
+    store = ExecutionStore(make_pool(ConnectParams(config.host, config.port, config.user, config.password, database), 2),
+                           root / "child")
+    with ThreadPoolExecutor(1) as pool:
         store.recover_on_start()
         access = ClientAccess("local", True, True, frozenset({"H4-A1"}), frozenset({"FR"}))
         workflow = PricingWorkflow(PricingService(Mock(), store), access)
@@ -579,4 +583,4 @@ async def child(name, path):
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--child"]:
-    asyncio.run(child(sys.argv[2], Path(sys.argv[3])))
+    asyncio.run(child(sys.argv[2], sys.argv[3], Path(sys.argv[4])))

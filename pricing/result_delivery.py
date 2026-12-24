@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor, wait
 
-import sqlite3
+from .db.errors import is_outage
 
 from .workflow_store import InvalidTask
 
@@ -42,7 +42,7 @@ class ResultDispatcher:
             if future.done():
                 del self.active[future]
                 error = future.exception()
-                if isinstance(error, sqlite3.Error):
+                if is_outage(error):
                     self.faults.observe("DB", "DB_ERROR", self.workflow._clock())
                 self.workflow._completed(lease, error)
 

@@ -50,6 +50,16 @@ class MessageTests(unittest.TestCase):
         self.assertEqual((task.seller_sku, task.expected_current_price, task.reason, task.new_price),
                          (sku, "49.9", "清货", "1.234"))
 
+    def test_fields_longer_than_the_database_columns_are_rejected(self):
+        """存不下的字段必须在入队前拒绝并告知平台，不能入队后因写库失败被静默隔离。"""
+        sku = "s" * 255
+        fits = replace(self.message(approval_id="a" * 128, seller_sku=sku), key=f"H1-A1|GB|{sku}".encode())
+        self.assertEqual(decode(fits).seller_sku, sku)
+        for field, value in (("approval_id", "a" * 129), ("seller_sku", "s" * 256)):
+            with self.subTest(field), self.assertRaises(InvalidMessage) as error:
+                decode(self.message(**{field: value}))
+            self.assertEqual((error.exception.code, error.exception.request_id), ("INVALID_ARGUMENT", "r"))
+
     def test_missing_and_invalid_fields(self):
         for name in self.data:
             fields = self.data.copy()

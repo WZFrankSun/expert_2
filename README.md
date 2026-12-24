@@ -16,10 +16,60 @@
 
 ```powershell
 uv sync --locked
-uv run --offline --no-sync python -B -m unittest discover -s mcp_server/tests -v
 ```
 
-测试使用模拟刊登响应、临时 SQLite 和本机模拟 HTTP 接收端。根目录的 `test_*.py` 是真实接口示例，请勿用它们代替离线测试。
+测试分三档。刊登接口和回传接收端全部是本机模拟，不会真实改价。根目录的 `test_*.py` 是真实接口示例，请勿用它们代替离线测试。
+
+**快速单测**　不需要数据库，几秒完成，适合改完解析、协议、消息校验后随手跑。
+
+```powershell
+uv run --offline --no-sync python -B -m unittest mcp_server/tests/test_listing.py mcp_server/tests/test_tools.py mcp_server/tests/test_sp_http.py mcp_server/tests/test_mq_contract.py mcp_server/tests/test_mq_events.py mcp_server/tests/test_mq_kafka.py mcp_server/tests/test_mq_partitions.py
+```
+
+**MySQL 集成测试**　需要本机测试用 MySQL 8.0.26 容器。首次使用先在项目根目录新建 `.env.mysql`（已被 Git 忽略），内容如下，密码自行生成。
+
+```dotenv
+PRICING_TEST_MYSQL_ROOT_PASSWORD=<自行生成>
+PRICING_TEST_MYSQL_PASSWORD=<自行生成>
+PRICING_TEST_MYSQL_HOST=127.0.0.1
+PRICING_TEST_MYSQL_PORT=3307
+PRICING_TEST_MYSQL_USER=pricing_test
+```
+
+```powershell
+docker compose --env-file .env.mysql -f docker-compose.mysql.yml up -d
+```
+
+```powershell
+uv run --offline --no-sync python -B -m unittest discover -s mcp_server/tests
+```
+
+**全量**　在上一档之外再跑下面四组。五组互不依赖，可以在不同终端同时执行。最后一组通过本机代理断开与 MySQL 的连接，验证故障期间不重复改价。
+
+```powershell
+uv run --offline --no-sync python -B -m unittest discover -s tests/support
+```
+
+```powershell
+uv run --offline --no-sync python -B -m unittest discover -s tests/db
+```
+
+```powershell
+uv run --offline --no-sync python -B -m unittest discover -s tests/pricing/db
+```
+
+```powershell
+uv run --offline --no-sync python -B -m unittest discover -s tests/pricing/fault_injection
+```
+
+每个测试类自建一个随机名称的 `pricing_test_*` 库，结束后删除。测试账号只能访问这个前缀的库，并且拒绝与业务库指向同一个服务，所以不会碰到业务数据。以下测试耗时较长，按需运行：
+
+| 目录 | 内容 |
+|---|---|
+| [tests/pricing](tests/pricing/README.md) | 500 条真实时钟压测、持久卷恢复 |
+| [tests/perf](tests/perf/README.md) | 2000 条数据库容量、并发梯度和稳定性 |
+| [tests/kafka](tests/kafka/README.md) | 本机 Kafka 协议验收 |
+| [tests/e2e](tests/e2e/README.md) | Kafka 到 HTTP 回传的端到端演练，不需要真实 Kafka 和 Amazon |
 
 `uv run` 默认会在运行前检查依赖并同步到 `uv.lock`，可能联网下载。`--no-sync` 跳过这一步，直接使用已经装好的 `.venv`；`--offline` 禁止联网。两者只影响依赖安装，与业务数据无关。首次使用、更新依赖或升级 Python 后，先执行 `uv sync --locked`，之后日常运行和测试都可以带 `--no-sync`。不带 `--no-sync` 也能运行，只是每次多一次检查，依赖缺失时会尝试联网安装。
 
@@ -29,7 +79,8 @@ uv run --offline --no-sync python -B -m unittest discover -s mcp_server/tests -v
 |---|---|
 | `mcp_server/` | 服务启动、配置、鉴权、MCP 工具和本地管理命令 |
 | `pricing/` | `listing.py` 解析报价，`service.py` 执行查价、提交与单次回查，`workflow.py` 调度后台任务，`operations.py` 处理人工核对 |
-| `pricing/store.py`、`pricing/workflow_store.py` | SQLite 执行记录、任务状态、审计与恢复 |
+| `pricing/store.py`、`pricing/workflow_store.py` | 执行记录、任务状态、审计与恢复 |
+| `pricing/db/`、`db/` | MySQL 连接池、事务、单活实例锁，建表脚本与初始化命令 |
 | `integrations/sp_http.py`、`integrations/result_http.py` | 刊登系统 HTTP 调用、结果回传 |
 | `config.py` | 共用 `SHOPS`、`MARKETPLACES` 映射，`UK` 归一为 `GB` |
 | `sp_atomic_client.py` | 原始 HTTP 客户端示例，独立于 MCP 和后台工作流 |
@@ -58,7 +109,7 @@ uv run --offline --no-sync python -B -m unittest discover -s mcp_server/tests -v
 
 ## 5. 运行前检查
 
-- 核对服务地址、调用方、白名单、工作流开关及 SQLite 文件。每个库只运行一个持锁服务实例。已有待执行任务的数据库应与测试环境分开。
+- 核对服务地址、调用方、白名单、工作流开关及数据库名。每个库只运行一个持锁服务实例。已有待执行任务的数据库应与测试环境分开。
 - 初次联调只启用读权限，保持 `MCP_WRITE_ENABLED=false` 和 `WORKFLOW_ENABLED=false`。即使只是 MCP 改价试运行，也需要写权限和审批信息。
 - 查询失败时区分 MCP 鉴权、刊登服务业务码和平台返回的状态。曾出现 H1-A1 的 Listings 权限不足，遇到上游 403 应请刊登系统负责人核实授权，不能据此断定 SKU 已删除。
 
@@ -77,13 +128,51 @@ MCP 服务位于 `mcp_server/`。它通过现有刊登 HTTP 接口查价、提�
 | `MCP_ALLOWED_SHOPS`、`MCP_ALLOWED_MARKETPLACES` | 逗号分隔的店铺别名和站点码，如 `H4-A1`、`GB` |
 | `MCP_BIND_HOST`、`MCP_PORT` | 默认 `127.0.0.1` 与 `8012`，可通过环境配置覆盖 |
 | `MCP_ALLOWED_HOSTS`、`MCP_ALLOWED_ORIGINS` | 逗号分隔的允许 Host 与 Origin。局域网联调配置实际访问的 `IP:端口`，浏览器来源按实际 Origin 配置 |
-| `MCP_DB_PATH` | SQLite 路径，默认 `.mcp_data/pricing.sqlite3`。每个数据库启动一个服务实例 |
+| `PRICING_MYSQL_HOST`、`PRICING_MYSQL_PORT`、`PRICING_MYSQL_USER`、`PRICING_MYSQL_PASSWORD`、`PRICING_MYSQL_DATABASE` | MySQL 8.0.26 连接。端口默认 3306，其余必填。每个库启动一个服务实例 |
+| `PRICING_MYSQL_POOL_SIZE` | 连接池大小，默认 12。实例锁另占一条连接 |
+| `PRICING_LOCAL_DIR` | 本机工作目录，默认 `.mcp_data`。存放回查互斥文件，未配置 `WORKFLOW_STATE_DIR` 时也存放试用故障日志 |
 
-配置完成后在项目根目录启动服务。
+全部配置项及默认值见 [.env.example](.env.example)。复制为 `.env` 后填写，`.env` 已被 Git 忽略。进程环境变量优先于 `.env`。
+
+### 初始化数据库
+
+首次使用前由数据库管理员建库，字符集为 `utf8mb4`，排序规则为 `utf8mb4_0900_bin`。
+
+```sql
+CREATE DATABASE <库名> CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
+```
+
+`apply` 建表，需要建表和建触发器的权限。服务端开启 binlog 时，还需要管理员设置 `log_bin_trust_function_creators=1`，或改用有 SUPER 权限的账号；不满足时命令会在建表前拒绝。命令可以重复执行，已是最新版本时不做任何改动。
+
+建表语句不能回滚。如果中途因其他原因失败，之后的执行都会被拒绝。首次建表时库中还没有业务数据，删除该库重建即可；已有业务数据的库须人工核对后处理。
+
+```powershell
+uv run --no-sync python -m db.migrate apply
+```
+
+`verify` 只读，核对表结构版本和脚本校验值。成功退出码为 0，失败为 1。
+
+```powershell
+uv run --no-sync python -m db.migrate verify
+```
+
+服务启动时执行同样的核对，但不会自动建表，版本不一致就拒绝启动。运行账号只需要增删改查权限，建表账号可以分开。
+
+### 启动服务
 
 ```powershell
 uv run --no-sync python -m mcp_server
 ```
+
+| 退出码 | 含义 | 处理 |
+|---|---|---|
+| 0 | 正常停止 | 无 |
+| 一般为 143（Linux）或 3（Windows），日志有 `Shutting down` | 收到停止信号后正常退出 | 无 |
+| 1 | 配置校验失败 | 按 `Invalid MCP configuration` 提示修正 |
+| 3 | 启动失败，例如另一个实例持有锁、表结构版本不一致、持久目录不可用、端口被占用 | 查看错误日志，排除后再启动 |
+| 75 | 运行中失去单活实例锁，已停止提交新的改价并退出 | 由服务管理器自动重启，启动恢复会接着处理未完成的任务 |
+
+部署时让服务管理器在非 0 退出时重启，例如 Docker 的 `restart: on-failure`。
 
 客户端使用 Streamable HTTP 连接 `/mcp`，携带 `Authorization: Bearer <测试凭证>`。
 查询需要店铺别名、Seller SKU 和站点。正式改价另须请求编号、确认记录、确认人、目标价字符串，
@@ -101,7 +190,7 @@ uv run --no-sync python -m mcp_server
 {"shop":"H4-A1","seller_sku":"DEMO-SKU-001","marketplace":"GB","request_id":"REQ-DEMO-001","approval_id":"APR-DEMO-001","operator_id":"OP-DEMO-001","new_price":"42.99","dry_run":true}
 ```
 
-平台为每条调价任务生成唯一的 `request_id`。同一 SQLite 库内，正式改价和异步入队在写事务中共同检查编号归属。另一调用方使用相同编号会被拒绝。原调用方重投须保持业务参数一致，回查、回传和补发沿用原编号。试运行不占用编号。历史跨调用方重号需人工核对，系统不会自动合并或删除记录。
+平台为每条调价任务生成唯一的 `request_id`。同一数据库内，正式改价和异步入队在写事务中共同检查编号归属。另一调用方使用相同编号会被拒绝。原调用方重投须保持业务参数一致，回查、回传和补发沿用原编号。试运行不占用编号。历史跨调用方重号需人工核对，系统不会自动合并或删除记录。
 
 查看 `structuredContent.code` 和 `data.execution_status`。`VALIDATED` 表示试运行通过。正式提交后遇到 `SUBMITTED`、`UNKNOWN` 或调用超时，用查询工具传入原店铺、SKU、站点及原 `request_id`，按约定间隔有限回查。`CONFIRMED`、`NO_CHANGE`、`REJECTED`、`FAILED` 可结束跟踪。达到上限仍未确认时保留原编号，转人工核对。
 
@@ -109,44 +198,50 @@ uv run --no-sync python -m mcp_server
 
 ### 测试库与业务库
 
-执行记录、审批台账和异步任务都保存在 `MCP_DB_PATH` 指向的 SQLite 库中，其中的记录用于幂等、防重复改价和回查恢复，不能随意清理或手改。联调、压测和手动试验使用独立的测试库，不与已有待执行任务的业务库混用。
+执行记录、审批台账和异步任务都保存在 `PRICING_MYSQL_DATABASE` 指向的库中，用于幂等、防重复改价和回查恢复，不能随意清理或手改。联调、压测和手动试验使用独立的库，不与已有待执行任务的业务库混用。
 
 | 用途 | 数据库 | 建议 |
 |---|---|---|
-| 日常服务和正式运行 | 业务库，默认 `.mcp_data/pricing.sqlite3` | 保留数据，每个库只启动一个服务实例 |
-| 联调、验收、手动试验 | 单独的测试库 | 路径使用绝对路径，试验后可整体删除 |
-| 单元测试 | 每个用例自建临时库 | 无需配置 |
+| 日常服务和正式运行 | 业务库，写在部署环境或 `.env` | 保留数据，定期备份，每个库只启动一个服务实例 |
+| 联调、验收、手动试验 | 单独的库，只在当前终端设置 | 试验后可整体删除 |
+| 自动化测试 | 测试程序自建随机库，用 `PRICING_TEST_MYSQL_*` | 不需要手动建库 |
 
-启动测试库只需在当前终端设置 `MCP_DB_PATH`，不用改 `.env`。进程环境变量优先于 `.env`，所以只对本次终端生效，业务库不受影响。
+本机试验可以直接用测试容器。测试账号只能使用 `pricing_test_` 前缀的库，所以库名要带这个前缀。先在容器里建库，命令会提示输入 `.env.mysql` 中 `pricing_test` 账号的密码。
 
 ```powershell
-$env:MCP_DB_PATH = "D:\mcp_test_data\pricing_test.sqlite3"
+docker exec -it pricing-mysql-test mysql -upricing_test -p -e "CREATE DATABASE pricing_test_local CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin"
 ```
 
+再打开一个终端，设置连接后依次执行初始化和启动。环境变量只对这个终端生效，不影响 `.env` 中的业务库。
+
 ```powershell
-uv run --no-sync python -m mcp_server
+$env:PRICING_MYSQL_HOST = "127.0.0.1"
+$env:PRICING_MYSQL_PORT = "3307"
+$env:PRICING_MYSQL_USER = "pricing_test"
+$env:PRICING_MYSQL_DATABASE = "pricing_test_local"
+$env:PRICING_LOCAL_DIR = "D:\pricing_local_test"
+$env:PRICING_MYSQL_PASSWORD = [Net.NetworkCredential]::new("", (Read-Host "pricing_test password" -AsSecureString)).Password
 ```
 
 切换到测试库时注意以下几点：
 
 - 测试库与业务库使用相同的 `SP_BASE_URL`、写开关和店铺白名单。`MCP_WRITE_ENABLED=true` 时，测试库中的正式请求同样会真实改价。联调只使用测试 SKU，并先确认目标价和授权。
-- 故障日志目录默认是同目录的 `<库名>.faults/`，随库自动分开。
-- 启用异常回调时，`NOTICE_SPOOL_DIR` 和 `NOTICE_VOLUME_ID` 也要指向测试专用目录，不与业务共用。
-- 初次联调保持 `WORKFLOW_ENABLED=false` 和 `KAFKA_ENABLED=0`。开启工作流后，服务启动会自动处理该库中待执行的任务，可能真实改价。
-- 相对路径取决于启动时的工作目录，测试库使用绝对路径，避免误写入业务库。
-- 切回业务库时，在新终端启动，或执行 `Remove-Item Env:MCP_DB_PATH` 清除变量，服务即回到 `.env` 或默认路径。
+- `PRICING_LOCAL_DIR`、`WORKFLOW_STATE_DIR`、`NOTICE_SPOOL_DIR` 不随数据库切换，要一并指向测试专用目录。两个库共用故障日志会让暂停状态串库。
+- 初次联调保持 `WORKFLOW_ENABLED=false` 和 `KAFKA_ENABLED=false`。开启工作流后，服务启动会自动处理该库中待执行的任务，可能真实改价。
+- 设置过这些变量的终端不要用来跑自动化测试，测试程序发现业务连接指向测试服务时会拒绝执行。
+- 切回业务库时，在新终端启动即可。
 
-测试库中的数据与业务库完全独立。验收结束后，需要保留的证据（执行记录、审批台账、受理回执）先拷出，再删除测试库及同名的 `.faults` 目录。
+验收结束后，需要保留的证据（执行记录、审批台账、受理回执）先导出，再删除测试库和测试目录。
 
 ## 7. 模拟异步调价与 HTTP 回传
 
-模拟用例通过 `PricingWorkflow.enqueue` 提交一条已确认任务。在临时 SQLite 和本机模拟 HTTP 服务上验证自动回查、最终结果回传及回执丢失后的重试。
+模拟用例通过 `PricingWorkflow.enqueue` 提交一条已确认任务。在临时测试库和本机模拟 HTTP 服务上验证自动回查、最终结果回传及回执丢失后的重试。
 
 ```powershell
 uv run --offline --no-cache --no-sync python -B -m unittest discover -s mcp_server/tests -p 'test_workflow*.py' -v
 ```
 
-启动命令仍为 `uv run --no-sync python -m mcp_server`。默认只提供 MCP。以下为环境变量默认值，需由启动环境注入。
+启动命令仍为 `uv run --no-sync python -m mcp_server`。默认只提供 MCP。以下为环境变量默认值，需由启动环境注入。完整清单见 [.env.example](.env.example)。
 
 ```dotenv
 MCP_ENABLED=true
@@ -181,7 +276,7 @@ EXCEPTION_SUCCESS_CODE=
 EXCEPTION_RETRY_CODES=
 ```
 
-- 启用后台处理前核对刊登地址、SQLite 路径和调用方。设置 `WORKFLOW_ENABLED=true` 后会执行该调用方已入队的到期任务，**可能正式改价**。须开启 MCP 读写权限并配置店铺、站点白名单。离线测试请使用上面的模拟命令。
+- 启用后台处理前核对刊登地址、数据库名和调用方。设置 `WORKFLOW_ENABLED=true` 后会执行该调用方已入队的到期任务，**可能正式改价**。须开启 MCP 读写权限并配置店铺、站点白名单。离线测试请使用上面的模拟命令。
 - 后台与 MCP 共用调价服务。普通 MCP 提交仍按原请求编号主动回查。模拟任务通过 `PricingWorkflow.enqueue` 入队。关闭 MCP 时不注册 /mcp 路由，仍启动 ASGI 进程并使用 MCP_CLIENT_ID 和相同授权配置。两个入口不能同时关闭。Kafka 配置、依赖和验收要求见第 9 节。
 - 间隔单位均为秒。P1 首次失败后默认重试三次，P3 默认最多查三次，受 60 秒调度窗口限制。P1 耗尽后同编号重放只返回失败，重新执行需新编号。P2 结果不明时只回查。
 - HTTP 回传要求启用工作流并设置 RESULT_CALLBACK_ENABLED=true 和 RESULT_CALLBACK_URL，可选独立 Bearer Token。关闭回传时新结果记为 DISABLED，不自动补发。已有 PENDING 记录暂停，重新启用时恢复。正式接收协议待确认。
@@ -189,7 +284,7 @@ EXCEPTION_RETRY_CODES=
 
 ## 8. 本地异步任务管理
 
-在服务机器上使用与工作流相同的配置和 SQLite 文件。管理命令不会启动后台调度、执行启动恢复或提交改价。查询需要读权限，补发还需要写权限和启用回传。限制本机账号和数据库文件权限，`--operator` 用于审计，不提供身份认证。证据只填非敏感工单编号。
+在服务机器上使用与工作流相同的配置和数据库。管理命令不会启动后台调度、执行启动恢复或提交改价。查询需要读权限，补发还需要写权限和启用回传。限制本机账号和数据库账号权限，`--operator` 用于审计，不提供身份认证。证据只填非敏感工单编号。
 
 命令一览如下。每个命令的适用场景、前置条件、输出和退出码见 `docs/运维命令使用手册.md`。服务进程用 `python -m mcp_server` 启动，在其终端按 `Ctrl+C` 停止，这组命令不负责启停。
 
@@ -216,9 +311,16 @@ uv run --no-sync python -m mcp_server.admin list failed
 uv run --no-sync python -m mcp_server.admin history REQ-001
 ```
 
-时间字段为 Unix 秒，`--older-than` 单位为秒。健康检查退出码 0 表示正常，1 表示心跳缺失、超过 60 秒、已停或连续异常达到 3 次，2 表示命令失败。后台空闲时约每 5 秒更新心跳。异常隔离和回传失败写入日志。队列或故障日志不可用时，后台依次等待 2、5、10 秒。此后若仍为 SQLite `OperationalError`，每 30 秒重试一次。其他持续性错误会停止后台，需排查数据库及磁盘，恢复后重启服务。
+时间字段为 Unix 秒，`--older-than` 单位为秒。健康检查退出码 0 表示正常，1 表示心跳缺失、超过 60 秒、已停或连续异常达到 3 次，2 表示命令失败。后台空闲时约每 5 秒更新心跳。异常隔离和回传失败写入日志。队列或故障日志不可用时，后台依次等待 2、5、10 秒。此后若仍为可恢复的数据库故障，每 30 秒重试一次。其他持续性错误会停止后台，需排查数据库及磁盘，恢复后重启服务。
 
-工作流启动时及运行期间约每 30 秒检查因 SQLite `OperationalError` 隔离的任务。恢复时记录 `RESUMED`，连续存储错误的退避从 2 秒重新计算，保留历史审计和业务重试次数。损坏、记录不匹配或其他原因隔离的任务仍需人工排查。
+数据库错误分两类处理：
+
+| 类别 | 例子 | 处理 |
+|---|---|---|
+| 可恢复 | 断连、死锁、锁等待超时、连接数或磁盘不足、只读切换、提交结果不确定 | 重新读取状态后重试。重试用完则隔离，约每 30 秒检查一次，数据库恢复后自动继续，并记录 `RESUMED` |
+| 不可恢复 | 约束冲突、字段不存在、权限不足、数据损坏 | 立即隔离，不自动重试。`history` 中的 `detail` 带 MySQL 错误码，例如 `OperationalError:3819`，需人工排查 |
+
+死锁和锁等待超时只影响当前任务，不会触发全局数据库熔断。自动恢复时退避从 2 秒重新计算，保留历史审计和业务重试次数。进入提交阶段时如果无法确认数据库是否保存成功，系统不会发出改价请求。该任务可能以 `FAILED` 结束，证据为 `UPSTREAM_NOT_DISPATCHED`，由平台用新的请求编号重新下发，原审批可以再用。
 
 - 预查中断后，原执行者释放占用失败时会在同一请求再次执行前重试释放。等待其他执行者期间不消耗回查窗口。
 - 已提交的任务按原编号恢复回查，保留已开始的回查次数和截止时间。核心执行已有最终结论时，直接保存该结论并安排回传，不再调用刊登接口。
@@ -254,10 +356,11 @@ uv run --no-sync python -m mcp_server.admin history REQ-001
 
 ### 异常通知、持久卷与启动顺序
 
-- `WORKFLOW_STATE_DIR` 为独立持久卷的绝对路径，须预先放置内容等于 `NOTICE_VOLUME_ID` 的 `.volume-id` 标记文件。故障日志和 P1 异常通知暂存写在此目录。未配置时仅用于本机开发，回退到数据库旁的 `<数据库文件名>.faults` 目录，正式部署不得依赖该回退。
+- `WORKFLOW_STATE_DIR` 为独立持久卷的绝对路径，须预先放置内容等于 `NOTICE_VOLUME_ID` 的 `.volume-id` 标记文件。故障日志和 P1 异常通知暂存写在此目录。未配置时仅用于本机试用，写在 `PRICING_LOCAL_DIR` 下的 `faults` 目录，启动时输出警告。正式部署必须配置。
+- 启动时校验 `WORKFLOW_STATE_DIR` 和 `NOTICE_SPOOL_DIR`。目录不存在、标识不符、不可写，或者故障日志、暂存通知损坏时，拒绝启动，日志写明是哪个配置项、哪个目录、什么原因。损坏的文件保留原样，先人工核对再处理。不要用新建空目录的办法绕过，那会丢掉接口暂停状态和未补发的通知。运行中目录失效时服务不退出，停止消费并把就绪检查置为不可用。
 - `NOTICE_SOURCE_ID` 标明部署环境，默认取 `KAFKA_SOURCE_ID`，均未配置时取 `MCP_CLIENT_ID`。启用 Kafka 时必须与 `KAFKA_SOURCE_ID` 相同，保证 P1 系统事件和 P3 消息异常由同一个发送器处理。
 - `EXCEPTION_CALLBACK_ENABLED` 默认关闭。关闭时异常事件仍可靠保存，只是不外发。开启须启用工作流，并配置 `EXCEPTION_CALLBACK_URL`、`EXCEPTION_CALLBACK_TOKEN` 和整数 `EXCEPTION_SUCCESS_CODE`。只有 HTTP 2xx 且 JSON 顶层整数 `code` 等于成功码才算送达，`EXCEPTION_RETRY_CODES` 中的业务码按 2、5、10 秒重试，其余均转人工。正式协议见 `docs/HTTP异常通知对接扩展.md`，未经平台确认不要开启。
-- 启动顺序：取得数据库服务锁 → 启动恢复（仅持锁实例执行一次）→ 把两处暂存目录（`WORKFLOW_STATE_DIR` 与 Kafka 的 `NOTICE_SPOOL_DIR`）中未完成的通知按原 `event_id` 补入数据库 → 启动调价调度、独立结果回传、唯一的异常通知发送器，以及可选的 Kafka 消费。补入失败只记日志，不阻止启动，后续调度会继续补入。第二个实例在服务锁处直接失败，不会执行恢复或启动发送器。
+- 启动顺序：取得数据库实例锁 → 核对表结构版本和持久目录 → 启动恢复（仅持锁实例执行一次）→ 把两处暂存目录（`WORKFLOW_STATE_DIR` 与 Kafka 的 `NOTICE_SPOOL_DIR`）中未完成的通知按原 `event_id` 补入数据库 → 启动调价调度、独立结果回传、唯一的异常通知发送器，以及可选的 Kafka 消费。补入失败只记日志，不阻止启动，后续调度会继续补入。第二个实例取不到锁直接失败，不会执行恢复或启动发送器。
 - 停止时先让 Kafka 停止消费并提交已确认进度，再取消各后台任务。进行中的 HTTP 请求在其线程内完成，不把取消视为改价未发生。
 - `health` 额外输出 `fault_domains`（各接口域 OPEN 或 CLOSED，来自数据库中的故障事实镜像）和 `notice_backlog`（当前环境未发送的异常通知数量，按状态分组），不包含报文或凭证。异常通知查询和补发见 `exception-status`、`exception-failed`、`exception-history`、`exception-resend`。
 
@@ -268,7 +371,7 @@ uv run --no-sync python -m mcp_server.admin history REQ-001
 
 ### 配置与依赖
 
-- 服务持有唯一数据库锁并完成一次启动恢复后，Kafka 和后台调价共用同一个工作流。Kafka 消息异常经 `build_app` 注入的 P1 通知入口（与异常通知发送器同一个 `NoticeStore`）保存到数据库或 `NOTICE_SPOOL_DIR`，P3 不另建通知存储或发送器；进程内只允许一个异常通知发送器。持久卷核验失败时不消费，监控保持可访问。正式异常 HTTP 协议尚未确认，`EXCEPTION_CALLBACK_ENABLED` 默认关闭，此时仅可靠保存并统计积压。
+- 服务持有唯一数据库锁并完成一次启动恢复后，Kafka 和后台调价共用同一个工作流。Kafka 消息异常经 `build_app` 注入的 P1 通知入口（与异常通知发送器同一个 `NoticeStore`）保存到数据库或 `NOTICE_SPOOL_DIR`，P3 不另建通知存储或发送器；进程内只允许一个异常通知发送器。启动时持久卷核验失败则拒绝启动，运行中失效则不消费，监控保持可访问。正式异常 HTTP 协议尚未确认，`EXCEPTION_CALLBACK_ENABLED` 默认关闭，此时仅可靠保存并统计积压。
 - `WORKFLOW_ENABLED=true`，启用 MCP 读写权限并配置授权店铺和站点。按需选择是否开放 MCP 路由。配置 `KAFKA_BOOTSTRAP_SERVERS`、`KAFKA_TOPIC`、`KAFKA_DLQ_TOPIC`、`KAFKA_GROUP_ID`、`KAFKA_SOURCE_ID`、`KAFKA_TOPIC_INSTANCE_ID`。输入与死信 Topic 分开，使用专用消费组。管理方须预建 Topic、禁止自动创建、核验容量和 ACL，DLQ 默认保留 30 天，仅授权人员可读，禁止自动重放。
 - `KAFKA_SECURITY_PROTOCOL` 使用 SSL 或 SASL_SSL。按需指定 `KAFKA_CA_FILE`。SASL_SSL 通过运行环境注入 `KAFKA_SASL_MECHANISM`、`KAFKA_SASL_USERNAME` 和 `KAFKA_SASL_PASSWORD`。明文仅限 `KAFKA_LOCAL_TEST=true` 的本机隔离环境。
 - `NOTICE_SPOOL_DIR` 使用预先配置的私有持久卷绝对路径，卷内 `.volume-id` 必须匹配 `NOTICE_VOLUME_ID`。禁止临时目录兜底。暂存仅用于异常通知，不能替代业务任务入库。

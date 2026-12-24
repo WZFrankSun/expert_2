@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from hmac import compare_digest
@@ -14,10 +15,16 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
+from db import migrate
 from integrations.exception_http import ExceptionHttpClient, json_acknowledgement
 from integrations.result_http import ResultHttpClient
 from integrations.sp_http import SpHttpClient
+from pricing.db.instance_lock import InstanceLock, LockNotAcquired
+from pricing.db.pool import make_pool, open_connection
+from pricing.durable import DurableFiles, StateDirError
+from pricing.fault_store import LOCAL_VOLUME, FaultStore, local_journal
 from pricing.notice_delivery import NoticeWorker
+from pricing.notice_spool import damaged
 from pricing.notice_store import NoticeStore
 from pricing.notices import NoticeEvent, NoticeIngress
 from pricing.rate_limit import RateLimits
@@ -41,10 +48,9 @@ def _notice_spools(settings: Settings, service: PricingService) -> list[tuple[ob
         if policy.state_dir is not None:
             spools.append((policy.state_dir, policy.volume_id))
         else:
-            path = service.store.path
-            local = path.absolute().with_name(path.name + ".faults")
+            local = local_journal(service.store.local_dir)
             if local.exists():
-                spools.append((local, "local-" + path.name))
+                spools.append((local, LOCAL_VOLUME))
     if settings.spool_dir is not None and settings.volume_id is not None:
         spools.append((settings.spool_dir, settings.volume_id))
     unique = []
@@ -56,7 +62,7 @@ def _notice_spools(settings: Settings, service: PricingService) -> list[tuple[ob
 
 def _reconcile_notices(settings: Settings, service: PricingService) -> int:
     """Run once by the lock owner before any worker starts. A failure never blocks startup."""
-    store = NoticeStore(service.store.path)
+    store = NoticeStore(service.store.pool)
     count = 0
     for root, volume in _notice_spools(settings, service):
         try:
@@ -83,6 +89,39 @@ class _McpEndpoint:
         await self._sessions.handle_request(scope, receive, send)
 
 
+def _verify_state(settings: Settings, service: PricingService) -> None:
+    """启动前校验故障日志与通知暂存目录。任何问题都拒绝启动：丢失历史会让暂停状态和待补通知静默归零。"""
+    policy = settings.workflow_policy
+    directories = {}
+    if policy is not None:
+        label = "WORKFLOW_STATE_DIR"
+        if policy.state_dir is None:
+            label = "PRICING_LOCAL_DIR"
+            _LOG.warning("WORKFLOW_STATE_DIR is not set; fault journal stays under PRICING_LOCAL_DIR (local trial only)")
+            root, volume = local_journal(service.store.local_dir), None
+        else:
+            root, volume = policy.state_dir, policy.volume_id
+            directories[label] = DurableFiles(root, volume)
+            directories[label].ready(label)
+        if FaultStore(root, policy.source_id or settings.access.client_id, volume).unsafe:
+            raise StateDirError(f"{label} 故障日志损坏或不可读：{root}")
+    if settings.spool_dir is not None:
+        directories["NOTICE_SPOOL_DIR"] = DurableFiles(settings.spool_dir, settings.volume_id)
+        directories["NOTICE_SPOOL_DIR"].ready("NOTICE_SPOOL_DIR")
+    for label, files in directories.items():
+        if names := damaged(files):
+            raise StateDirError(f"{label} 有 {len(names)} 个暂存通知损坏：{files.root}（{names[0]}）")
+
+
+def _verify_schema(settings: Settings) -> None:
+    """启动只核对表结构版本，不建表；不一致时抛 SchemaVersionError 拒绝启动。"""
+    conn = open_connection(settings.mysql)
+    try:
+        migrate.verify(conn)
+    finally:
+        conn.close()
+
+
 def build_app(
     settings: Settings, service: PricingService | None = None, *, workflow: PricingWorkflow | None = None,
     kafka_runtime: KafkaRuntime | None = None,
@@ -91,10 +130,12 @@ def build_app(
         if service is not None and service is not workflow.service:
             raise ValueError("The MCP tools and workflow must share the same PricingService")
         service = workflow.service
+    owned_pool = None
     if service is None:
+        owned_pool = make_pool(settings.mysql, settings.mysql_pool_size)
         service = PricingService(
             SpHttpClient(settings.sp_base_url, settings.sp_api_key),
-            ExecutionStore(settings.db_path),
+            ExecutionStore(owned_pool, settings.local_dir),
         )
     if workflow is None and settings.workflow_policy is None:
         service.limits = RateLimits(settings.sp_get_rps, settings.sp_post_rps)
@@ -115,7 +156,7 @@ def build_app(
     elif kafka_runtime is not None:
         raise ValueError("Kafka runtime requires KAFKA_ENABLED")
     # The only exception sender in the process. P1 system and P3 message notices share it.
-    notice_store = NoticeStore(service.store.path)
+    notice_store = NoticeStore(service.store.pool)
     notice_worker = None
     if settings.exception_callback_url is not None:
         if workflow is None:
@@ -153,11 +194,33 @@ def build_app(
 
     @asynccontextmanager
     async def lifespan(_: Starlette):
-        with service.store.serving():
+        loop = asyncio.get_running_loop()
+        scope_holder = []
+
+        def on_lost():
+            # 失去单活实例锁：先关闭业务连接池（之后任何持久化都会失败，不会再发起新的改价），再停止后台工作者。
+            _LOG.critical("Instance lock lost; stopping pricing workers and closing the database pool")
+            service.store.pool.close()
+            for scope in scope_holder:
+                loop.call_soon_threadsafe(scope.cancel)
+            # 工作者停止后进程已无用处：通知入口退出，由外部守护重启并重新取锁。
+            app.state.instance_lost = True
+            app.state.request_exit()
+
+        instance = InstanceLock(settings.mysql, "serving", on_lost=on_lost)
+        try:
+            await run_in_threadpool(instance.acquire)
+        except LockNotAcquired:
+            _LOG.critical("Another pricing service instance holds the database lock; refusing to start")
+            raise
+        try:
+            await run_in_threadpool(_verify_schema, settings)
+            await run_in_threadpool(_verify_state, settings, service)
             service.store.recover_on_start()
             if workflow is not None:
                 await run_in_threadpool(_reconcile_notices, settings, service)
             async with sessions.run(), create_task_group() as workers:
+                scope_holder.append(workers.cancel_scope)
                 if workflow is not None:
                     workers.start_soon(workflow.run)
                 if notice_worker is not None:
@@ -171,6 +234,11 @@ def build_app(
                         if kafka_runtime is not None:
                             await kafka_runtime.drain()
                     workers.cancel_scope.cancel()
+        finally:
+            # 先停工作者再释放锁；正常退出不触发 on_lost。
+            await run_in_threadpool(instance.release)
+            if owned_pool is not None:
+                owned_pool.close()
 
     routes = [Route("/mcp", _McpEndpoint(sessions, settings.client_token))] if settings.mcp_enabled else []
     if kafka_runtime is not None:
@@ -179,6 +247,8 @@ def build_app(
         routes.extend(monitoring_routes(kafka_runtime.health, settings.monitoring_token))
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.workflow = workflow
+    app.state.instance_lost = False
+    app.state.request_exit = lambda: None  # 由进程入口替换为“停止 HTTP 服务”
     app.state.notice_worker = notice_worker
     app.router.redirect_slashes = False
     return app

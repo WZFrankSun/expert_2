@@ -1,6 +1,6 @@
-import sqlite3
-from contextlib import closing
 from unittest.mock import patch
+
+import pymysql
 
 from integrations.sp_http import UpstreamError
 from pricing import approval
@@ -8,15 +8,14 @@ from pricing.contract import PricingTask
 from pricing.operations import TaskAdmin
 from pricing.workflow import PricingWorkflow
 from pricing.service import PricingService
-from pricing.store import ExecutionStore
+from pricing.db.tx import tx
 from test_update import PricingCase, quote
 
 
 class EvidenceTests(PricingCase):
     def evidence(self):
-        with closing(self.store._connect()) as db:
-            return tuple(db.execute("SELECT stage, consumption, pending FROM approval_executions "
-                                    "WHERE request_id='r'").fetchone())
+        return tuple(self.direct("SELECT stage, consumption, pending FROM approval_executions "
+                                 "WHERE request_id='r'")[0])
 
     def test_crash_after_post_then_new_ids(self):
         def crash(*args):
@@ -26,7 +25,7 @@ class EvidenceTests(PricingCase):
         self.http.modify_price.side_effect = crash
         with self.assertRaises(SystemExit):
             self.update()
-        self.store = ExecutionStore(self.store.path)
+        self.store = self.execution_store()
         self.service = PricingService(self.http, self.store)
         self.store.recover_on_start()
         self.store.recover_on_start()
@@ -44,11 +43,11 @@ class EvidenceTests(PricingCase):
 
         def fail_receipt(client, rid, expected, *args, **kwargs):
             if expected == "SUBMITTING":
-                raise sqlite3.OperationalError()
+                raise pymysql.err.OperationalError()
             return original(client, rid, expected, *args, **kwargs)
 
         with patch.object(self.store, "put_result", side_effect=fail_receipt):
-            with self.assertRaises(sqlite3.OperationalError):
+            with self.assertRaises(pymysql.err.OperationalError):
                 self.update()
         self.service.flush_receipt("client", "r")
         self.assertEqual(self.evidence(), ("NOT_SENT", "AVAILABLE", 0))
@@ -86,7 +85,7 @@ class EvidenceTests(PricingCase):
 
     def test_legacy_inventory_is_read_only_and_redacted(self):
         self.update()
-        with closing(self.store._connect()) as db, db:
+        with tx(self.pool) as db:
             db.execute("DELETE FROM approval_executions")
             rows = approval.review_inventory(db)
             self.assertEqual(rows, [(1, "MISSING_APPROVAL", "SUBMITTED")])
@@ -96,7 +95,7 @@ class EvidenceTests(PricingCase):
 
     def test_inventory_detects_contradictory_evidence(self):
         self.update()
-        with closing(self.store._connect()) as db, db:
+        with tx(self.pool) as db:
             self.assertEqual(approval.review_inventory(db), [])
             db.execute("UPDATE approval_executions SET fingerprint='bad'")
             self.assertEqual(approval.review_inventory(db)[0][1], "FINGERPRINT_MISMATCH")

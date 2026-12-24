@@ -2,16 +2,14 @@ import asyncio
 import io
 import json
 import os
-import sqlite3
-import tempfile
 import unittest
 from contextlib import redirect_stdout
-from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
+from dbcase import MySQLTestCase
 from mcp_server.admin import main
 from mcp_server.monitoring import monitoring_routes
 from mq.health import read_snapshot, write_snapshot
@@ -19,7 +17,7 @@ from mq.health import read_snapshot, write_snapshot
 from mq.health import Health
 
 
-class HealthTests(unittest.TestCase):
+class HealthTests(MySQLTestCase):
     def test_degraded_and_unavailable(self):
         health = Health()
         self.assertEqual(health.snapshot(100).state, "UNAVAILABLE")
@@ -29,6 +27,7 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(health.snapshot(101).state, "UNAVAILABLE")
 
     def setUp(self):
+        super().setUp()
         self.health = Health()
         self.headers = {"Authorization": "Bearer internal"}
         self.client = self.enterContext(TestClient(Starlette(routes=monitoring_routes(self.health, "internal"))))
@@ -91,23 +90,21 @@ class HealthTests(unittest.TestCase):
         self.assertNotIn("secret-sku", str(logs.output))
 
     def test_read_only_status(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "test.sqlite"
-            with self.assertRaises(sqlite3.OperationalError):
-                read_snapshot(path, 100)
-            self.assertFalse(path.exists())
-            self.health.observe(90, {0: "secret-sku", 1: None}, last_poll=90)
-            write_snapshot(path, self.health.snapshot(100))
-            before = path.read_bytes()
-            self.assertNotIn(b"secret-sku", before)
-            out = io.StringIO()
-            with patch.dict(os.environ, {"MCP_DB_PATH": str(path)}, clear=True), redirect_stdout(out):
-                self.assertEqual(main(["kafka-status"]), 1)
-            self.assertTrue(json.loads(out.getvalue())["stale"])
-            self.assertEqual(before, path.read_bytes())
+        with self.assertRaises(RuntimeError):  # 还没有快照时读取失败，并且读取不会创建任何数据
+            read_snapshot(self.pool, 100)
+        self.assertEqual(self.direct("SELECT COUNT(*) FROM kafka_health")[0][0], 0)
+        self.health.observe(90, {0: "secret-sku", 1: None}, last_poll=90)
+        write_snapshot(self.pool, self.health.snapshot(100))
+        before = self.direct("SELECT body FROM kafka_health")[0][0]
+        self.assertNotIn("secret-sku", before)
+        out = io.StringIO()
+        with patch.dict(os.environ, self.db_env(), clear=True), redirect_stdout(out):
+            self.assertEqual(main(["kafka-status"]), 1)
+        self.assertTrue(json.loads(out.getvalue())["stale"])
+        self.assertEqual(before, self.direct("SELECT body FROM kafka_health")[0][0])
 
 
-class PersistenceTests(unittest.IsolatedAsyncioTestCase):
+class PersistenceTests(MySQLTestCase, unittest.IsolatedAsyncioTestCase):
     async def test_unavailable_store_keeps_memory(self):
         h = Health()
         h.observe(100, {1: None}, last_poll=100)
@@ -144,20 +141,18 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_periodic_snapshot(self):
         h = Health()
         h.observe(95, {1: None}, last_poll=95)
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "status.sqlite"
-            with patch("mq.health.time", return_value=100):
-                task = asyncio.create_task(h.persist(path))
-                try:
-                    async with asyncio.timeout(2):
-                        while True:
-                            try:
-                                data = read_snapshot(path, 100)
-                                break
-                            except (sqlite3.OperationalError, RuntimeError):
-                                await asyncio.sleep(.01)
-                    self.assertEqual(data["state"], "HEALTHY")
-                finally:
-                    task.cancel()
-                    with self.assertRaises(asyncio.CancelledError):
-                        await task
+        with patch("mq.health.time", return_value=100):
+            task = asyncio.create_task(h.persist(self.pool))
+            try:
+                async with asyncio.timeout(2):
+                    while True:
+                        try:
+                            data = read_snapshot(self.pool, 100)
+                            break
+                        except RuntimeError:
+                            await asyncio.sleep(.01)
+                self.assertEqual(data["state"], "HEALTHY")
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task

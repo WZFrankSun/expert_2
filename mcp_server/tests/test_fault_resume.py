@@ -92,7 +92,7 @@ class ResumeTests(WorkflowCase):
         self.assertEqual(state.outcome["status"], "UNKNOWN")
 
     def test_cap_before_submit(self):
-        ControlStore(self.path).set_paused(True, "ops")
+        ControlStore(self.pool).set_paused(True, "ops")
         self.pause(0)
         self.upstream.get_item.side_effect = UpstreamError("offline", http_status=503)
         self.assertIsNone(self.tick(1799).outcome)
@@ -141,7 +141,7 @@ class ResumeTests(WorkflowCase):
 
     def test_normal_restart_and_manual_pause_do_not_extend(self):
         self.submit()
-        ControlStore(self.path).set_paused(True, "ops")
+        ControlStore(self.pool).set_paused(True, "ops")
         self.boot()
         self.assertEqual(self.tick(4).verification_attempts, 0)
         state = self.tick(5)
@@ -175,10 +175,10 @@ class ResumeTests(WorkflowCase):
         self.assertEqual(state.paused_seconds, 0)
 
     def test_db_still_down_records_pending_limit(self):
-        import sqlite3
+        import pymysql
         from unittest.mock import patch
         self.pause(0, "DB")
-        with patch.object(self.workflow.store, "connect", side_effect=sqlite3.OperationalError()):
+        with patch.object(self.workflow.store.pool, "acquire", side_effect=pymysql.err.OperationalError()):
             self.tick_db_only(1800)
             self.tick_db_only(1801)
         events = self.d.faults.store.events

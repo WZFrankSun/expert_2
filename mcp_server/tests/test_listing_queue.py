@@ -121,7 +121,7 @@ class ListingReleaseTests(ListingCase):
 
     def test_cli_release(self):
         env = {
-            "MCP_ENABLED": "false", "WORKFLOW_ENABLED": "true", "MCP_DB_PATH": str(self.path),
+            "MCP_ENABLED": "false", "WORKFLOW_ENABLED": "true", **self.db_env(),
             "SP_BASE_URL": "http://example.invalid", "SP_API_KEY": "test-key", "MCP_CLIENT_ID": self.access.client_id,
             "MCP_READ_ENABLED": "true", "MCP_WRITE_ENABLED": "true", "MCP_ALLOWED_SHOPS": "H4-A1",
             "MCP_ALLOWED_MARKETPLACES": "FR",

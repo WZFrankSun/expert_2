@@ -2,12 +2,12 @@
 import asyncio
 import json
 import logging
-import sqlite3
-from contextlib import closing
 from hashlib import sha256
 from dataclasses import asdict, dataclass
-from pathlib import Path
 from time import time
+
+from pricing.db.errors import DB_ERRORS
+from pricing.db.tx import tx
 
 _LOG = logging.getLogger(__name__)
 _REASONS = {"BACKOFF", "MANUAL", "VALIDATING", "DRAINING", "LOST", "OffsetInvalid",
@@ -172,13 +172,13 @@ class Health:
                               False, parts, self.events.copy(), self.unique_dlq, self.pending,
                               self.failed, age)
 
-    async def persist(self, path, *, interval=5):
+    async def persist(self, pool, *, interval=5):
         if not 0 < interval < self.ttl:
             raise ValueError("Invalid snapshot interval")
         while True:
             try:
-                await asyncio.to_thread(write_snapshot, path, self.snapshot(time()))
-            except (OSError, sqlite3.Error):
+                await asyncio.to_thread(write_snapshot, pool, self.snapshot(time()))
+            except (OSError, *DB_ERRORS):
                 if self.storage_ok:
                     _LOG.error("kafka_snapshot_unavailable")
                 self.storage_ok = False
@@ -189,16 +189,14 @@ class Health:
             await asyncio.sleep(interval)
 
 
-def write_snapshot(path, snapshot):
-    with closing(sqlite3.connect(path, timeout=1)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS kafka_health (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
-        db.execute("INSERT INTO kafka_health VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+def write_snapshot(pool, snapshot):
+    with tx(pool) as db:
+        db.execute("INSERT INTO kafka_health (id, body) VALUES (1, %s) AS new ON DUPLICATE KEY UPDATE body=new.body",
                    (json.dumps(asdict(snapshot), allow_nan=False),))
 
 
-def read_snapshot(path, now):
-    uri = Path(path).resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+def read_snapshot(pool, now):
+    with tx(pool) as db:
         row = db.execute("SELECT body FROM kafka_health WHERE id=1").fetchone()
     if not row:
         raise RuntimeError("No health snapshot")

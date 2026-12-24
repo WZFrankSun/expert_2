@@ -1,11 +1,10 @@
-import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import Mock
+
+from dbcase import MySQLTestCase
 
 from integrations.sp_http import UpstreamError
 from pricing.service import ClientAccess, PricingService
-from pricing.store import ExecutionStore
 
 
 def quote(price="49.99", currency="EUR", issues=None):
@@ -14,10 +13,10 @@ def quote(price="49.99", currency="EUR", issues=None):
     ]}, "issues": issues or []}
 
 
-class PricingCase(unittest.TestCase):
+class PricingCase(MySQLTestCase):
     def setUp(self):
-        temp = self.enterContext(tempfile.TemporaryDirectory())
-        self.store = ExecutionStore(Path(temp) / "state.sqlite3")
+        super().setUp()
+        self.store = self.execution_store()
         self.http = Mock()
         self.http.get_item.return_value = quote()
         self.http.modify_price.return_value = {"status": "ACCEPTED", "submissionId": "s1"}
@@ -46,6 +45,14 @@ class UpdateTests(PricingCase):
         self.assertEqual(result["code"], "INVALID_ARGUMENT")
         self.assertEqual(result["data"]["execution_status"], "REJECTED")
         self.assertEqual(self.update(request_id="r2", approval_id="new")["data"]["execution_status"], "SUBMITTED")
+
+    def test_fields_longer_than_the_database_columns_are_rejected(self):
+        self.target["seller_sku"] = "s" * 255
+        self.assertEqual(self.update(approval_id="a" * 128)["data"]["execution_status"], "SUBMITTED")
+        self.assertEqual(self.update(request_id="r2", approval_id="a" * 129)["code"], "INVALID_ARGUMENT")
+        self.target["seller_sku"] = "s" * 256
+        self.assertEqual(self.update(request_id="r3")["code"], "INVALID_ARGUMENT")
+        self.http.modify_price.assert_called_once()
 
     def test_recorded_submission_and_normalized_replay(self):
         self.assertEqual(self.update()["data"]["amazon_submission_id"], "s1")

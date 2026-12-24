@@ -3,7 +3,7 @@
 import io
 import json
 import os
-import sqlite3
+import pymysql
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
 from dataclasses import asdict, replace
@@ -14,6 +14,7 @@ from integrations.sp_http import UpstreamError
 from mcp_server.admin import main
 from pricing.approval import review_inventory
 from pricing.operations import TaskAdmin
+from pricing.db.tx import tx
 from test_workflow import WorkflowCase, quote, response
 
 
@@ -29,7 +30,7 @@ class CancelTests(WorkflowCase):
 
     def cli(self, *ids):
         env = {
-            "MCP_ENABLED": "false", "WORKFLOW_ENABLED": "true", "MCP_DB_PATH": str(self.path),
+            "MCP_ENABLED": "false", "WORKFLOW_ENABLED": "true", **self.db_env(),
             "SP_BASE_URL": "http://example.invalid", "SP_API_KEY": "test-key", "MCP_CLIENT_ID": self.access.client_id,
             "MCP_READ_ENABLED": "true", "MCP_WRITE_ENABLED": "true", "MCP_ALLOWED_SHOPS": "H4-A1",
             "MCP_ALLOWED_MARKETPLACES": "FR",
@@ -62,7 +63,7 @@ class CancelTests(WorkflowCase):
         self.assertEqual(self.submit()["data"]["execution_status"], "CANCELLED")
         self.upstream.modify_price.assert_not_called()
         self.assertEqual(self.workflow.get(self.task.request_id).delivery_status, "DISABLED")
-        with closing(sqlite3.connect(self.path)) as db:
+        with tx(self.pool) as db:
             self.assertEqual(review_inventory(db), [])
 
     def test_mcp_precheck_loses_to_cancel(self):
@@ -119,7 +120,7 @@ class CancelTests(WorkflowCase):
         self.assertEqual(audit["previous_status"], "WAITING")
         self.assertEqual(audit["request_id"], rid)
         self.assertEqual(self.workflow.get(rid).task.operator_id, self.task.operator_id)
-        with closing(sqlite3.connect(self.path)) as db:
+        with tx(self.pool) as db:
             self.assertEqual(review_inventory(db), [])
         self.upstream.get_item.assert_not_called()
         self.upstream.modify_price.assert_not_called()
@@ -128,8 +129,8 @@ class CancelTests(WorkflowCase):
         from pricing.control_store import ControlStore
 
         self.workflow.enqueue(self.task)
-        ControlStore(self.path).set_paused(True, "ops")
-        with closing(sqlite3.connect(self.path)) as db, db:
+        ControlStore(self.pool).set_paused(True, "ops")
+        with tx(self.pool) as db:
             db.execute("UPDATE pricing_tasks SET paused_at=1")
         self.cancel()
         body = self.workflow.get(self.task.request_id).outcome
@@ -164,7 +165,7 @@ class CancelTests(WorkflowCase):
         self.workflow.enqueue(self.task)
         self.upstream.get_item.side_effect = UpstreamError("timeout")
         self.run_step()
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with tx(self.pool) as db:
             db.execute("UPDATE approval_executions SET stage='UNKNOWN'")
         self.assertEqual(self.cancel()[0]["operation_result"], "REFUSED")
         self.assertIsNone(self.workflow.get(self.task.request_id).outcome)
@@ -172,10 +173,13 @@ class CancelTests(WorkflowCase):
     def test_rollback_one_item(self):
         self.workflow.enqueue(self.task)
         self.workflow.enqueue(replace(self.task, request_id="other"))
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("""CREATE TRIGGER reject_outcome BEFORE INSERT ON workflow_events
-                WHEN NEW.kind='OUTCOME' AND NEW.request_id='test-request'
-                BEGIN SELECT RAISE(ABORT,'test'); END""")
+        self.direct("""CREATE TRIGGER reject_outcome BEFORE INSERT ON workflow_events FOR EACH ROW
+            BEGIN
+                IF NEW.kind='OUTCOME' AND NEW.request_id='test-request' THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'test';
+                END IF;
+            END""")
+        self.addCleanup(self.direct, "DROP TRIGGER IF EXISTS reject_outcome")
         rows = self.cancel(self.task.request_id, "other")
         self.assertEqual([r["operation_result"] for r in rows], ["STORAGE_ERROR", "CANCELLED"])
         self.assertIsNone(self.workflow.get(self.task.request_id).outcome)
@@ -187,8 +191,8 @@ class CancelTests(WorkflowCase):
         self.workflow.enqueue(self.task)
         outcome = {"request_id": self.task.request_id, "status": "CANCELLED",
                    "code": "CANCELLED_BEFORE_SUBMISSION", "message": "cancelled"}
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE pricing_tasks SET outcome=?, delivery_status='DISABLED', next_attempt_at=NULL",
+        with tx(self.pool) as db:
+            db.execute("UPDATE pricing_tasks SET outcome=%s, delivery_status='DISABLED', next_attempt_at=NULL",
                        (json.dumps(outcome),))
         self.assertEqual(self.submit()["data"]["execution_status"], "CANCELLED")
         self.assertFalse(self.workflow.enqueue(self.task).newly_enqueued)

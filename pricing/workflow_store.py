@@ -1,14 +1,14 @@
 import json
-import sqlite3
 from collections.abc import Callable
-from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
-from pathlib import Path
 from time import time
 from uuid import uuid4
 
 from .contract import PricingTask, ToolResult
 from .control_store import ControlStore
+from .db.errors import TRANSIENT_NAMES, CommitUncertain
+from .db.pool import Pool
+from .db.tx import Tx, tx
 from .verification import effective_deadline, pause_delta
 from .store import ExecutionStore, check_request
 
@@ -65,7 +65,7 @@ class InvalidTask(ValueError):
         super().__init__("Invalid stored task")
 
 
-def read_state(row: sqlite3.Row) -> TaskState:
+def read_state(row) -> TaskState:
     """把数据库行解码为任务快照，并校验请求标识和回传载荷的一致性。"""
     state = TaskState(
         row["client_id"], PricingTask(**json.loads(row["task"])), row["next_attempt_at"],
@@ -87,113 +87,39 @@ def read_state(row: sqlite3.Row) -> TaskState:
 
 
 class WorkflowStore:
-    """异步任务及其事件、健康心跳的 SQLite 适配层。"""
+    """异步任务及其事件、健康心跳的 MySQL 适配层。
 
-    def __init__(self, path: Path, *, clock: Callable[[], float] = time):
-        """初始化任务表和索引，按需补齐历史库新增列及租约失效触发器。"""
-        self.path = path
+    表结构与租约失效触发器 invalidate_work_claim 由 db/migrations/V001 创建。
+    注意触发器语义与 SQLite 版的差别：MySQL 只在被监控列的值真正变化时才推进 version 并清空 claim_token，
+    因此依赖“释放租约”的更新语句都显式写出 version=version+1, claim_token=NULL。
+    """
+
+    def __init__(self, pool: Pool, *, clock: Callable[[], float] = time):
+        self.pool = pool
         self._clock = clock
-        with closing(self.connect()) as db, db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS pricing_tasks (
-                    client_id TEXT NOT NULL,
-                    request_id TEXT NOT NULL,
-                    task TEXT NOT NULL,
-                    next_attempt_at REAL,
-                    submission_attempts INTEGER NOT NULL DEFAULT 0,
-                    verification_attempts INTEGER NOT NULL DEFAULT 0,
-                    verification_deadline REAL,
-                    precheck_observed_at TEXT,
-                    observation TEXT NOT NULL DEFAULT 'null',
-                    outcome TEXT NOT NULL DEFAULT 'null',
-                    delivery_status TEXT NOT NULL DEFAULT 'NOT_READY',
-                    delivery_attempts INTEGER NOT NULL DEFAULT 0,
-                    delivery_http_status INTEGER,
-                    PRIMARY KEY (client_id, request_id)
-                );
-                CREATE INDEX IF NOT EXISTS pricing_tasks_request_id ON pricing_tasks (request_id);
-                CREATE INDEX IF NOT EXISTS due_pricing_tasks
-                    ON pricing_tasks (client_id, next_attempt_at) WHERE next_attempt_at IS NOT NULL;
-                CREATE TABLE IF NOT EXISTS workflow_events (
-                    id INTEGER PRIMARY KEY, client_id TEXT NOT NULL, request_id TEXT NOT NULL,
-                    kind TEXT NOT NULL, status TEXT NOT NULL, detail TEXT, actor TEXT, event_at REAL NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS workflow_event_lookup
-                    ON workflow_events (client_id, request_id, kind, id);
-                CREATE TABLE IF NOT EXISTS workflow_health (
-                    client_id TEXT PRIMARY KEY, status TEXT NOT NULL, heartbeat_at REAL NOT NULL,
-                    last_progress_at REAL, consecutive_errors INTEGER NOT NULL
-                );
-            """)
-            db.execute("BEGIN IMMEDIATE")
-            ControlStore.initialize(db)
-            columns = {r["name"] for r in db.execute("PRAGMA table_xinfo(pricing_tasks)")}
-            additions = {
-                "version": "INTEGER NOT NULL DEFAULT 0",
-                "claim_token": "TEXT",
-                "submission_t0": "REAL",
-                "paused_at": "REAL",
-                "total_paused": "REAL NOT NULL DEFAULT 0",
-                "fault_version": "INTEGER NOT NULL DEFAULT 0",
-                "fault_active": "INTEGER NOT NULL DEFAULT 0",
-                "pause_cursor": "REAL",
-                "remaining_seconds": "REAL",
-                "resume_due": "INTEGER NOT NULL DEFAULT 0",
-                "ready_at": "REAL",
-                "post_epoch": "INTEGER",
-                "paused_seconds": "REAL NOT NULL DEFAULT 0",
-                "stage": """TEXT GENERATED ALWAYS AS (CASE
-                    WHEN delivery_status <> 'NOT_READY' THEN 'DELIVERY'
-                    WHEN verification_deadline IS NOT NULL THEN 'VERIFY'
-                    ELSE 'PRECHECK' END) VIRTUAL""",
-            }
-            for name, definition in additions.items():
-                if name not in columns:
-                    db.execute(f"ALTER TABLE pricing_tasks ADD COLUMN {name} {definition}")
-            db.execute("""CREATE INDEX IF NOT EXISTS available_steps
-                          ON pricing_tasks(client_id, stage, next_attempt_at, request_id)
-                          WHERE claim_token IS NULL AND next_attempt_at IS NOT NULL""")
-            # 管理命令、故障恢复等非租约更新通过该触发器让旧租约失效；
-            # 保存回执只追加不可变元数据，不替换当前持有者。
-            previous = db.execute("""SELECT sql FROM sqlite_master WHERE type='trigger'
-                                     AND name='invalidate_work_claim'""").fetchone()
-            if previous and "submission_t0" in previous[0]:
-                db.execute("DROP TRIGGER invalidate_work_claim")
-            db.execute("""CREATE TRIGGER IF NOT EXISTS invalidate_work_claim
-                AFTER UPDATE OF task, next_attempt_at, delivery_status, outcome, verification_deadline,
-                                paused_at, paused_seconds ON pricing_tasks
-                WHEN NEW.version=OLD.version
-                BEGIN
-                    UPDATE pricing_tasks SET version=version+1, claim_token=NULL
-                    WHERE client_id=NEW.client_id AND request_id=NEW.request_id;
-                END""")
-
-    def connect(self) -> sqlite3.Connection:
-        """打开连接并启用 sqlite3.Row 行访问。"""
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
-        return db
+        self._lost_claims: list[tuple[str, str]] = []
 
     @staticmethod
     def event(db, client_id, request_id, now, kind, status, detail=None, actor=None):
         """写入一条工作流审计事件。"""
         db.execute("""
             INSERT INTO workflow_events (client_id, request_id, event_at, kind, status, detail, actor)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
         """, (client_id, request_id, now, kind, status, detail, actor))
 
     def heartbeat(self, client_id: str, now: float, status: str, progress: float | None, errors: int) -> None:
         """更新工作流健康心跳；保留最近一次成功处理时间。"""
-        with closing(self.connect()) as db, db:
+        with tx(self.pool) as db:
             db.execute("""
-                INSERT INTO workflow_health VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(client_id) DO UPDATE SET status = excluded.status, heartbeat_at = excluded.heartbeat_at,
-                    last_progress_at = COALESCE(excluded.last_progress_at, workflow_health.last_progress_at),
-                    consecutive_errors = excluded.consecutive_errors
+                INSERT INTO workflow_health (client_id, status, heartbeat_at, last_progress_at, consecutive_errors)
+                VALUES (%s, %s, %s, %s, %s) AS new
+                ON DUPLICATE KEY UPDATE status = new.status, heartbeat_at = new.heartbeat_at,
+                    last_progress_at = COALESCE(new.last_progress_at, workflow_health.last_progress_at),
+                    consecutive_errors = new.consecutive_errors
             """, (client_id, status, now, progress, errors))
 
     @staticmethod
-    def _resume_state(row: sqlite3.Row, now: float, timeout: float) -> TaskState | None:
+    def _resume_state(row, now: float, timeout: float) -> TaskState | None:
         """判断一条因存储错误被隔离的任务能否安全恢复，并算出恢复后的状态。"""
         state = read_state(row)
         if state.outcome is not None:
@@ -205,6 +131,9 @@ class WorkflowStore:
                     or outcome.get("marketplace") != state.task.marketplace):
                 return None
             return state
+        if row["fingerprint"] is None:
+            # 领取前就中断，尚无执行记录：没有 SUBMITTING 就不可能提交过，从预查重新开始。
+            return state if state.stage == "PRECHECK" and state.submission_t0 is None else None
         if state.task.normalized()[2] != row["fingerprint"]:
             return None
         data = json.loads(row["result"])["data"]
@@ -233,18 +162,18 @@ class WorkflowStore:
 
     def resume_storage_faults(self, client_id: str, now: float, timeout: float) -> None:
         """恢复最近一次持久化阶段，不重放已经完成的提交。"""
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            rows = db.execute("""
+        with tx(self.pool) as db:
+            rows = db.execute(f"""
                 SELECT t.*, e.fingerprint, e.result, e.status, e.occupied, e.submission_t0 AS execution_t0
                 FROM pricing_tasks t LEFT JOIN executions e USING(client_id, request_id)
                 JOIN workflow_events f ON f.id = (
                     SELECT max(id) FROM workflow_events w WHERE w.client_id=t.client_id
                     AND w.request_id=t.request_id AND w.kind='FAULT')
-                WHERE t.client_id=? AND t.next_attempt_at IS NULL
+                WHERE t.client_id=%s AND t.next_attempt_at IS NULL
                   AND t.delivery_status IN ('NOT_READY','PENDING','RESEND_PENDING')
-                  AND f.status='ISOLATED' AND f.detail='OperationalError'
-            """, (client_id,)).fetchall()
+                  AND f.status='ISOLATED' AND f.detail IN ({", ".join(["%s"] * len(TRANSIENT_NAMES))})
+                FOR UPDATE OF t
+            """, (client_id, *TRANSIENT_NAMES)).fetchall()
             for row in rows:
                 try:
                     state = self._resume_state(row, now, timeout)
@@ -253,8 +182,9 @@ class WorkflowStore:
                 if state is None:
                     continue
                 db.execute("""
-                    UPDATE pricing_tasks SET next_attempt_at=?, verification_deadline=?, precheck_observed_at=?
-                    WHERE client_id=? AND request_id=?
+                    UPDATE pricing_tasks SET next_attempt_at=%s, verification_deadline=%s, precheck_observed_at=%s,
+                        version=version+1, claim_token=NULL
+                    WHERE client_id=%s AND request_id=%s
                 """, (now, state.verification_deadline, state.precheck_observed_at, client_id, state.task.request_id))
                 self.event(db, client_id, state.task.request_id, now, "FAULT", "RESUMED")
 
@@ -262,43 +192,42 @@ class WorkflowStore:
         version: int, token: str | None,
     ) -> str:
         """记录任务执行异常并决定退避重试还是隔离；不解析可能损坏的任务载荷。"""
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = self.find(db, client_id, request_id)
+        with tx(self.pool) as db:
+            row = self.find(db, client_id, request_id, lock=True)
             if row is None or row["version"] != version or row["claim_token"] != token:
                 return "STALE"
             count = db.execute("""
-                SELECT count(*) FROM workflow_events WHERE client_id=?1 AND request_id=?2
+                SELECT count(*) FROM workflow_events WHERE client_id=%s AND request_id=%s
                     AND kind='FAULT' AND status='RETRY' AND id > coalesce((
-                        SELECT max(id) FROM workflow_events WHERE client_id=?1 AND request_id=?2
+                        SELECT max(id) FROM workflow_events WHERE client_id=%s AND request_id=%s
                             AND kind='FAULT' AND status='RESUMED'
                     ), 0)
-            """, (client_id, request_id)).fetchone()[0]
+            """, (client_id, request_id, client_id, request_id)).fetchone()[0]
             # P2 客户端异常可能在 P3 计划建立前就留下 UNKNOWN；这种情况按 request_id 恢复，
             # 故障处理本身绝不解析执行记录 JSON。
             readback = db.execute("""
                 SELECT 1 FROM executions e JOIN pricing_tasks t USING(client_id, request_id)
-                WHERE e.client_id=? AND e.request_id=? AND e.status IN ('UNKNOWN','SUBMITTED')
+                WHERE e.client_id=%s AND e.request_id=%s AND e.status IN ('UNKNOWN','SUBMITTED')
                     AND t.verification_deadline IS NULL AND t.delivery_status='NOT_READY'
             """, (client_id, request_id)).fetchone()
             due = now + delays[count] if (transient or readback) and count < len(delays) else None
             status = "RETRY" if due is not None else "ISOLATED"
-            db.execute("UPDATE pricing_tasks SET next_attempt_at=? WHERE client_id=? AND request_id=?",
-                       (due, client_id, request_id))
+            db.execute("UPDATE pricing_tasks SET next_attempt_at=%s, version=version+1, claim_token=NULL "
+                       "WHERE client_id=%s AND request_id=%s", (due, client_id, request_id))
             self.event(db, client_id, request_id, now, "FAULT", status, error)
             return status
 
     @staticmethod
-    def find(db: sqlite3.Connection, client_id: str, request_id: str) -> sqlite3.Row | None:
-        """按 (client_id, request_id) 查询任务原始行。"""
+    def find(db: Tx, client_id: str, request_id: str, *, lock: bool = False):
+        """按 (client_id, request_id) 查询任务原始行；lock=True 时加行锁，用于读后写。"""
         return db.execute(
-            "SELECT * FROM pricing_tasks WHERE client_id = ? AND request_id = ?",
+            "SELECT * FROM pricing_tasks WHERE client_id = %s AND request_id = %s" + (" FOR UPDATE" if lock else ""),
             (client_id, request_id),
         ).fetchone()
 
     def get(self, client_id: str, request_id: str) -> TaskState | None:
         """读取并解码单条任务状态。"""
-        with closing(self.connect()) as db:
+        with tx(self.pool) as db:
             row = self.find(db, client_id, request_id)
             return read_state(row) if row is not None else None
 
@@ -306,41 +235,47 @@ class WorkflowStore:
         """幂等入队：同编号同参数不重复插入，参数冲突时由 check_request 拒绝。"""
         task, _, fingerprint = task.normalized()
         payload = json.dumps(asdict(task), ensure_ascii=False)
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        # 同一请求编号的跨入口写入由命名锁串行化；任务行是否已存在在锁内判断，
+        # 不用 INSERT IGNORE / ON DUPLICATE KEY（前者会吞掉截断等错误，后者在 FOUND_ROWS 下无法区分“已存在”）。
+        with tx(self.pool, request_lock=task.request_id) as db:
             check_request(db, client_id, task.request_id, fingerprint)
-            inserted = db.execute("""
-                INSERT INTO pricing_tasks (client_id, request_id, task, next_attempt_at, submission_t0)
-                VALUES (?1, ?2, ?3, ?4, (SELECT submission_t0 FROM executions WHERE client_id=?1 AND request_id=?2))
-                ON CONFLICT (client_id, request_id) DO NOTHING
-            """, (client_id, task.request_id, payload, now))
-            if inserted.rowcount:
+            existing = self.find(db, client_id, task.request_id, lock=True)
+            inserted = existing is None
+            if inserted:
+                db.execute("""
+                    INSERT INTO pricing_tasks (client_id, request_id, task, next_attempt_at, submission_t0)
+                    VALUES (%s, %s, %s, %s, (SELECT submission_t0 FROM executions WHERE client_id=%s AND request_id=%s))
+                """, (client_id, task.request_id, payload, now, client_id, task.request_id))
                 self.event(db, client_id, task.request_id, now, "ENQUEUE", "QUEUED")
             row = self.find(db, client_id, task.request_id)
             if row is None:
                 raise RuntimeError("调价任务未写入持久存储")
-            return replace(read_state(row), newly_enqueued=inserted.rowcount == 1)
+            return replace(read_state(row), newly_enqueued=inserted)
 
     @staticmethod
-    def due_row(db: sqlite3.Connection, client_id: str, now: float, kind: str,
-                paused: bool = False) -> sqlite3.Row | None:
-        """按阶段和下一次执行时间选出下一条可领取任务，并处理全局暂停。"""
+    def due_row(db: Tx, client_id: str, now: float, kind: str, paused: bool = False, *, claim: bool = False):
+        """按阶段和下一次执行时间选出下一条可领取任务，并处理全局暂停。
+
+        claim=True 时用 FOR UPDATE SKIP LOCKED 锁住选中的行，跳过其他事务正在领取的任务。
+        """
         if kind not in {"ANY", "BUSINESS", "PRECHECK", "VERIFY", "DELIVERY", "NEW", "POST", "EXPIRED"}:
             raise ValueError("Invalid work stage")
         return db.execute("""
-            SELECT * FROM pricing_tasks WHERE client_id=? AND next_attempt_at<=?
+            SELECT *, CASE WHEN stage='VERIFY' AND verification_deadline<=%s+1 THEN verification_deadline END
+                          AS urgent_deadline
+            FROM pricing_tasks WHERE client_id=%s AND next_attempt_at<=%s
               AND claim_token IS NULL AND paused_at IS NULL
-              AND (?3='ANY' OR (?3='BUSINESS' AND stage<>'DELIVERY') OR stage=?3
-                   OR (?3='NEW' AND stage='PRECHECK' AND post_epoch IS NULL)
-                   OR (?3='POST' AND stage='PRECHECK' AND post_epoch IS NOT NULL)
-                   OR (?3='EXPIRED' AND stage='VERIFY' AND verification_deadline<=?2))
-              AND (NOT ? OR stage<>'PRECHECK' OR EXISTS (
+              AND (%s='ANY' OR (%s='BUSINESS' AND stage<>'DELIVERY') OR stage=%s
+                   OR (%s='NEW' AND stage='PRECHECK' AND post_epoch IS NULL)
+                   OR (%s='POST' AND stage='PRECHECK' AND post_epoch IS NOT NULL)
+                   OR (%s='EXPIRED' AND stage='VERIFY' AND verification_deadline<=%s))
+              AND (NOT %s OR stage<>'PRECHECK' OR EXISTS (
                   SELECT 1 FROM executions e WHERE e.client_id=pricing_tasks.client_id
                     AND e.request_id=pricing_tasks.request_id AND e.status<>'PRECHECK'
               ))
-            ORDER BY CASE WHEN stage='VERIFY' AND verification_deadline<=?2+1 THEN verification_deadline END
-                     ASC NULLS LAST, next_attempt_at, request_id LIMIT 1
-        """, (client_id, now, kind, paused)).fetchone()
+            ORDER BY urgent_deadline IS NULL, urgent_deadline ASC, next_attempt_at, request_id LIMIT 1
+        """ + (" FOR UPDATE SKIP LOCKED" if claim else ""),
+            (now, client_id, now, kind, kind, kind, kind, kind, kind, now, paused)).fetchone()
 
     def reconcile_pauses(self, client_id: str, now: float) -> int:
         """每个未领取步骤只计算一次暂停影响；已领取的步骤保留租约直到回写。"""
@@ -348,8 +283,7 @@ class WorkflowStore:
         if not intervals:
             return 0
         changed = 0
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        with tx(self.pool) as db:
             rows = db.execute("""
                 SELECT t.*, e.status AS execution, e.result AS receipt, e.submission_t0 AS receipt_at,
                     (SELECT min(event_at) FROM workflow_events w WHERE w.client_id=t.client_id
@@ -357,8 +291,9 @@ class WorkflowStore:
                     (SELECT min(event_at) FROM workflow_events w WHERE w.client_id=t.client_id
                       AND w.request_id=t.request_id AND w.kind='OUTCOME') AS finished
                 FROM pricing_tasks t LEFT JOIN executions e USING(client_id, request_id)
-                WHERE t.client_id=? AND t.claim_token IS NULL AND t.next_attempt_at IS NOT NULL
-                  AND (t.fault_version<? OR t.fault_active=1)
+                WHERE t.client_id=%s AND t.claim_token IS NULL AND t.next_attempt_at IS NOT NULL
+                  AND (t.fault_version<%s OR t.fault_active=1)
+                FOR UPDATE OF t
             """, (client_id, version)).fetchall()
             for row in rows:
                 try:
@@ -402,10 +337,10 @@ class WorkflowStore:
                 due = now
         # POST 和 RESULT 必须保持可领取，才能让故障控制器执行唯一的真实探针。
         frozen = active if verifying or (state.outcome is None and state.post_epoch is None) else None
-        db.execute("""UPDATE pricing_tasks SET total_paused=?, paused_seconds=?, paused_at=?, pause_cursor=?,
-                   fault_version=?, fault_active=?, remaining_seconds=?, resume_due=?, next_attempt_at=?,
-                   verification_deadline=coalesce(?,verification_deadline), submission_t0=coalesce(submission_t0,?)
-                   WHERE client_id=? AND request_id=?""",
+        db.execute("""UPDATE pricing_tasks SET total_paused=%s, paused_seconds=%s, paused_at=%s, pause_cursor=%s,
+                   fault_version=%s, fault_active=%s, remaining_seconds=%s, resume_due=%s, next_attempt_at=%s,
+                   verification_deadline=coalesce(%s,verification_deadline), submission_t0=coalesce(submission_t0,%s)
+                   WHERE client_id=%s AND request_id=%s""",
                    (total, paused, frozen, now, version, active is not None, remaining, immediate, due, deadline,
                     t0, state.client_id, state.task.request_id))
         if total >= policy.fault_max_pause and not state.outcome:
@@ -433,8 +368,8 @@ class WorkflowStore:
                        amazon_submission_id=data.get("amazon_submission_id"), status=status,
                        code=result["code"], message=message)
         outcome.update(state.observation or {})
-        db.execute("""UPDATE pricing_tasks SET outcome=?, delivery_status=?, next_attempt_at=?, paused_at=NULL,
-                      fault_active=0, resume_due=0, post_epoch=NULL WHERE client_id=? AND request_id=?""",
+        db.execute("""UPDATE pricing_tasks SET outcome=%s, delivery_status=%s, next_attempt_at=%s, paused_at=NULL,
+                      fault_active=0, resume_due=0, post_epoch=NULL WHERE client_id=%s AND request_id=%s""",
                    (json.dumps(outcome, ensure_ascii=False), "PENDING" if self.callback_enabled else "DISABLED",
                     now if self.callback_enabled else None, *owner))
         self.event(db, *owner, now, "PAUSE_LIMIT", status, result["code"])
@@ -442,9 +377,13 @@ class WorkflowStore:
 
     def probe_target(self, access):
         """只选择真实且已授权的 Listing 作为只读恢复探针目标。"""
-        with closing(self.connect()) as db:
-            for row in db.execute("SELECT task FROM pricing_tasks WHERE client_id=? ORDER BY rowid DESC",
-                                  (access.client_id,)):
+        with tx(self.pool) as db:
+            # MySQL 没有 rowid：按入队事件的先后倒序，等价于“最近入队的任务优先”。
+            for row in db.execute("""
+                    SELECT t.task FROM pricing_tasks t WHERE t.client_id=%s ORDER BY (
+                        SELECT MAX(w.id) FROM workflow_events w WHERE w.client_id=t.client_id
+                          AND w.request_id=t.request_id AND w.kind='ENQUEUE') DESC, t.request_id DESC
+                    """, (access.client_id,)):
                 try:
                     task, target, _ = PricingTask(**json.loads(row[0])).normalized()
                 except (ValueError, KeyError, TypeError, RecursionError):
@@ -456,7 +395,7 @@ class WorkflowStore:
 
     def due_heads(self, client_id, now, kinds):
         """只查看各阶段队列头部，不额外领取任何租约。"""
-        with closing(self.connect()) as db:
+        with tx(self.pool) as db:
             paused, _ = ControlStore.read(db)
             heads = {}
             for kind in kinds:
@@ -467,21 +406,36 @@ class WorkflowStore:
 
     def claim_due(self, client_id: str, now: float, kind: str) -> WorkLease | None:
         """原子领取一条到期任务，通过 version + 唯一 token 防止并发重复领取。"""
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        token = uuid4().hex
+        try:
+            return self._claim_due(client_id, now, kind, token)
+        except CommitUncertain:
+            # 令牌可能已经写入，但没有线程拿到它；登记后由维护步骤释放，否则该任务再也不会被领取。
+            self._lost_claims.append((client_id, token))
+            raise
+
+    def release_lost_claims(self) -> None:
+        """释放提交结果不确定的领取。这些令牌从未交给工作线程，释放后按数据库中的阶段重新领取。"""
+        while self._lost_claims:
+            with tx(self.pool) as db:
+                db.execute("UPDATE pricing_tasks SET claim_token=NULL, version=version+1 "
+                           "WHERE client_id=%s AND claim_token=%s", self._lost_claims[0])
+            self._lost_claims.pop(0)
+
+    def _claim_due(self, client_id: str, now: float, kind: str, token: str) -> WorkLease | None:
+        with tx(self.pool) as db:
             # 服务崩溃可能留下已受理但尚未安排首次回查的执行记录。
             paused, epoch = ControlStore.read(db)
-            row = self.due_row(db, client_id, now, kind, paused)
+            row = self.due_row(db, client_id, now, kind, paused, claim=True)
             if row is None:
                 return None
             try:
                 state = read_state(row)
             except (TypeError, ValueError, KeyError, AttributeError, RecursionError) as exc:
                 raise InvalidTask(row) from exc
-            token = uuid4().hex
             updated = db.execute("""
-                UPDATE pricing_tasks SET claim_token=?, version=version+1
-                WHERE client_id=? AND request_id=? AND stage=? AND version=? AND claim_token IS NULL
+                UPDATE pricing_tasks SET claim_token=%s, version=version+1
+                WHERE client_id=%s AND request_id=%s AND stage=%s AND version=%s AND claim_token IS NULL
             """, (token, client_id, state.task.request_id, state.stage, state.version))
             if updated.rowcount != 1:
                 return None
@@ -491,12 +445,11 @@ class WorkflowStore:
     def begin_verify(self, lease: WorkLease, now: float) -> bool:
         """原子校验租约、暂停状态和截止时间后，把回查次数加一并清除恢复标记。"""
         state = lease.state
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        with tx(self.pool) as db:
             return db.execute("""
                 UPDATE pricing_tasks SET verification_attempts=verification_attempts+1, resume_due=0
-                WHERE client_id=? AND request_id=? AND stage='VERIFY' AND version=? AND claim_token=?
-                  AND verification_attempts=? AND paused_at IS NULL AND verification_deadline>?
+                WHERE client_id=%s AND request_id=%s AND stage='VERIFY' AND version=%s AND claim_token=%s
+                  AND verification_attempts=%s AND paused_at IS NULL AND verification_deadline>%s
                   AND EXISTS (SELECT 1 FROM executions e WHERE e.client_id=pricing_tasks.client_id
                               AND e.request_id=pricing_tasks.request_id AND e.status IN ('SUBMITTED','UNKNOWN'))
             """, (state.client_id, state.task.request_id, lease.version, lease.token,
@@ -505,9 +458,8 @@ class WorkflowStore:
     def save_observation(self, executions: ExecutionStore, lease: WorkLease, expected: str, result: ToolResult) -> bool:
         """在租约仍有效且未超时的情况下，把一次回查观测写入执行记录。"""
         state = lease.state
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = self.find(db, state.client_id, state.task.request_id)
+        with tx(self.pool) as db:
+            row = self.find(db, state.client_id, state.task.request_id, lock=True)
             if (not row or row["version"] != lease.version or row["claim_token"] != lease.token
                     or row["paused_at"] is not None or self._clock() >= row["verification_deadline"]):
                 return False
@@ -519,9 +471,9 @@ class WorkflowStore:
         """在事务内保存取消结论并递增任务版本，使旧租约立即失效。"""
         owner = state.client_id, state.task.request_id
         changed = db.execute("""
-            UPDATE pricing_tasks SET outcome=?, delivery_status=?, next_attempt_at=?,
+            UPDATE pricing_tasks SET outcome=%s, delivery_status=%s, next_attempt_at=%s,
                 version=version+1, claim_token=NULL, paused_at=NULL
-            WHERE client_id=? AND request_id=? AND version=? AND stage='PRECHECK'
+            WHERE client_id=%s AND request_id=%s AND version=%s AND stage='PRECHECK'
                 AND submission_t0 IS NULL AND outcome='null'
         """, (json.dumps(outcome, ensure_ascii=False), "PENDING" if enabled else "DISABLED",
               now if enabled else None, *owner, state.version))
@@ -541,9 +493,8 @@ class WorkflowStore:
         event: tuple[float, str, str, str | None] | None = None,
     ) -> bool:
         """带版本与 token 条件地保存任务状态；若 P1 重试耗尽则同事务关闭执行记录。"""
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = self.find(db, state.client_id, state.task.request_id)
+        with tx(self.pool) as db:
+            row = self.find(db, state.client_id, state.task.request_id, lock=True)
             if (row is None or row["version"] != state.version or row["claim_token"] != state.token
                     or row["stage"] != state.stage or read_state(row).task != state.task):
                 return False
@@ -554,14 +505,14 @@ class WorkflowStore:
                 ):
                     return False
             cursor = db.execute("""
-                UPDATE pricing_tasks SET next_attempt_at = ?, submission_attempts = ?, verification_attempts = ?,
-                    fault_version=CASE WHEN (verification_deadline IS NULL AND ? IS NOT NULL)
-                                       OR (delivery_status='NOT_READY' AND ?<>'NOT_READY')
+                UPDATE pricing_tasks SET next_attempt_at = %s, submission_attempts = %s, verification_attempts = %s,
+                    fault_version=CASE WHEN (verification_deadline IS NULL AND %s IS NOT NULL)
+                                       OR (delivery_status='NOT_READY' AND %s<>'NOT_READY')
                                        THEN 0 ELSE fault_version END,
-                    verification_deadline = ?, precheck_observed_at = ?, observation = ?, outcome = ?,
-                    delivery_status = ?, delivery_attempts = ?, delivery_http_status = ?,
+                    verification_deadline = %s, precheck_observed_at = %s, observation = %s, outcome = %s,
+                    delivery_status = %s, delivery_attempts = %s, delivery_http_status = %s,
                     version=version+1, claim_token=NULL
-                WHERE client_id = ? AND request_id = ? AND version=? AND claim_token IS ? AND stage=?
+                WHERE client_id = %s AND request_id = %s AND version=%s AND claim_token <=> %s AND stage=%s
             """, (
                 state.next_attempt_at, state.submission_attempts, state.verification_attempts,
                 state.verification_deadline, state.delivery_status,
@@ -574,7 +525,7 @@ class WorkflowStore:
                 raise RuntimeError("Missing pricing task during save")
             last = db.execute("""
                 SELECT status FROM workflow_events
-                WHERE client_id=? AND request_id=? AND kind='FAULT' ORDER BY id DESC LIMIT 1
+                WHERE client_id=%s AND request_id=%s AND kind='FAULT' ORDER BY id DESC LIMIT 1
             """, (state.client_id, state.task.request_id)).fetchone()
             if last and last["status"] == "RETRY":
                 self.event(db, state.client_id, state.task.request_id, self._clock(), "FAULT", "RESUMED")

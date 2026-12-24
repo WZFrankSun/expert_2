@@ -1,4 +1,4 @@
-"""T16 load benchmark on the real workflow, real clock, temporary SQLite and simulated services.
+"""T16 load benchmark on the real workflow, real clock, a temporary MySQL test database and simulated services.
 
 The 500-task benchmark takes several minutes. Gradients (1000 tasks x concurrency 1/5/10/20) run only
 with LOAD_GRADIENTS=1. Set LOAD_REPORT_DIR to keep sanitized per-task JSON reports.

@@ -51,7 +51,8 @@ class KafkaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.options["auto_offset_reset"], "none")
         self.assertEqual(self.options["max_poll_records"], 1)
         for override in (dict(KAFKA_DLQ_TOPIC="prices"), dict(KAFKA_LOCAL_TEST="false"),
-                         dict(KAFKA_SECURITY_PROTOCOL="SASL_SSL")):
+                         dict(KAFKA_SECURITY_PROTOCOL="SASL_SSL"),
+                         dict(KAFKA_TOPIC="t" * 100)):  # 异常事件编号会超过数据库列宽
             with self.assertRaises(ValueError):
                 load_kafka(self.env | override)
         with patch("mq.kafka.AIOKafkaProducer") as factory:

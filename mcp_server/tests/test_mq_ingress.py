@@ -1,9 +1,8 @@
 import asyncio
 import json
-import sqlite3
+import pymysql
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from dataclasses import asdict, replace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -19,9 +18,9 @@ class IngressTests(WorkflowCase, unittest.IsolatedAsyncioTestCase):
         super().setUp()
         self.send = AsyncMock()
         self.save = Mock(return_value="STORED")
-        self.pool = self.enterContext(ThreadPoolExecutor(max_workers=3))
+        self.executor = self.enterContext(ThreadPoolExecutor(max_workers=3))
         self.ingress = Ingress(self.workflow, Dlq(self.send, max_bytes=4096),
-                               EventStore(self.save, event_factory=dict), executor=self.pool)
+                               EventStore(self.save, event_factory=dict), executor=self.executor)
 
     def record(self, **changes):
         return Record(Source("dev", "v1", "prices"), 0, 5, b"H4-A1|FR|DEMO-SKU",
@@ -62,8 +61,7 @@ class IngressTests(WorkflowCase, unittest.IsolatedAsyncioTestCase):
 
     async def test_corruption_is_not_a_protocol_error(self):
         self.workflow.enqueue(self.task)
-        with closing(self.workflow.store.connect()) as db, db:
-            db.execute("UPDATE pricing_tasks SET task='{'")
+        self.direct("UPDATE pricing_tasks SET task='{'")
         with self.assertRaises(RuntimeError):
             await self.ingress.handle(self.record())
         replay = self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
@@ -73,14 +71,13 @@ class IngressTests(WorkflowCase, unittest.IsolatedAsyncioTestCase):
     async def test_contradictory_execution_and_task_are_not_isolated(self):
         self.workflow.enqueue(self.task)
         self.run_step()
-        with closing(self.workflow.store.connect()) as db, db:
-            db.execute("UPDATE executions SET fingerprint=?", ("0" * 64,))
+        self.direct("UPDATE executions SET fingerprint=%s", ("0" * 64,))
         with self.assertRaises(RuntimeError):
             await self.ingress.handle(self.record())
         self.send.assert_not_awaited()
 
     async def test_unexpected_error_and_lock_are_not_isolated(self):
-        for error in (sqlite3.OperationalError("locked"), ValueError("internal")):
+        for error in (pymysql.err.OperationalError("locked"), ValueError("internal")):
             with patch.object(self.workflow, "enqueue", side_effect=error) as enqueue:
                 with self.assertRaises(type(error)):
                     await self.ingress.handle(self.record())

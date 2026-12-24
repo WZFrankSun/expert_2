@@ -1,4 +1,4 @@
-import sqlite3
+import pymysql
 from contextlib import closing
 from dataclasses import replace
 from unittest.mock import patch
@@ -8,12 +8,13 @@ from mcp_server.settings import _policy
 from pricing.dispatch import Dispatcher
 from pricing.fault_store import FaultStore
 from pricing.faults import FaultController
+from pricing.db.tx import tx
 from test_workflow import WorkflowCase, response
 
 
 class Domains(WorkflowCase):
     def controller(self, **kw):
-        return FaultController(FaultStore(self.path, "offline"), replace(self.policy, **kw))
+        return FaultController(FaultStore(self.local_dir / "faults", "offline"), replace(self.policy, **kw))
 
     def test_independent_circuits(self):
         c = self.controller()
@@ -93,13 +94,23 @@ class Domains(WorkflowCase):
         c.observe("DB", "DB_ERROR", self.now)
         self.step(29)
         self.upstream.get_item.assert_not_called()
-        with patch.object(self.workflow.store, "connect", side_effect=sqlite3.OperationalError()):
+        with patch.object(self.workflow.store.pool, "acquire", side_effect=pymysql.err.OperationalError()):
             self.step(1)
         self.step(30)
         self.assertFalse(c.allow("DB", self.now))
         self.step(30)
         self.assertTrue(c.allow("DB", self.now))
         self.upstream.get_item.assert_called_once()
+
+    def test_journal_survives_a_database_outage_and_restart(self):
+        """数据库不可用时故障事实仍写入本地日志；重启后状态不丢，数据库恢复后补写。"""
+        self.pool.close()
+        self.controller().observe("DB", "DB_ERROR", 5)
+        restarted = self.controller()
+        self.assertFalse(restarted.allow("DB", 6))
+        self.pool = self.new_pool()
+        self.assertTrue(restarted.store.probe_database(self.pool))
+        self.assertEqual(self.direct("SELECT COUNT(*) FROM fault_facts"), ((1,),))
 
     def test_config(self):
         for key in ("FAULT_5XX_THRESHOLD", "FAULT_TIMEOUT_THRESHOLD", "FAULT_PROBE_INTERVAL_SECONDS",
@@ -172,6 +183,6 @@ class Domains(WorkflowCase):
         self.step(30)
         self.step(30)
         self.step()
-        with closing(sqlite3.connect(self.path)) as db:
+        with tx(self.pool) as db:
             seqs = db.execute("SELECT seq FROM fault_facts ORDER BY seq").fetchall()
         self.assertEqual(seqs, [(i+1,) for i in range(len(c.store.events))])

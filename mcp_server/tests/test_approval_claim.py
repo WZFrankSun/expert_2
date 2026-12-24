@@ -1,12 +1,11 @@
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from dataclasses import replace
 from threading import Barrier
 from unittest.mock import patch
 
 from pricing.contract import PricingTask
 from pricing.workflow import PricingWorkflow
+from pricing.db.tx import tx
 from test_update import PricingCase, quote
 
 
@@ -25,14 +24,13 @@ class ApprovalTests(PricingCase):
 
         with ThreadPoolExecutor(2) as pool:
             self.assertEqual(sorted(pool.map(claim, ("one", "two"))), ["busy", "claimed"])
-        with closing(self.store._connect()) as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM approval_executions WHERE pending=1").fetchone()[0], 1)
+        self.assertEqual(self.direct("SELECT COUNT(*) FROM approval_executions WHERE pending=1")[0][0], 1)
 
     def test_atomic_rollback(self):
         with patch.object(self.store, "_audit", side_effect=RuntimeError):
             with self.assertRaises(RuntimeError):
                 self.update()
-        with closing(self.store._connect()) as db:
+        with tx(self.pool) as db:
             for table in ("executions", "approval_executions", "execution_events"):
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
         self.http.get_item.assert_not_called()
@@ -74,7 +72,7 @@ class ApprovalTests(PricingCase):
 
     def test_missing_history_isolates_without_rejection(self):
         self.update(new_price="49.99")
-        with closing(self.store._connect()) as db, db:
+        with tx(self.pool) as db:
             db.execute("DELETE FROM approval_executions")
         self.assertEqual(self.update(request_id="new")["code"], "APPROVAL_REVIEW")
         workflow = PricingWorkflow(self.service, self.access)
@@ -111,6 +109,6 @@ class ApprovalTests(PricingCase):
 
     def test_conflicting_state_requires_review(self):
         self.update(new_price="49.99")
-        with closing(self.store._connect()) as db, db:
+        with tx(self.pool) as db:
             db.execute("UPDATE approval_executions SET consumption='LOCKED' WHERE pending=0")
         self.assertEqual(self.update(request_id="new")["code"], "APPROVAL_REVIEW")

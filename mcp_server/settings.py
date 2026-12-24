@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from mq.settings import KafkaSettings, load_kafka
+from pricing.db.pool import ConnectParams
 from pricing.service import ClientAccess
 from pricing.workflow import WorkflowPolicy
 
@@ -19,7 +20,7 @@ class Settings:
     access: ClientAccess
     sp_base_url: str
     sp_api_key: str = field(repr=False)
-    db_path: Path
+    mysql: ConnectParams
     mcp_enabled: bool = True
     workflow_policy: WorkflowPolicy | None = None
     callback_url: str | None = None
@@ -38,6 +39,8 @@ class Settings:
     exception_callback_token: str | None = field(default=None, repr=False)
     exception_success_code: int | None = None
     exception_retry_codes: frozenset[int] = frozenset()
+    mysql_pool_size: int = 12
+    local_dir: Path = Path(".mcp_data")
 
 
 def _exception_callback(environ: Mapping[str, str], workflow: bool):
@@ -84,6 +87,21 @@ def _registration(environ, kafka):
         return tuple((int(k), v) for k, v in offsets.items())
     except (OSError, KeyError, TypeError, ValueError):
         raise ValueError("Invalid Kafka source registration") from None
+
+
+def load_mysql(environ: Mapping[str, str]) -> tuple[ConnectParams, int]:
+    """业务库连接配置只来自环境变量；密码不设默认值，也不会出现在 repr 中。"""
+    try:
+        port = int(environ.get("PRICING_MYSQL_PORT", "3306").strip() or "3306")
+        size = int(environ.get("PRICING_MYSQL_POOL_SIZE", "12").strip() or "12")
+    except ValueError:
+        raise ValueError("PRICING_MYSQL_PORT and PRICING_MYSQL_POOL_SIZE must be integers") from None
+    if not 0 < port < 65536 or not 1 <= size <= 200:
+        raise ValueError("Invalid PRICING_MYSQL_PORT or PRICING_MYSQL_POOL_SIZE")
+    return ConnectParams(
+        _required(environ, "PRICING_MYSQL_HOST"), port, _required(environ, "PRICING_MYSQL_USER"),
+        _required(environ, "PRICING_MYSQL_PASSWORD"), _required(environ, "PRICING_MYSQL_DATABASE"),
+    ), size
 
 
 def _required(environ: Mapping[str, str], name: str) -> str:
@@ -222,12 +240,11 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
                      or access.client_id)
     if kafka and notice_source != kafka.source.source_id:
         raise ValueError("NOTICE_SOURCE_ID must match KAFKA_SOURCE_ID so one sender serves P1 and P3")
-    db_path = environ.get("MCP_DB_PATH", ".mcp_data/pricing.sqlite3").strip()
-    if not db_path:
-        raise ValueError("MCP_DB_PATH must name a database file")
+    mysql, pool_size = load_mysql(environ)
+    local_dir = Path(environ.get("PRICING_LOCAL_DIR", ".mcp_data").strip() or ".mcp_data")
     return Settings(
         host, port, hosts, origins, token, access, sp_url,
-        _required(environ, "SP_API_KEY"), Path(db_path),
+        _required(environ, "SP_API_KEY"), mysql,
         kafka=kafka, monitoring_token=monitor, spool_dir=spool, volume_id=volume,
         registered_offsets=offsets, mcp_enabled=mcp, workflow_policy=_policy(environ) if workflow else None,
         callback_url=callback_url, callback_token=callback_token or None,
@@ -235,5 +252,5 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
         callback_success_code=success_code, callback_retry_codes=retry_codes,
         notice_source_id=notice_source, exception_callback_url=exception_url,
         exception_callback_token=exception_token, exception_success_code=exception_success,
-        exception_retry_codes=exception_retry,
+        exception_retry_codes=exception_retry, mysql_pool_size=pool_size, local_dir=local_dir,
     )

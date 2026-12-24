@@ -1,10 +1,8 @@
 """Server-supplied Retry-After values are clamped, and MCP never waits unbounded for quota (#22)."""
 import io
-import tempfile
 import unittest
 from dataclasses import asdict
 from decimal import Decimal
-from pathlib import Path
 from time import monotonic, time
 from unittest.mock import Mock, patch
 
@@ -18,7 +16,7 @@ from pricing import service as service_module
 from pricing.contract import PricingTask, resolve_target
 from pricing.rate_limit import RateLimits
 from pricing.service import ClientAccess, PricingService
-from pricing.store import ExecutionStore
+from dbcase import MySQLTestCase
 from test_update import quote
 
 
@@ -66,13 +64,13 @@ class RetryAfterCapTests(unittest.TestCase):
         self.assertEqual(attempt.retry_at, 400.0)
 
 
-class ManualQuotaTimeoutTests(unittest.TestCase):
+class ManualQuotaTimeoutTests(MySQLTestCase):
     def setUp(self):
-        temp = self.enterContext(tempfile.TemporaryDirectory())
+        super().setUp()
         self.http = Mock()
         self.http.get_item.return_value = quote()
         self.http.modify_price.return_value = {"status": "ACCEPTED", "submissionId": "s1"}
-        self.service = PricingService(self.http, ExecutionStore(Path(temp) / "state.sqlite3"))
+        self.service = PricingService(self.http, self.execution_store())
         self.service.limits = RateLimits()
         self.access = ClientAccess("client", True, True, frozenset({"H4-A1"}), frozenset({"FR"}))
         self.enterContext(patch.object(service_module, "MANUAL_QUOTA_WAIT", 0.2))
