@@ -63,6 +63,7 @@ class MySQLTestCase(unittest.TestCase):
             "PRICING_MYSQL_HOST": self._cfg.host, "PRICING_MYSQL_PORT": str(self._cfg.port),
             "PRICING_MYSQL_USER": self._cfg.user, "PRICING_MYSQL_PASSWORD": self._cfg.password,
             "PRICING_MYSQL_DATABASE": self._db.name, "PRICING_LOCAL_DIR": str(self.local_dir),
+            "LOG_DIR": str(self.local_dir / "logs"),
         }
         env.update(extra)
         return env

@@ -131,6 +131,8 @@ MCP 服务位于 `mcp_server/`。它通过现有刊登 HTTP 接口查价、提�
 | `PRICING_MYSQL_HOST`、`PRICING_MYSQL_PORT`、`PRICING_MYSQL_USER`、`PRICING_MYSQL_PASSWORD`、`PRICING_MYSQL_DATABASE` | MySQL 8.0.26 连接。端口默认 3306，其余必填。每个库启动一个服务实例 |
 | `PRICING_MYSQL_POOL_SIZE` | 连接池大小，默认 12。实例锁另占一条连接 |
 | `PRICING_LOCAL_DIR` | 本机工作目录，默认 `.mcp_data`。存放回查互斥文件，未配置 `WORKFLOW_STATE_DIR` 时也存放试用故障日志 |
+| `LOG_LEVEL` | 本项目模块的日志级别，默认 `INFO`，可选 `DEBUG`、`WARNING`、`ERROR`、`CRITICAL`，填错时拒绝启动 |
+| `LOG_DIR` | 运行日志目录，默认 `PRICING_LOCAL_DIR` 下的 `logs`。容器部署时须挂到持久目录 |
 
 全部配置项及默认值见 [.env.example](.env.example)。复制为 `.env` 后填写，`.env` 已被 Git 忽略。进程环境变量优先于 `.env`。
 
@@ -173,6 +175,34 @@ uv run --no-sync python -m mcp_server
 | 75 | 运行中失去单活实例锁，已停止提交新的改价并退出 | 由服务管理器自动重启，启动恢复会接着处理未完成的任务 |
 
 部署时让服务管理器在非 0 退出时重启，例如 Docker 的 `restart: on-failure`。
+
+### 运行日志
+
+日志只用于排查问题，不作为审计凭证，正式改价记录以 MySQL 为准。终端和 `LOG_DIR` 下的 `service.log` 内容相同，每条一行。文件满 20 MB 自动轮转为 `service-<日期>-<时间>.log`，保留最近 10 个。
+
+```text
+2026-12-24 11:03:45+08:00 INFO    mcp.call tool=update_amazon_listing_price request_id=REQ-001 client=platform shop=H4-A1 sku=DEMO-SKU-001 site=GB approval_id=APR-001 operator_id=OP-001 dry_run=false old=49.99 new=42.99 code=PRICE_UPDATE_SUBMITTED status=SUBMITTED submission_id=<编号> cost_ms=3360
+2026-12-24 11:05:12+08:00 WARNING pricing.outcome request_id=REQ-002 shop=H4-A1 sku=DEMO-SKU-002 site=GB target=42.99 status=REJECTED code=PRICE_CHANGED_SINCE_APPROVAL reason=现价已变化，请重新确认
+2026-12-24 11:05:13+08:00 INFO    pricing.delivery request_id=REQ-002 status=DELIVERED attempts=1
+```
+
+| 模块 | 何时记录 |
+|---|---|
+| `mcp.call` | 每次 MCP 工具调用一行，含试运行、参数错误、权限不足、编号冲突、商品占用和未处理异常。没有请求编号时写 `request_id=-` |
+| `pricing.outcome` | 异步任务的调价最终结果，存库成功后记录 |
+| `pricing.delivery` | 异步任务的回传最终结果，存库成功后记录。人工补发会再记一行 |
+| `uvicorn.*` 及其他模块 | 服务启停、HTTP 访问和异常 |
+
+按请求编号查找，包含历史文件：
+
+```powershell
+Select-String -Path .mcp_data\logs\service*.log -Encoding utf8 -Pattern "REQ-001"
+```
+
+- 日志是北京时间。MySQL 的 `executions`、`execution_events` 是 UTC 时间，加 8 小时换算。`workflow_events` 是 Unix 秒，可用 `DATE_ADD('1970-01-01 08:00:00', INTERVAL event_at SECOND)` 换算。
+- 异步任务的中间步骤不写日志，用 `python -m mcp_server.admin history <请求号>` 查看。管理命令是独立进程，不写该日志文件，用它取消的任务只记录在 MySQL 中。
+- 日志目录不可用或磁盘写满时，业务照常运行，日志仅输出到终端并告警。磁盘恢复后自动继续写入。启动时目录就不可用的，修复后需重启服务。
+- 每个服务实例使用独立的 `LOG_DIR`。日志不含密码、Token 和刊登接口的完整响应。
 
 客户端使用 Streamable HTTP 连接 `/mcp`，携带 `Authorization: Bearer <测试凭证>`。
 查询需要店铺别名、Seller SKU 和站点。正式改价另须请求编号、确认记录、确认人、目标价字符串，
@@ -226,7 +256,7 @@ $env:PRICING_MYSQL_PASSWORD = [Net.NetworkCredential]::new("", (Read-Host "prici
 切换到测试库时注意以下几点：
 
 - 测试库与业务库使用相同的 `SP_BASE_URL`、写开关和店铺白名单。`MCP_WRITE_ENABLED=true` 时，测试库中的正式请求同样会真实改价。联调只使用测试 SKU，并先确认目标价和授权。
-- `PRICING_LOCAL_DIR`、`WORKFLOW_STATE_DIR`、`NOTICE_SPOOL_DIR` 不随数据库切换，要一并指向测试专用目录。两个库共用故障日志会让暂停状态串库。
+- `PRICING_LOCAL_DIR`、`WORKFLOW_STATE_DIR`、`NOTICE_SPOOL_DIR`、`LOG_DIR` 不随数据库切换，要一并指向测试专用目录。两个库共用故障日志会让暂停状态串库。
 - 初次联调保持 `WORKFLOW_ENABLED=false` 和 `KAFKA_ENABLED=false`。开启工作流后，服务启动会自动处理该库中待执行的任务，可能真实改价。
 - 设置过这些变量的终端不要用来跑自动化测试，测试程序发现业务连接指向测试服务时会拒绝执行。
 - 切回业务库时，在新终端启动即可。
