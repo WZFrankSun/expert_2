@@ -9,6 +9,7 @@ from .control_store import ControlStore
 from .db.errors import TRANSIENT_NAMES, CommitUncertain
 from .db.pool import Pool
 from .db.tx import Tx, tx
+from .log_fields import log_outcome
 from .verification import effective_deadline, pause_delta
 from .store import ExecutionStore, check_request
 
@@ -283,6 +284,7 @@ class WorkflowStore:
         if not intervals:
             return 0
         changed = 0
+        limited: list[dict[str, object]] = []
         with tx(self.pool) as db:
             rows = db.execute("""
                 SELECT t.*, e.status AS execution, e.result AS receipt, e.submission_t0 AS receipt_at,
@@ -300,11 +302,13 @@ class WorkflowStore:
                     state = read_state(row)
                 except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                     continue  # 无法解码的载荷交给通用的无效任务隔离逻辑处理。
-                changed += self._account(db, row, state, now, version, intervals)
+                changed += self._account(db, row, state, now, version, intervals, limited)
+        for outcome in limited:  # 事务提交后才记录最终结果
+            log_outcome(outcome)
         return changed
 
-    def _account(self, db, row, state, now, version, intervals):
-        """按故障暂停区间累计任务被暂停的时长，并顺延回查截止时间。"""
+    def _account(self, db, row, state, now, version, intervals, limited):
+        """按故障暂停区间累计任务被暂停的时长，并顺延回查截止时间；因暂停超限产生的最终结论追加到 limited。"""
         policy = self.policy
         since = row["pause_cursor"] if row["pause_cursor"] is not None else row["created"]
         if since is None:
@@ -344,15 +348,17 @@ class WorkflowStore:
                    (total, paused, frozen, now, version, active is not None, remaining, immediate, due, deadline,
                     t0, state.client_id, state.task.request_id))
         if total >= policy.fault_max_pause and not state.outcome:
-            self._pause_limit(db, row, state, now)
+            outcome = self._pause_limit(db, row, state, now)
+            if outcome is not None:
+                limited.append(outcome)
         return 1
 
     def _pause_limit(self, db, row, state, now):
-        """暂停总时长达到上限时，把未完成任务转为 UNKNOWN/FAILED 并安排回传。"""
+        """暂停总时长达到上限时，把未完成任务转为 UNKNOWN/FAILED 并安排回传，返回写入的最终结论。"""
         task, target, fingerprint = state.task.normalized()
         owner = state.client_id, task.request_id
         if row["execution"] in _FINAL_RESULTS:
-            return
+            return None
         submitted = row["execution"] in {"SUBMITTING", "SUBMITTED", "UNKNOWN"} or state.submission_t0 is not None
         status = "UNKNOWN" if submitted else "FAILED"
         message = "系统暂停超限，提交结果待核实" if submitted else "系统暂停超限，需重新确认"
@@ -361,7 +367,7 @@ class WorkflowStore:
         if not submitted and not ExecutionStore.close_precheck(
                 db, *owner, fingerprint, target, result, approval_id=task.approval_id,
                 close_ready=state.post_epoch is not None):
-            return  # 单独的 MCP 持有者仍在执行自己的预查，不能在这里关闭它。
+            return None  # 单独的 MCP 持有者仍在执行自己的预查，不能在这里关闭它。
         outcome = dict(request_id=task.request_id, shop=task.shop, seller_sku=task.seller_sku,
                        marketplace=task.marketplace, old_price=data.get("old_price"), target_price=task.new_price,
                        currency=data.get("currency"), actual_price=None, actual_currency=None, checked_at=None,
@@ -374,6 +380,7 @@ class WorkflowStore:
                     now if self.callback_enabled else None, *owner))
         self.event(db, *owner, now, "PAUSE_LIMIT", status, result["code"])
         self.event(db, *owner, now, "OUTCOME", status)
+        return outcome
 
     def probe_target(self, access):
         """只选择真实且已授权的 Listing 作为只读恢复探针目标。"""

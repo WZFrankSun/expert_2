@@ -1,11 +1,20 @@
 import json
+import logging
+from pathlib import Path
+from time import perf_counter
+from traceback import walk_tb
 
 from jsonschema import Draft202012Validator
 from mcp import types
 
+from pricing.contract import ToolResult
+from pricing.db.errors import fault_name
+from pricing.log_fields import write
 from pricing.service import ClientAccess, PricingService, tool_result
 
 
+_CALL = logging.getLogger("mcp.call")
+_ROOT = Path(__file__).resolve().parents[1]
 _QUERY = "get_amazon_listing_price"
 _UPDATE = "update_amazon_listing_price"
 _TARGET_FIELDS = {
@@ -54,22 +63,61 @@ def tool_definitions() -> list[types.Tool]:
     ]
 
 
+def _where(exc: BaseException) -> str:
+    """异常在本项目代码中的最后位置；只给文件名和行号，不带异常内容。"""
+    frames = [(Path(frame.f_code.co_filename), line) for frame, line in walk_tb(exc.__traceback__)]
+    own = [item for item in frames if _ROOT in item[0].parents and "site-packages" not in item[0].parts]
+    path, line = (own or frames)[-1]
+    return f"{path.name}:{line}"
+
+
+def _log_call(access: ClientAccess, name: str, args: dict[str, object], started: float, *,
+              result: ToolResult | None = None, error: Exception | None = None) -> None:
+    """每次工具调用只记一行，不记录请求全文和刊登接口响应。"""
+    data = result["data"] if result else {}
+    ok = result is not None and result["ok"]
+    write(
+        _CALL, logging.ERROR if error else logging.INFO if ok else logging.WARNING,
+        tool=name, request_id=args.get("request_id"), client=access.client_id,
+        shop=args.get("shop"), sku=args.get("seller_sku"), site=args.get("marketplace"),
+        approval_id=args.get("approval_id"), operator_id=args.get("operator_id"),
+        dry_run=args.get("dry_run", True) if name == _UPDATE else None,
+        old=data.get("old_price"), new=args.get("new_price"),
+        price=data.get("current_price") if name == _QUERY else None,
+        code=result["code"] if result else None, status=data.get("execution_status"),
+        submission_id=data.get("amazon_submission_id"), reason=result["message"] if result and not ok else None,
+        error=fault_name(error) if error else None, at=_where(error) if error else None,
+        cost_ms=round((perf_counter() - started) * 1000),
+    )
+
+
 def call_pricing_tool(
     service: PricingService, access: ClientAccess, name: str, arguments: dict[str, object],
 ) -> types.CallToolResult:
-    validator = _VALIDATORS.get(name)
-    if validator is None:
-        result = tool_result("INVALID_ARGUMENT", "未知工具名称")
-    elif name == _UPDATE and ("approval_id" not in arguments or "operator_id" not in arguments):
-        result = tool_result("APPROVAL_REQUIRED", "缺少运营确认记录或操作人")
-    elif not validator.is_valid(arguments):
-        result = tool_result("INVALID_ARGUMENT", "请求字段或数据类型不符合工具契约")
-    elif name == _QUERY:
-        result = service.get_price(access, **arguments)
-    else:
-        result = service.update_price(access, **({"dry_run": True} | arguments))
+    started = perf_counter()
+    try:
+        result = _run_tool(service, access, name, arguments)
+    except Exception as exc:
+        _log_call(access, name, arguments, started, error=exc)
+        raise
+    _log_call(access, name, arguments, started, result=result)
     return types.CallToolResult(
         isError=not result["ok"],
         structuredContent=result,
         content=[types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
     )
+
+
+def _run_tool(
+    service: PricingService, access: ClientAccess, name: str, arguments: dict[str, object],
+) -> ToolResult:
+    validator = _VALIDATORS.get(name)
+    if validator is None:
+        return tool_result("INVALID_ARGUMENT", "未知工具名称")
+    if name == _UPDATE and ("approval_id" not in arguments or "operator_id" not in arguments):
+        return tool_result("APPROVAL_REQUIRED", "缺少运营确认记录或操作人")
+    if not validator.is_valid(arguments):
+        return tool_result("INVALID_ARGUMENT", "请求字段或数据类型不符合工具契约")
+    if name == _QUERY:
+        return service.get_price(access, **arguments)
+    return service.update_price(access, **({"dry_run": True} | arguments))

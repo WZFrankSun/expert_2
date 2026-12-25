@@ -15,6 +15,7 @@ from .approval import ApprovalReviewRequired
 from .contract import ToolResult
 from .dispatch import Dispatcher
 from .control_store import SubmissionGuard
+from .log_fields import log_delivery, log_outcome
 from .service import ClientAccess, PricingService, is_price_rejection
 from .db.errors import DB_ERRORS, fault_name, is_outage, is_transient
 from .verification import effective_deadline, verification_due, verification_guard
@@ -504,7 +505,9 @@ class PricingWorkflow:
             next_attempt_at=self._clock() if enabled else None,
         )
         exhausted = result if status == "FAILED" and result["retryable"] else None
-        if not self.store.save(finished, exhausted=exhausted, event=(self._clock(), "OUTCOME", status, None)):
+        if self.store.save(finished, exhausted=exhausted, event=(self._clock(), "OUTCOME", status, None)):
+            log_outcome(outcome)
+        else:
             # 并发 MCP 领取已抢先改变状态；下一步读取对方回执，而不是发布过期失败结论。
             self.store.save(replace(state, next_attempt_at=self._clock() + _IDLE_INTERVAL))
 
@@ -539,10 +542,11 @@ class PricingWorkflow:
         if attempt.http_status == 429 and permit:
             until = attempt.retry_at if attempt.retry_at is not None else next_attempt
             permit.limits.defer("RESULT", max(0, until - self._clock()) if until is not None else next(iter(delays), 2))
-        self.store.save(replace(
+        attempts = state.delivery_attempts + 1
+        saved = self.store.save(replace(
             state, next_attempt_at=next_attempt, delivery_status=delivery_status,
-            delivery_attempts=state.delivery_attempts + 1, delivery_http_status=attempt.http_status,
+            delivery_attempts=attempts, delivery_http_status=attempt.http_status,
         ), event=(self._clock(), "RESEND" if manual else "DELIVERY", delivery_status, attempt.error))
         self._pending_deliveries.pop(key, None)
-        if delivery_status == "FAILED":
-            _LOG.error("result delivery failed request=%r reason=%s", state.task.request_id, attempt.error)
+        if saved and delivery_status != "PENDING":
+            log_delivery(key, delivery_status, attempts, attempt.error)

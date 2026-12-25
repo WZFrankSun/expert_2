@@ -3,6 +3,7 @@ import sys
 
 import uvicorn
 
+from .logs import configure
 from .server import build_app
 from .settings import load_settings
 
@@ -15,7 +16,8 @@ _EXIT_GRACE = 10
 
 def serve(app, host: str, port: int) -> int:
     """运行服务直到正常停止或失去实例锁，返回进程退出码。"""
-    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, workers=1, proxy_headers=False))
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, workers=1, proxy_headers=False,
+                                           log_config=None))  # 统一使用 logs.configure 的格式和文件
 
     def request_exit():
         server.config.timeout_graceful_shutdown = _EXIT_GRACE
@@ -34,6 +36,7 @@ def serve(app, host: str, port: int) -> int:
 def main() -> None:
     try:
         settings = load_settings(os.environ)
+        configure(settings.log_level, settings.log_dir)
         app = build_app(settings)
     except ValueError as exc:
         raise SystemExit(f"Invalid MCP configuration: {exc}") from None

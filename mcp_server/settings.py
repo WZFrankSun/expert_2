@@ -9,6 +9,8 @@ from pricing.db.pool import ConnectParams
 from pricing.service import ClientAccess
 from pricing.workflow import WorkflowPolicy
 
+from .logs import LEVELS
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -41,6 +43,8 @@ class Settings:
     exception_retry_codes: frozenset[int] = frozenset()
     mysql_pool_size: int = 12
     local_dir: Path = Path(".mcp_data")
+    log_level: str = "INFO"
+    log_dir: Path = Path(".mcp_data/logs")
 
 
 def _exception_callback(environ: Mapping[str, str], workflow: bool):
@@ -242,6 +246,10 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
         raise ValueError("NOTICE_SOURCE_ID must match KAFKA_SOURCE_ID so one sender serves P1 and P3")
     mysql, pool_size = load_mysql(environ)
     local_dir = Path(environ.get("PRICING_LOCAL_DIR", ".mcp_data").strip() or ".mcp_data")
+    log_level = environ.get("LOG_LEVEL", "").strip().upper() or "INFO"
+    if log_level not in LEVELS:
+        raise ValueError(f"LOG_LEVEL must be one of {', '.join(LEVELS)}")
+    log_dir = environ.get("LOG_DIR", "").strip()
     return Settings(
         host, port, hosts, origins, token, access, sp_url,
         _required(environ, "SP_API_KEY"), mysql,
@@ -253,4 +261,5 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
         notice_source_id=notice_source, exception_callback_url=exception_url,
         exception_callback_token=exception_token, exception_success_code=exception_success,
         exception_retry_codes=exception_retry, mysql_pool_size=pool_size, local_dir=local_dir,
+        log_level=log_level, log_dir=Path(log_dir) if log_dir else local_dir / "logs",
     )
