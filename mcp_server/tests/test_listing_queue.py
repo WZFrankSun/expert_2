@@ -82,6 +82,17 @@ class ListingQueueTests(ListingCase):
         self.assertEqual(self.outcome("req-c"), ("REJECTED", "APPROVAL_CONSUMED"))
         self.assertEqual(self.upstream.modify_price.call_count, 2)
 
+    def test_recheck_after_automatic_release_shows_the_latest_price(self):
+        self.applies = False
+        self.workflow.enqueue(self.first)
+        self.drive(62)
+        self.price = "42.99"
+        checked = self.admin().recheck("req-a", "ops")
+        self.assertEqual((checked["status"], checked["code"], checked["current_price"]),
+                         ("SUBMITTED", "PRICE_UPDATE_SUBMITTED", "42.99"))
+        self.assertEqual(self.outcome("req-a"), ("UNKNOWN", "PRICE_VERIFICATION_TIMEOUT"))
+        self.assertEqual(self.pricing.store.get(self.access.client_id, "req-a").status, "SUBMITTED")
+
     def test_timeout_reports_the_real_result_when_already_confirmed(self):
         self.applies = False
         self.workflow.enqueue(self.first)

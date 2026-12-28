@@ -338,7 +338,7 @@ EXCEPTION_RETRY_CODES=
 | `history <请求号>` | 读 | 任务事件流水 |
 | `pause` / `resume` | 写 | 暂停或恢复自动开始新的调价 |
 | `cancel <请求号...>` | 写 | 取消尚未提交的任务 |
-| `recheck <请求号>` | 读（发一次 GET） | 对已提交未确认的任务回读一次价格 |
+| `recheck <请求号>` | 读（发一次 GET） | 对已提交未确认的任务回读一次现价，包括已超时释放的任务 |
 | `review <请求号>` | 写（只记事件） | 记录与证据一致的人工核实结论，不解锁商品 |
 | `release <请求号>` | 写 | 释放旧版本留下的未决占用，原审批不能复用 |
 | `resend <请求号>` | 写 | 补发一次失败的结果回传 |
@@ -379,7 +379,7 @@ uv run --no-sync python -m mcp_server.admin review REQ-001 --operator ops01 --de
 uv run --no-sync python -m mcp_server.admin release REQ-001 --operator ops01 --evidence TICKET-123
 ```
 
-`recheck` 只对原执行发起 Listing GET，更新本地执行证据。只有金额与币种匹配，或存在可明确归因于本次提交的报价错误，才结束未决执行并释放占用。原始回传保留在 `original_status`，最新结论见 `execution_status`。`review` 记录与证据相符的 CONFIRMED、REJECTED 或 UNKNOWN，无法强制解锁。尚未约定更正协议，不自动向平台更正历史结论。
+`recheck` 只对原执行发起 Listing GET，更新本地执行证据。只有金额与币种匹配，或存在可明确归因于本次提交的报价错误，才结束未决执行并释放占用。已自动释放的任务只返回本次读到的现价，状态不变。原始结论保留在 `original_status`，最新结论见 `execution_status`。`review` 记录与证据相符的 CONFIRMED、REJECTED 或 UNKNOWN，无法强制解锁。尚未约定更正协议，不自动向平台更正历史结论。
 
 回查超时或接口故障累计超过上限时，系统报结果后自动释放商品，不需要人工操作，事件记录为 `RELEASE`、`RELEASED`、`AUTO`。执行状态保持未核实，原审批记为已消耗，系统不会自动重新改价。
 
