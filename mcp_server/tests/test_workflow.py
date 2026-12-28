@@ -704,6 +704,95 @@ class WorkflowTests(WorkflowCase):
         self.assertEqual(offline.get(self.task.request_id).delivery_status, "PENDING")
         self.assertEqual(self.run_step().delivery_status, "DELIVERED")
 
+    def isolate(self, method, error=ValueError("bug")):
+        with patch.object(self.pricing, method, side_effect=error):
+            self.workflow.run_once()
+
+    def test_isolated_before_submission_fails_and_frees_listing(self):
+        self.workflow.enqueue(self.task)
+        self.isolate("update_price")
+        self.assertIsNone(self.workflow.get(self.task.request_id).outcome)
+        self.now += 31
+        self.workflow.run_once()
+        state = self.workflow.get(self.task.request_id)
+        self.assertEqual((state.outcome["status"], state.outcome["code"]), ("FAILED", "INTERNAL_ERROR"))
+        self.assertEqual(state.outcome["message"], "内部处理异常，请核对现价后再调价")
+        self.assertEqual(state.delivery_status, "DELIVERED")
+        self.upstream.modify_price.assert_not_called()
+        # 同编号重放只返回已报告的失败，不会再触发改价；换新编号可以正常提交。
+        replay = self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
+        self.assertEqual(replay["code"], "INTERNAL_ERROR")
+        fresh = self.pricing.update_price(
+            self.access, **asdict(replace(self.task, request_id="fresh", approval_id="approval-2")), dry_run=False)
+        self.assertEqual(fresh["code"], "PRICE_UPDATE_SUBMITTED")
+        self.upstream.modify_price.assert_called_once()
+
+    def test_isolated_after_submission_releases_without_resubmitting(self):
+        self.workflow.enqueue(self.task)
+        self.run_step()
+        self.now += 2
+        self.isolate("observe")
+        self.now += 31
+        self.workflow.run_once()
+        outcome = self.workflow.get(self.task.request_id).outcome
+        self.assertEqual((outcome["status"], outcome["code"]), ("UNKNOWN", "INTERNAL_ERROR"))
+        self.assertEqual(outcome["amazon_submission_id"], "s1")
+        self.assertIsNone(self.pricing.store.listing_hold(self.task.normalized()[1], self.now, 60))
+        self.assertEqual(self.direct("SELECT consumption, pending FROM approval_executions"), (("CONSUMED", 0),))
+        self.upstream.modify_price.assert_called_once()
+
+    def test_isolated_with_an_interrupted_precheck_frees_the_listing(self):
+        """预查占用商品后出错，且释放占用也失败：收尾时一并关闭。"""
+        self.workflow.enqueue(self.task)
+        with patch.object(self.pricing.store, "put_result", side_effect=ValueError("bug")):
+            self.workflow.run_once()
+        self.assertEqual(self.direct("SELECT status, occupied FROM executions"), (("PRECHECK", 1),))
+        self.now += 31
+        self.workflow.run_once()
+        self.assertEqual(self.workflow.get(self.task.request_id).outcome["code"], "INTERNAL_ERROR")
+        self.assertEqual(self.direct("SELECT status, occupied, retry_precheck FROM executions"), (("FAILED", 0, 0),))
+        self.assertEqual(self.direct("SELECT consumption, pending FROM approval_executions"), (("AVAILABLE", 0),))
+        self.upstream.modify_price.assert_not_called()
+
+    def test_isolated_with_an_unsaved_receipt_keeps_the_submission(self):
+        self.workflow.enqueue(self.task)
+        with patch.object(self.pricing.store, "save_receipt", side_effect=ValueError("bug")):
+            self.workflow.run_once()
+        self.assertEqual(self.direct("SELECT status, occupied FROM executions"), (("SUBMITTING", 1),))
+        self.now += 31
+        self.workflow.run_once()
+        outcome = self.workflow.get(self.task.request_id).outcome
+        self.assertEqual((outcome["status"], outcome["code"], outcome["amazon_submission_id"]),
+                         ("UNKNOWN", "INTERNAL_ERROR", "s1"))
+        self.assertEqual(self.direct("SELECT status, occupied FROM executions"), (("SUBMITTED", 0),))
+        self.upstream.modify_price.assert_called_once()
+
+    def test_one_failing_conclusion_does_not_block_the_others(self):
+        other = replace(self.task, request_id="z-other", seller_sku="other", approval_id="approval-2")
+        for task in (self.task, other):
+            self.workflow.enqueue(task)
+        self.isolate("update_price")
+        self.isolate("update_price")
+        read = self.pricing.store.get
+
+        def broken(client_id, request_id):
+            if request_id == self.task.request_id:
+                raise ValueError("bug")
+            return read(client_id, request_id)
+
+        with patch.object(self.pricing.store, "get", side_effect=broken), \
+                self.assertLogs("pricing.workflow", "CRITICAL") as logs:
+            for _ in range(3):
+                self.now += 31
+                self.workflow.run_once()
+        self.assertEqual(len(logs.output), 1)  # 每条任务只告警一次
+        self.assertIn(self.task.request_id, logs.output[0])
+        self.assertEqual(self.workflow.get(other.request_id).outcome["code"], "INTERNAL_ERROR")
+        self.assertIsNone(self.workflow.get(self.task.request_id).outcome)
+        self.now += 31
+        self.workflow.run_once()
+        self.assertEqual(self.workflow.get(self.task.request_id).outcome["code"], "INTERNAL_ERROR")
+
     def test_precheck_70001_retries_then_fails_without_submitting(self):
         self.upstream.get_item.side_effect = UpstreamError("x", http_status=200, server_code=70001)
         self.workflow.enqueue(self.task)

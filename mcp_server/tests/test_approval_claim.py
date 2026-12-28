@@ -84,6 +84,22 @@ class ApprovalTests(PricingCase):
         self.assertIsNone(state.next_attempt_at)
         self.http.modify_price.assert_not_called()
 
+    def test_isolated_approval_review_is_reported_and_stays_blocked(self):
+        self.update(new_price="49.99")
+        with tx(self.pool) as db:
+            db.execute("DELETE FROM approval_executions")
+        now = 1000.0
+        workflow = PricingWorkflow(self.service, self.access, clock=lambda: now)
+        workflow.enqueue(self.task("queued"))
+        with self.assertLogs("pricing.workflow", level="ERROR"):
+            workflow.run_once()
+        now += 31
+        workflow.run_once()
+        outcome = workflow.get("queued").outcome
+        self.assertEqual((outcome["status"], outcome["code"]), ("FAILED", "INTERNAL_ERROR"))
+        self.assertEqual(self.update(request_id="new")["code"], "APPROVAL_REVIEW")
+        self.http.modify_price.assert_not_called()
+
     def test_workflow_reports_business_conflict(self):
         self.update(new_price="49.99")
         workflow = PricingWorkflow(self.service, self.access)

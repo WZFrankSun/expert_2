@@ -101,6 +101,28 @@ class ResultLogTests(WorkflowCase):
         self.assertEqual((state.outcome["status"], state.delivery_status, state.delivery_attempts),
                          ("CONFIRMED", "DELIVERED", 1))
 
+    def test_internal_error_is_logged_as_an_error(self):
+        self.workflow.enqueue(self.task)
+        with captured() as logs:
+            with patch.object(self.pricing, "update_price", side_effect=ValueError("bug")):
+                self.workflow.run_once()
+            self.now += 31
+            self.workflow.run_once()
+        self.assertEqual([(name, level) for name, level, _ in logs][:1], [(_OUTCOME, "ERROR")])
+        self.assertIn("status=FAILED code=INTERNAL_ERROR", logs[0][2])
+
+    def test_corrupt_task_is_reported_once_and_stays_isolated(self):
+        self.workflow.enqueue(self.task)
+        self.direct("UPDATE pricing_tasks SET task='{}'")
+        with self.assertLogs("pricing.workflow", "CRITICAL") as logs:
+            for _ in range(4):
+                self.workflow.run_once()
+                self.now += 31
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(self.task.request_id, logs.output[0])
+        self.assertEqual(self.direct("SELECT outcome, next_attempt_at FROM pricing_tasks"), (("null", None),))
+        self.receiver.post.assert_not_called()
+
     def test_unknown_is_a_final_warning(self):
         self.workflow.enqueue(self.task)
         with captured() as logs:
@@ -175,7 +197,7 @@ class PauseLimitLogTests(_ResumeCase):
         with captured() as logs:
             state = self.expire()
         self.assertEqual(state.outcome["code"], "SYSTEM_PAUSE_LIMIT")
-        lines = [line for name, _, line in logs if name == _OUTCOME]
+        lines = [line for name, level, line in logs if name == _OUTCOME and level == "ERROR"]
         self.assertEqual(len(lines), 1)
         self.assertIn("status=FAILED code=SYSTEM_PAUSE_LIMIT", lines[0])
 
