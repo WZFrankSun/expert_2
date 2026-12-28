@@ -74,6 +74,21 @@ class HttpTests(unittest.TestCase):
             self.http.modify_price(self.target, Decimal("42.99"))
         self.assertNotIn("test-token", json.dumps(caught.exception.data))
 
+    def test_error_message_is_kept_without_the_service_key(self):
+        self.session.get.return_value = response(200, json.dumps(
+            {"code": 20001, "msg": "x-api-key: test-token 失败", "data": None}))
+        with self.assertRaises(UpstreamError) as caught:
+            self.http.get_item(self.target)
+        self.assertEqual(caught.exception.server_code, 20001)
+        self.assertIn("[redacted]", caught.exception.server_msg)
+        self.assertIn("失败", caught.exception.server_msg)
+        self.assertNotIn("test-token", caught.exception.server_msg)
+        for body in ('{"code":1,"msg":{"a":1}}', '{"code":1}', "[]"):
+            self.session.get.return_value = response(200, body)
+            with self.assertRaises(UpstreamError) as caught:
+                self.http.get_item(self.target)
+            self.assertIsNone(caught.exception.server_msg)
+
     def test_malformed_numeric_and_deep_json_keep_http_status(self):
         for malformed in (
             '{"code":0,"data":{"price":1e99999999999999999999}}',

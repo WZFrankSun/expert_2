@@ -12,6 +12,10 @@ from pricing.workflow import WorkflowPolicy
 from .logs import LEVELS
 
 
+# 刊登平台对改价接口的硬性限制：每秒最多 2 次。
+MAX_POST_RPS = 2
+
+
 @dataclass(frozen=True)
 class Settings:
     bind_host: str
@@ -133,6 +137,13 @@ def _number(env: Mapping[str, str], key: str, default: int) -> int:
     return int(value)
 
 
+def _post_rps(env: Mapping[str, str]) -> int:
+    value = _number(env, "SP_POST_RPS", MAX_POST_RPS)
+    if value > MAX_POST_RPS:
+        raise ValueError(f"SP_POST_RPS 不得大于 {MAX_POST_RPS}，刊登平台限制每秒最多 {MAX_POST_RPS} 次改价")
+    return value
+
+
 def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
     defaults = WorkflowPolicy()
     if "VERIFY_MAX_ATTEMPTS" in env:
@@ -165,7 +176,7 @@ def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
         source_id=env.get("NOTICE_SOURCE_ID", "").strip() or env.get("KAFKA_SOURCE_ID", "").strip() or None,
         concurrency=_number(env, "WORKFLOW_CONCURRENCY", defaults.concurrency),
         get_rps=_number(env, "SP_GET_RPS", defaults.get_rps),
-        post_rps=_number(env, "SP_POST_RPS", defaults.post_rps),
+        post_rps=_post_rps(env),
         result_rps=_number(env, "RESULT_RPS", defaults.result_rps),
         verification_delays=delays("VERIFY_DELAYS", defaults.verification_delays),
         verification_timeout=timeout,
@@ -258,7 +269,7 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
         kafka=kafka, monitoring_token=monitor, spool_dir=spool, volume_id=volume,
         registered_offsets=offsets, mcp_enabled=mcp, workflow_policy=_policy(environ) if workflow else None,
         callback_url=callback_url, callback_token=callback_token or None,
-        sp_get_rps=_number(environ, "SP_GET_RPS", 5), sp_post_rps=_number(environ, "SP_POST_RPS", 2),
+        sp_get_rps=_number(environ, "SP_GET_RPS", 5), sp_post_rps=_post_rps(environ),
         callback_success_code=success_code, callback_retry_codes=retry_codes,
         notice_source_id=notice_source, exception_callback_url=exception_url,
         exception_callback_token=exception_token, exception_success_code=exception_success,

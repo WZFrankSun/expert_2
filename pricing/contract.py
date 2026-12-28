@@ -50,32 +50,34 @@ def resolve_target(shop: str, seller_sku: str, marketplace: str) -> Target:
     return Target(shop, shop_code, seller_sku, marketplace, marketplace_id)
 
 
+def safe_text(text: str, secret: str | None = None) -> str:
+    """去掉文本中的凭证并限制长度，供保存和写日志使用。"""
+    if secret:
+        text = text.replace(secret, "[redacted]")
+    text = re.sub(
+        r"(?i)\b(?:bearer\s+|(?:x-api-key|token|password)\s*[:=]\s*)[^\s,;]+",
+        "[redacted]",
+        text,
+    )
+    return text[:360]
+
+
 def normalize_issues(value: object, secret: str | None = None) -> tuple[dict[str, object], ...]:
     if not isinstance(value, list):
         return ()
-
-    def safe_text(text: str) -> str:
-        if secret:
-            text = text.replace(secret, "[redacted]")
-        text = re.sub(
-            r"(?i)\b(?:bearer\s+|(?:x-api-key|token|password)\s*[:=]\s*)[^\s,;]+",
-            "[redacted]",
-            text,
-        )
-        return text[:360]
 
     issues = []
     for raw in value:
         if not isinstance(raw, dict):
             continue
         issue = {
-            field: safe_text(raw[field])
+            field: safe_text(raw[field], secret)
             for field in ("code", "severity", "message", "submissionId")
             if isinstance(raw.get(field), str)
         }
         attributes = raw.get("attributeNames")
         if isinstance(attributes, list):
-            issue["attributeNames"] = [safe_text(name) for name in attributes if isinstance(name, str)]
+            issue["attributeNames"] = [safe_text(name, secret) for name in attributes if isinstance(name, str)]
         issues.append(issue)
     return tuple(issues)
 

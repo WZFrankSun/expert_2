@@ -18,6 +18,7 @@ from .db.errors import CommitUncertain, DB_ERRORS, PoolClosed, is_transient
 from .verification import verification_guard
 from .listing import ListingSnapshot, listing_data, read_listing
 from .store import ExecutionRecord, ExecutionStore, SubmissionReceipt
+from .upstream_codes import precheck_failure, submit_verdict
 
 
 # 直接调用（MCP 或人工操作）等待共享 GET/POST 额度许可的最长时间（秒）。
@@ -85,15 +86,16 @@ def _authorized_target(access: ClientAccess, shop: str, sku: str, marketplace: s
 
 
 def _read_error(error: UpstreamError) -> ToolResult:
-    """把上游读取异常映射为对外错误码，并判断是否可重试。"""
+    """把上游读取异常映射为对外错误码，并判断是否可重试。HTTP 200 时先看刊登平台的业务错误码。"""
     status = error.http_status
-    code, message = {
+    known = precheck_failure(error.server_code, error.server_msg) if status == 200 else None
+    code, message, retryable = known or (*{
         401: ("UPSTREAM_AUTH_FAILED", "刊登服务鉴权失败"),
         403: ("UPSTREAM_FORBIDDEN", "刊登服务拒绝当前权限"),
         429: ("UPSTREAM_RATE_LIMITED", "刊登服务暂时限流"),
-    }.get(status, ("UPSTREAM_READ_FAILED", "暂时无法读取刊登报价"))
+    }.get(status, ("UPSTREAM_READ_FAILED", "暂时无法读取刊登报价")), status is None or status == 429 or status >= 500)
     return tool_result(
-        code, message, retryable=status is None or status == 429 or status >= 500,
+        code, message, retryable=retryable,
         data={"upstream_http_status": status, **({"retry_at": error.retry_at} if error.retry_at is not None else {})}
         if status is not None else {},
     )
@@ -399,7 +401,7 @@ class PricingService:
         return status, _execution(status, data)
 
     def _submit(self, client, target, price, data, permit) -> SubmissionReceipt:
-        """只有派发前就有明确证据确认请求未发出时，才允许审批被再次使用。"""
+        """只有明确证据确认没有提交时，才允许审批被再次使用；结果不明一律交给回查。"""
         try:
             response = client.modify_price(target, price)
             received = response.received_at if isinstance(response, SubmissionResponse) else self._clock()
@@ -407,20 +409,24 @@ class PricingService:
             self.report("POST", classify(error.http_status, error.timed_out), permit)
             self._throttle("POST", error)
             detected = error.detected_at if error.detected_at is not None else self._clock()
-            if error.http_status != 429 and error.data and error.data.get("status") == "INVALID":
-                response = error.data
-            else:
+            verdict = submit_verdict(error)
+            if verdict != "REJECTED":
                 data = {**data, "upstream_http_status": error.http_status}
-                if error.known_not_submitted:
-                    issue = _read_error(error) if error.http_status == 401 else None
+                if verdict == "NOT_SENT":
+                    issue = {**_read_error(error), "retryable": False} if error.http_status in (200, 401) else None
                     return SubmissionReceipt(_execution("FAILED", data, issue), None, True)
+                submission_id = (error.data or {}).get("submissionId")
+                if _is_identifier(submission_id):
+                    data["amazon_submission_id"] = submission_id  # 供回查时把报价错误归因到本次提交
                 return SubmissionReceipt(_execution("UNKNOWN", data), detected)
+            response, rejected = error.data, True
         else:
+            rejected = response.get("status") == "INVALID"
             accepted = response.get("status") == "ACCEPTED" and _is_identifier(response.get("submissionId"))
             self.report("POST", "SUCCESS" if accepted else "ITEM", permit)
         issues = normalize_issues(response.get("issues"))
         data = {**data, "submission_issues": list(issues)}
-        if response.get("status") == "INVALID":
+        if rejected:
             return SubmissionReceipt(_execution("REJECTED", data), None)
         submission_id = response.get("submissionId")
         if response.get("status") == "ACCEPTED" and _is_identifier(submission_id):
