@@ -35,7 +35,7 @@ class RecoveryTests(MySQLTestCase):
                 self.assertEqual(trace.checkpoint, (1 if fault == "ack_lost" else 0,
                                                     0 if fault in ("rollback", "db_unavailable") else 1))
                 self.assertEqual((trace.offset, trace.tasks, trace.amazon_posts), (1, 1, 1))
-                self.assertEqual(trace.results, ["CONFIRMED"])
+                self.assertEqual(trace.results, ["SUCCESS"])
                 self.assertEqual(trace.events.count("recover"), 2)
                 self.assertLess(trace.events.index("durable"), trace.events.index("commit"))
 

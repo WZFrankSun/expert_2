@@ -312,6 +312,7 @@ EXCEPTION_RETRY_CODES=
 - 刊登服务以 HTTP 200 返回业务错误码时，按错误码处理。预查：10001、10002、70005 和店铺未启用（20001）直接失败，其他 20001、70001、10500 按 `PRECHECK_RETRY_DELAYS` 重试。提交：70001 且带 Amazon 明确拒绝信息时判拒绝，其余错误码一律进入回查，不重复提交。分类集中在 `pricing/upstream_codes.py`。
 - 刊登平台限制改价接口每秒最多 2 次，`SP_POST_RPS` 大于 2 时拒绝启动。MCP 与后台共用这一额度。
 - HTTP 回传要求启用工作流并设置 RESULT_CALLBACK_ENABLED=true 和 RESULT_CALLBACK_URL，可选独立 Bearer Token。关闭回传时新结果记为 DISABLED，不自动补发。已有 PENDING 记录暂停，重新启用时恢复。正式接收协议待确认。
+- 回传只在有最终结论时发送一次，失败重试和补发使用同一报文。`status` 只有 `SUCCESS`（目标价已生效，或现价本来就等于目标价）和 `FAILED`，原因看 `code` 和 `message`。数据库、日志和运维命令仍显示内部状态。`FAILED` 也包括超时和接口故障，不代表 Amazon 明确拒绝，接收方不得据此自动重新改价。
 - 模拟协议默认按 HTTP 2xx 确认。若接收端约定返回整数业务码，设置 `RESULT_SUCCESS_CODE` 后须同时满足 2xx 和 JSON 顶层整数 `code` 与配置相等。此模式下空响应（含 204）、非法 JSON、超过 64 KiB 或缺失整数码均记为 `INVALID_ACK`。仅 `RESULT_RETRY_CODES` 指定的逗号分隔业务失败码参与重试。超时、连接异常、HTTP 408、429 和 5xx 沿用有限退避。正式成功码、可重试码和去重方式待平台确认。
 
 ## 8. 本地异步任务管理

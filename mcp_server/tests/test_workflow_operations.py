@@ -112,7 +112,8 @@ class OperationsTests(WorkflowCase):
         self.assertEqual([e["status"] for e in attempts], ["FAILED", "DELIVERED"])
         self.assertEqual(self.upstream.get_item.call_count, 2)
         self.upstream.modify_price.assert_called_once()
-        self.assertEqual([c.kwargs["json"] for c in self.receiver.post.call_args_list], [original] * 3)
+        self.assertEqual([c.kwargs["json"] for c in self.receiver.post.call_args_list],
+                         [{**original, "status": "SUCCESS"}] * 3)
 
     def test_unknown_review_requires_evidence_and_keeps_original_outcome(self):
         self.workflow.enqueue(self.task)
@@ -205,7 +206,8 @@ class OperationsTests(WorkflowCase):
             for delay in (0, 2, 5, 10):
                 self.run_step(delay)
         self.assertEqual(self.run_step(60).delivery_status, "DELIVERED")
-        self.assertEqual([c.kwargs["json"] for c in self.receiver.post.call_args_list], [original, original])
+        self.assertEqual([c.kwargs["json"] for c in self.receiver.post.call_args_list],
+                         [{**original, "status": "SUCCESS"}] * 2)
         self.assertEqual(self.admin().tasks("isolated"), [])
         self.upstream.modify_price.assert_called_once()
 

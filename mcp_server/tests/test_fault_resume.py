@@ -157,7 +157,7 @@ class ResumeTests(WorkflowCase):
         self.pause(1, "RESULT")
         self.resume(1801, "RESULT")
         self.assertEqual(self.tick(1801).delivery_status, "DELIVERED")
-        self.assertEqual(self.receiver.post.call_args.kwargs["json"], body)
+        self.assertEqual(self.receiver.post.call_args.kwargs["json"], {**body, "status": "SUCCESS"})
 
     def test_normal_restart_and_manual_pause_do_not_extend(self):
         self.submit()

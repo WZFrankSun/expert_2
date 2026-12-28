@@ -145,7 +145,8 @@ class CancelTests(WorkflowCase):
         self.admin().resend(self.task.request_id, "operator2")
         self.receiver.post.return_value = response(204)
         self.assertEqual(self.run_step().delivery_status, "DELIVERED")
-        self.assertEqual([call.kwargs["json"] for call in self.receiver.post.call_args_list], [body, body])
+        self.assertEqual([call.kwargs["json"] for call in self.receiver.post.call_args_list],
+                         [{**body, "status": "FAILED"}] * 2)
         self.upstream.modify_price.assert_not_called()
 
     def test_retry_release_only_owner(self):
