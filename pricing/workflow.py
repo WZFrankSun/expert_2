@@ -13,12 +13,12 @@ from anyio import CancelScope, sleep, to_thread
 from integrations.result_http import DeliveryAttempt, ResultHttpClient
 
 from .approval import ApprovalReviewRequired
-from .contract import ToolResult
+from .contract import TargetError, ToolResult
 from .dispatch import Dispatcher
 from .control_store import SubmissionGuard
 from .log_fields import log_delivery, log_outcome
 from .outcomes import to_callback
-from .service import ClientAccess, PricingService, is_price_rejection, tool_result
+from .service import ClientAccess, PricingService, authorized_target, is_price_rejection, tool_result
 from .store import InvalidStoredRequest, RequestConflict
 from .db.errors import DB_ERRORS, fault_name, is_outage, is_transient
 from .verification import effective_deadline, final_check_lead, next_check, verification_due, verification_guard
@@ -165,6 +165,21 @@ class PricingWorkflow:
         except (RequestConflict, InvalidStoredRequest):
             return tool_result("REQUEST_ID_CONFLICT", "请求编号已被占用或请求参数不一致")
         return tool_result("OK", "OK", ok=True, data={"request_id": arguments["request_id"]})
+
+    def conclusion(self, request_id: str, *, shop: str, seller_sku: str, marketplace: str) -> ToolResult | None:
+        """按原请求编号读取已保存的最终结论，内容与回传报文一致，不访问刊登接口；没有该任务时返回 None。"""
+        try:
+            target = authorized_target(self.access, shop, seller_sku, marketplace, write=False)
+        except TargetError as error:
+            return tool_result(error.code, str(error))
+        state = self.get(request_id)
+        if state is None:
+            return None
+        if state.task.normalized()[1] != target:
+            return tool_result("REQUEST_ID_CONFLICT", "查询标的与原请求不符")
+        if state.outcome is None:
+            return tool_result("RESULT_NOT_READY", "尚无最终结论", ok=True, data={"request_id": request_id})
+        return tool_result(state.outcome["code"], state.outcome["message"], ok=True, data=to_callback(state.outcome))
 
     def get(self, request_id: str) -> TaskState | None:
         """按当前调用方身份查询已入队任务状态。"""

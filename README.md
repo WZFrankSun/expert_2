@@ -4,11 +4,12 @@
 
 | 使用方式 | 如何开始 | 谁确认调价生效 |
 |---|---|---|
-| MCP 直接调用（默认） | 客户端连接 `/mcp`，调用查价或改价工具 | 调用方用原 `request_id` 主动回查，见第 6 节 |
-| 后台异步任务（可选） | 通过 `PricingWorkflow.enqueue()` 保存已确认任务，启用工作流 | 工作流自动回查，可通过 HTTP 回传本轮结果，见第 7 节 |
+| MCP 查价和试运行（默认） | 客户端连接 `/mcp`，调用查价或改价工具 | 调用内直接返回，不改价 |
+| MCP 正式改价 | 启用工作流和结果回传，调用改价工具并设置 `dry_run=false` | 只接收申请，工作流自动回查并回传一次结论，见第 6 节 |
+| 后台异步任务（可选） | 通过 `PricingWorkflow.enqueue()` 保存已确认任务，启用工作流 | 工作流自动回查，可通过 HTTP 回传结论，见第 7 节 |
 | Kafka 任务入口（默认关闭） | 完成第 9 节配置、逐分区初始化与签认后启用 | 与 MCP 共用调价服务及后台工作流 |
 
-**只有已入队的任务才由后台调度。** 开启工作流不会自动接管普通 MCP 请求。收到 `SUBMITTED` 只表示已受理，读到目标价且币种与预查一致后才能标记 `CONFIRMED`。
+**正式改价都由后台执行。** MCP 返回 `OK` 只表示已接收。Amazon 受理也不代表生效，读到目标价且币种与预查一致后才算成功。
 
 ## 1. 安装与离线测试
 
@@ -181,7 +182,7 @@ uv run --no-sync python -m mcp_server
 日志只用于排查问题，不作为审计凭证，正式改价记录以 MySQL 为准。终端和 `LOG_DIR` 下的 `service.log` 内容相同，每条一行。文件满 20 MB 自动轮转为 `service-<日期>-<时间>.log`，保留最近 10 个。
 
 ```text
-2026-12-24 11:03:45+08:00 INFO    mcp.call tool=update_amazon_listing_price request_id=REQ-001 client=platform shop=H4-A1 sku=DEMO-SKU-001 site=GB approval_id=APR-001 operator_id=OP-001 dry_run=false old=49.99 new=42.99 code=PRICE_UPDATE_SUBMITTED status=SUBMITTED submission_id=<编号> cost_ms=3360
+2026-12-24 11:03:45+08:00 INFO    mcp.call tool=update_amazon_listing_price request_id=REQ-001 client=platform shop=H4-A1 sku=DEMO-SKU-001 site=GB approval_id=APR-001 operator_id=OP-001 dry_run=false new=42.99 code=OK cost_ms=36
 2026-12-24 11:05:12+08:00 WARNING pricing.outcome request_id=REQ-002 shop=H4-A1 sku=DEMO-SKU-002 site=GB target=42.99 status=REJECTED code=PRICE_CHANGED_SINCE_APPROVAL reason=现价已变化，请重新确认
 2026-12-24 11:05:13+08:00 INFO    pricing.delivery request_id=REQ-002 status=DELIVERED attempts=1
 ```
@@ -223,7 +224,15 @@ Select-String -Path .mcp_data\logs\service*.log -Encoding utf8 -Pattern "REQ-001
 
 平台为每条调价任务生成唯一的 `request_id`。同一数据库内，正式改价和异步入队在写事务中共同检查编号归属。另一调用方使用相同编号会被拒绝。原调用方重投须保持业务参数一致，回查、回传和补发沿用原编号。试运行不占用编号。历史跨调用方重号需人工核对，系统不会自动合并或删除记录。
 
-查看 `structuredContent.code` 和 `data.execution_status`。`VALIDATED` 表示试运行通过。正式提交后遇到 `SUBMITTED`、`UNKNOWN` 或调用超时，用查询工具传入原店铺、SKU、站点及原 `request_id`，按约定间隔有限回查。`CONFIRMED`、`NO_CHANGE`、`REJECTED`、`FAILED` 可结束跟踪。达到上限仍未确认时保留原编号，转人工核对。
+正式改价（`dry_run=false`）只接收申请，预查、提交、回查和异常处理由后台完成，得出结论后回传一次。须启用 `WORKFLOW_ENABLED` 和 `RESULT_CALLBACK_ENABLED`，否则返回 `SERVICE_NOT_READY`。
+
+| 返回 | 含义 | 调用方处理 |
+|---|---|---|
+| `isError=false`，`code=OK` | 已接收并写入后台任务，不代表改价成功 | 等待结果回传，不需要轮询 |
+| `isError=true` | 明确未接收，`code` 说明原因，例如 `INVALID_ARGUMENT`、`REQUEST_ID_CONFLICT`、`SERVICE_NOT_READY` | 修正后重新提交 |
+| JSON-RPC `error`、超时或连接中断 | 不确定是否已接收 | 用原 `request_id` 和原参数重发，重复请求只处理一次 |
+
+需要主动核对时，用查询工具传入原店铺、SKU、站点和 `request_id`。已有结论时返回与回传报文相同的内容，尚无结论时返回 `RESULT_NOT_READY`，不返回中间状态。旧版本直接提交、没有后台任务的记录仍按原方式回读一次报价。试运行在调用内返回结果，`VALIDATED` 表示通过。
 
 局域网联调先按对方可访问的主机地址和端口配置读权限。确认测试标的、目标价和真实改价授权后再开启写权限。联调结束后关闭临时入口，正式部署使用 HTTPS。
 
@@ -307,7 +316,7 @@ EXCEPTION_RETRY_CODES=
 ```
 
 - 启用后台处理前核对刊登地址、数据库名和调用方。设置 `WORKFLOW_ENABLED=true` 后会执行该调用方已入队的到期任务，**可能正式改价**。须开启 MCP 读写权限并配置店铺、站点白名单。离线测试请使用上面的模拟命令。
-- 后台与 MCP 共用调价服务。普通 MCP 提交仍按原请求编号主动回查。模拟任务通过 `PricingWorkflow.enqueue` 入队。关闭 MCP 时不注册 /mcp 路由，仍启动 ASGI 进程并使用 MCP_CLIENT_ID 和相同授权配置。两个入口不能同时关闭。Kafka 配置、依赖和验收要求见第 9 节。
+- 后台与 MCP 共用调价服务，MCP 正式改价也写入同一个队列。模拟任务通过 `PricingWorkflow.enqueue` 入队。关闭 MCP 时不注册 /mcp 路由，仍启动 ASGI 进程并使用 MCP_CLIENT_ID 和相同授权配置。两个入口不能同时关闭。Kafka 配置、依赖和验收要求见第 9 节。
 - 间隔单位均为秒。P1 首次失败后默认重试三次。P3 在受理后第 5、10、20 秒回查，之后按 `VERIFY_DELAYS` 的最后一个间隔重复，满 `VERIFY_TIMEOUT_SECONDS` 结束，到期前最后查一次，单次接口异常不结束任务。`VERIFY_MAX_ATTEMPTS` 已停用，仍设置时拒绝启动。P1 耗尽后同编号重放只返回失败，重新执行需新编号。P2 结果不明时只回查。
 - 刊登服务以 HTTP 200 返回业务错误码时，按错误码处理。预查：10001、10002、70005 和店铺未启用（20001）直接失败，其他 20001、70001、10500 按 `PRECHECK_RETRY_DELAYS` 重试。提交：70001 且带 Amazon 明确拒绝信息时判拒绝，其余错误码一律进入回查，不重复提交。分类集中在 `pricing/upstream_codes.py`。
 - 刊登平台限制改价接口每秒最多 2 次，`SP_POST_RPS` 大于 2 时拒绝启动。MCP 与后台共用这一额度。
@@ -379,7 +388,7 @@ uv run --no-sync python -m mcp_server.admin release REQ-001 --operator ops01 --e
 ### 同一商品排队与限流上限
 
 - 同一店铺、SKU、站点已有调价在途时，后到的队列任务每 2 秒重新检查一次，不消耗提交重试次数。前一条确认或拒绝后，后一条正常提交。
-- 前一条是旧版本留下的 UNKNOWN 占用，或者 MCP 直接调用的提交超过回查窗口仍未确认时，排队任务以 `FAILED`、`LISTING_LOCKED` 结束并回传。重放同一请求号只返回这一结论，不会提交。人工 `release` 后由平台重新下发。MCP 直接调用遇到在途调价时仍立即返回 `LISTING_BUSY`。
+- 前一条是旧版本留下的 UNKNOWN 占用，或者旧版本直接提交的调价超过回查窗口仍未确认时，排队任务以 `FAILED`、`LISTING_LOCKED` 结束并回传。重放同一请求号只返回这一结论，不会提交。人工 `release` 后由平台重新下发。
 - 服务端的 `Retry-After` 在刊登 GET 和 POST 上最多采纳 60 秒，在结果回传和异常通知上最多 300 秒，超出部分截断并记录告警。MCP 和运维命令等待共享请求额度最多 10 秒，超时返回可重试的 `UPSTREAM_RATE_LIMITED`。正式改价没有拿到 POST 额度时保留可重试的预查，不写入 SUBMITTING。
 
 ### 补发失败回传

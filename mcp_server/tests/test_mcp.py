@@ -11,6 +11,7 @@ from mcp_server.server import build_app
 from mcp_server.settings import load_settings
 from mcp_server.tools import call_pricing_tool
 from pricing.service import PricingService
+from pricing.db.errors import CommitUncertain, DatabaseUnavailable
 from pricing.db.instance_lock import InstanceLock, LockNotAcquired
 from pricing.db.pool import make_pool
 from pricing.workflow import PricingWorkflow
@@ -197,6 +198,81 @@ class AcceptTests(WorkflowCase):
         self.assertEqual(result["code"], "PRICE_UPDATE_VALIDATED")
         self.assertIsNone(self.workflow.get("req-1"))
         self.upstream.modify_price.assert_not_called()
+
+    def test_query_reports_only_the_saved_conclusion(self):
+        self.call(dry_run=False)
+        for _ in range(2):
+            pending = self.query(request_id="req-1")
+            self.assertFalse(pending["isError"])
+            self.assertEqual(pending["structuredContent"], {
+                "ok": True, "code": "RESULT_NOT_READY", "message": "尚无最终结论", "retryable": False,
+                "data": {"request_id": "req-1"}})
+            self.upstream.get_item.assert_not_called()
+            self.workflow.run_once()  # 第二次查询时已提交、等待回查，同样不返回中间状态
+            self.upstream.get_item.reset_mock()
+        self.upstream.modify_price.assert_called_once()
+        self.upstream.get_item.return_value = quote("42.99")
+        self.drain()
+        self.upstream.get_item.reset_mock()
+        done = self.query(request_id="req-1")["structuredContent"]
+        self.assertEqual((done["ok"], done["code"]), (True, "PRICE_UPDATE_CONFIRMED"))
+        self.assertEqual(done["data"], self.receiver.post.call_args.kwargs["json"])
+        self.assertEqual(done["data"]["status"], "SUCCESS")
+        self.upstream.get_item.assert_not_called()
+
+    def test_query_of_a_failed_task_is_a_successful_call(self):
+        self.upstream.modify_price.return_value = {"status": "INVALID"}
+        self.call(dry_run=False)
+        for _ in range(3):
+            self.workflow.run_once()
+        result = self.query(request_id="req-1")
+        self.assertFalse(result["isError"])
+        self.assertEqual((result["structuredContent"]["code"], result["structuredContent"]["data"]["status"]),
+                         ("PRICE_UPDATE_REJECTED", "FAILED"))
+
+    def test_query_must_match_the_original_target_and_permissions(self):
+        self.call(dry_run=False)
+        for changes, code in (({"seller_sku": "other"}, "REQUEST_ID_CONFLICT"), ({"marketplace": "DE"}, "FORBIDDEN"),
+                              ({"shop": "H1-A1"}, "FORBIDDEN")):
+            with self.subTest(changes=changes):
+                result = self.query(**{"request_id": "req-1"} | changes)
+                self.assertEqual((result["isError"], result["structuredContent"]["code"]), (True, code))
+        self.assertEqual(self.query(request_id="unknown")["structuredContent"]["code"], "REQUEST_NOT_FOUND")
+        self.upstream.get_item.assert_not_called()
+
+    def test_legacy_direct_submission_can_still_be_checked(self):
+        self.pricing.update_price(self.access, **self.arguments(dry_run=False))
+        self.upstream.get_item.return_value = quote("42.99")
+        result = self.query(request_id="req-1")["structuredContent"]
+        self.assertEqual((result["code"], result["data"]["execution_status"]), ("PRICE_UPDATE_CONFIRMED", "CONFIRMED"))
+
+    def test_uncertain_storage_returns_protocol_error_then_resend_works(self):
+        for error in (CommitUncertain("secret-host"), DatabaseUnavailable("secret-host"), RuntimeError("secret-host")):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(self.workflow.store, "enqueue", side_effect=error):
+                body = self.post(dry_run=False)
+                self.assertNotIn("result", body)
+                self.assertEqual(body["error"]["code"], -32603)
+                self.assertIn("原请求编号", body["error"]["message"])
+                self.assertNotIn("secret-host", json.dumps(body))
+        self.assertFalse(self.call(dry_run=False)["isError"])
+        self.assertEqual(self.tasks(), 1)
+
+    def test_committed_but_unconfirmed_task_is_not_duplicated(self):
+        """任务其实已写入，只是没有收到数据库确认：先返回协议错误，重发后仍只有一个任务。"""
+        enqueue = self.workflow.store.enqueue
+
+        def lost_reply(*args):
+            enqueue(*args)
+            raise CommitUncertain("lost")
+
+        with patch.object(self.workflow.store, "enqueue", side_effect=lost_reply):
+            self.assertIn("error", self.post(dry_run=False))
+        self.assertEqual(self.call(dry_run=False)["structuredContent"]["code"], "OK")
+        self.drain()
+        self.assertEqual(self.tasks(), 1)
+        self.upstream.modify_price.assert_called_once()
+        self.receiver.post.assert_called_once()
 
     def test_rejected_requests_are_not_stored(self):
         for changes, code in (({"shop": "H1-A1"}, "FORBIDDEN"), ({"marketplace": "DE"}, "FORBIDDEN"),

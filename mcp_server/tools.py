@@ -54,7 +54,7 @@ _VALIDATORS = {name: Draft202012Validator(schema) for name, schema in _SCHEMAS.i
 def tool_definitions() -> list[types.Tool]:
     return [
         types.Tool(
-            name=_QUERY, description="读取当前 B2C 基础价，或用原请求编号回查改价",
+            name=_QUERY, description="读取当前 B2C 基础价，或用原请求编号查询改价的最终结论",
             inputSchema=_SCHEMAS[_QUERY],
         ),
         types.Tool(
@@ -85,7 +85,7 @@ def _log_call(access: ClientAccess, name: str, args: dict[str, object], started:
         dry_run=args.get("dry_run", True) if name == _UPDATE else None,
         old=data.get("old_price"), new=args.get("new_price"),
         price=data.get("current_price") if name == _QUERY else None,
-        code=result["code"] if result else None, status=data.get("execution_status"),
+        code=result["code"] if result else None, status=data.get("execution_status") or data.get("status"),
         submission_id=data.get("amazon_submission_id"), reason=result["message"] if result and not ok else None,
         error=fault_name(error) if error else None, at=_where(error) if error else None,
         cost_ms=round((perf_counter() - started) * 1000),
@@ -125,6 +125,10 @@ def _run_tool(
     if not validator.is_valid(arguments):
         return tool_result("INVALID_ARGUMENT", "请求字段或数据类型不符合工具契约")
     if name == _QUERY:
+        if workflow is not None and "request_id" in arguments:
+            saved = workflow.conclusion(**arguments)
+            if saved is not None:
+                return saved
         return service.get_price(access, **arguments)
     arguments = {"dry_run": True} | arguments
     if arguments["dry_run"]:
