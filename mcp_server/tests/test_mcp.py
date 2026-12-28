@@ -65,7 +65,7 @@ class ListenerSettingsTests(unittest.TestCase):
         env = self.environ | {
             "MCP_ENABLED": "false", "WORKFLOW_ENABLED": "true", "MCP_READ_ENABLED": "true",
             "MCP_WRITE_ENABLED": "true", "MCP_ALLOWED_SHOPS": "H4-A1", "MCP_ALLOWED_MARKETPLACES": "FR",
-            "PRECHECK_RETRY_DELAYS": "1, 4", "VERIFY_DELAYS": "1,2", "VERIFY_MAX_ATTEMPTS": "4",
+            "PRECHECK_RETRY_DELAYS": "1, 4", "VERIFY_DELAYS": "1,2",
             "VERIFY_TIMEOUT_SECONDS": "25", "RESULT_RETRY_DELAYS": "0.5",
         }
         del env["MCP_CLIENT_TOKEN"]
@@ -74,18 +74,27 @@ class ListenerSettingsTests(unittest.TestCase):
         policy = settings.workflow_policy
         self.assertEqual(policy.submission_retry_delays, (1, 4))
         self.assertEqual(policy.verification_delays, (1, 2))
-        self.assertEqual(policy.verification_attempts, 4)
         self.assertEqual(policy.verification_timeout, 25)
         self.assertEqual(policy.delivery_retry_delays, (0.5,))
         for key, value in (
             ("KAFKA_ENABLED", "true"), ("MCP_READ_ENABLED", "false"), ("RESULT_CALLBACK_ENABLED", "true"),
-            ("VERIFY_TIMEOUT_SECONDS", "nan"), ("VERIFY_MAX_ATTEMPTS", "0"), ("VERIFY_DELAYS", "1,,2"),
+            ("VERIFY_TIMEOUT_SECONDS", "nan"), ("VERIFY_DELAYS", "5,0"), ("VERIFY_DELAYS", "1,,2"),
             ("RESULT_RETRY_DELAYS", "-1"), ("WORKFLOW_ENABLED", "false"),
         ):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 load_settings(env | {key: value})
         with self.assertRaises(ValueError):
             load_settings(self.environ | {"RESULT_CALLBACK_ENABLED": "true"})
+
+    def test_retired_attempt_limit_is_rejected_with_instructions(self):
+        env = self.environ | {"WORKFLOW_ENABLED": "true", "MCP_READ_ENABLED": "true", "MCP_WRITE_ENABLED": "true",
+                              "MCP_ALLOWED_SHOPS": "H4-A1", "MCP_ALLOWED_MARKETPLACES": "FR"}
+        policy = load_settings(env).workflow_policy
+        self.assertEqual((policy.verification_delays, policy.verification_timeout), ((5, 5, 10, 60), 900))
+        for value in ("3", ""):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, "VERIFY_MAX_ATTEMPTS.*VERIFY_DELAYS.*VERIFY_TIMEOUT_SECONDS"):
+                load_settings(env | {"VERIFY_MAX_ATTEMPTS": value})
 
     def test_environment_can_override_bind_address_and_port(self):
         settings = load_settings(self.environ | {"MCP_BIND_HOST": "::1", "MCP_PORT": "8020"})

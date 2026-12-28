@@ -10,7 +10,7 @@ from .db.errors import TRANSIENT_NAMES, CommitUncertain
 from .db.pool import Pool
 from .db.tx import Tx, tx
 from .log_fields import log_outcome
-from .verification import effective_deadline, pause_delta
+from .verification import FINAL_CHECK_LEAD, effective_deadline, final_check_lead, pause_delta
 from .store import ExecutionStore, check_request
 
 
@@ -182,12 +182,25 @@ class WorkflowStore:
                     continue
                 if state is None:
                     continue
+                if state.outcome is None and state.verification_deadline is not None:
+                    # 隔离期间已到期的任务，恢复后仍先读一次价再下结论。
+                    state = replace(state, verification_deadline=max(
+                        state.verification_deadline, now + final_check_lead(timeout)))
                 db.execute("""
                     UPDATE pricing_tasks SET next_attempt_at=%s, verification_deadline=%s, precheck_observed_at=%s,
                         version=version+1, claim_token=NULL
                     WHERE client_id=%s AND request_id=%s
                 """, (now, state.verification_deadline, state.precheck_observed_at, client_id, state.task.request_id))
                 self.event(db, client_id, state.task.request_id, now, "FAULT", "RESUMED")
+
+    def extend_overdue(self, client_id: str, now: float, lead: float) -> int:
+        """服务启动后调用一次：停机期间到期或来不及再查的回查任务，顺延到还能读一次价。"""
+        with tx(self.pool) as db:
+            return db.execute("""
+                UPDATE pricing_tasks SET verification_deadline=%s, next_attempt_at=%s, resume_due=1, version=version+1
+                WHERE client_id=%s AND stage='VERIFY' AND verification_deadline<%s
+                  AND claim_token IS NULL AND paused_at IS NULL AND next_attempt_at IS NOT NULL
+            """, (now + lead, now, client_id, now + lead)).rowcount
 
     def fault(self, client_id: str, request_id: str, now: float, error: str, delays: tuple[float, ...], *, transient: bool,
         version: int, token: str | None,
@@ -262,7 +275,7 @@ class WorkflowStore:
         if kind not in {"ANY", "BUSINESS", "PRECHECK", "VERIFY", "DELIVERY", "NEW", "POST", "EXPIRED"}:
             raise ValueError("Invalid work stage")
         return db.execute("""
-            SELECT *, CASE WHEN stage='VERIFY' AND verification_deadline<=%s+1 THEN verification_deadline END
+            SELECT *, CASE WHEN stage='VERIFY' AND verification_deadline<=%s THEN verification_deadline END
                           AS urgent_deadline
             FROM pricing_tasks WHERE client_id=%s AND next_attempt_at<=%s
               AND claim_token IS NULL AND paused_at IS NULL
@@ -276,7 +289,7 @@ class WorkflowStore:
               ))
             ORDER BY urgent_deadline IS NULL, urgent_deadline ASC, next_attempt_at, request_id LIMIT 1
         """ + (" FOR UPDATE SKIP LOCKED" if claim else ""),
-            (now, client_id, now, kind, kind, kind, kind, kind, kind, now, paused)).fetchone()
+            (now + FINAL_CHECK_LEAD, client_id, now, kind, kind, kind, kind, kind, kind, now, paused)).fetchone()
 
     def reconcile_pauses(self, client_id: str, now: float) -> int:
         """每个未领取步骤只计算一次暂停影响；已领取的步骤保留租约直到回写。"""
@@ -333,7 +346,7 @@ class WorkflowStore:
         if verifying:
             deadline += paused - state.paused_seconds
             remaining = max(0, deadline - now)
-            if remaining and state.verification_attempts < policy.verification_attempts:
+            if remaining:
                 if window or row["paused_at"] is not None:
                     immediate = True
                     due = now

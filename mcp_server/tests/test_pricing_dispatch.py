@@ -155,7 +155,7 @@ class DispatchTests(WorkflowCase):
         self.upstream.get_item.side_effect = read
         self.upstream.modify_price.side_effect = post
         self.receiver.post.side_effect = deliver
-        self.start(concurrency=5, get_rps=5, post_rps=2, result_rps=2, verification_delays=(0,))
+        self.start(concurrency=5, get_rps=5, post_rps=2, result_rps=2, verification_delays=(0, 1))
         for i in range(7):
             self.enqueue(i)
         # Completed reads can make POST work eligible within the same tick.
@@ -187,7 +187,8 @@ class DispatchTests(WorkflowCase):
         self.assertEqual(self.dispatch._order(heads, 100)[0], "VERIFY")
         self.dispatch.waiting.pop("VERIFY")
         self.assertEqual(self.dispatch._order(heads, 102)[0], "NEW")
-        heads["VERIFY"] = (100, 102.5)
+        # 到期前的最后一查不能被积压的预查挤掉。
+        heads["VERIFY"] = (100, 111)
         self.assertEqual(self.dispatch._order(heads, 102)[0], "VERIFY")
 
     def test_slow_callback_does_not_hold_pricing_slot(self):

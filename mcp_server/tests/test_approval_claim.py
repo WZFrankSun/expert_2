@@ -100,7 +100,7 @@ class ApprovalTests(PricingCase):
         workflow = PricingWorkflow(self.service, self.access, clock=lambda: now)
         workflow.enqueue(self.task("waiting"))
         # Wait while the direct owner is inside its verification window, then fail as locked.
-        for now in (t0, t0 + 61):
+        for now in (t0, t0 + 901):
             self.assertTrue(workflow.run_once())
         self.assertEqual(workflow.get("waiting").outcome["code"], "LISTING_LOCKED")
         self.http.get_item.return_value = quote("42.99")

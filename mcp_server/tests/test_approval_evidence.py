@@ -118,7 +118,7 @@ class EvidenceTests(PricingCase):
         self.service = PricingService(self.http, self.store, clock=lambda: now)
         worker = PricingWorkflow(self.service, self.access, clock=lambda: now)
         worker.enqueue(PricingTask(**self.target, request_id="r", approval_id="a", operator_id="o", new_price="42.99"))
-        for now in (0, 5, 10, 20):
+        for now in (0, 5, 10, 20, 900):
             self.assertTrue(worker.run_once())
         admin = TaskAdmin(self.service, self.access, can_resend=False, clock=lambda: now)
         with self.assertRaises(ValueError):

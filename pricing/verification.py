@@ -2,6 +2,7 @@
 from concurrent.futures import Future
 from contextlib import contextmanager
 from hashlib import sha256
+from math import ceil
 import os
 from pathlib import Path
 from threading import Thread
@@ -10,6 +11,14 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .workflow import WorkflowPolicy
+
+
+# 到期前最后一次回查的提前量（秒），须大于一次读价的超时时间。
+FINAL_CHECK_LEAD = 10.0
+
+
+def final_check_lead(timeout: float) -> float:
+    return min(FINAL_CHECK_LEAD, timeout / 2)
 
 
 def effective_deadline(t0: float, paused: float, timeout: float) -> float:
@@ -62,13 +71,23 @@ def pause_delta(intervals, since, now, ready, t0, finished, deadline):
     return total, verification, active
 
 
-def verification_due(t0: float, attempts: int, paused: float, policy: "WorkflowPolicy") -> float | None:
-    if attempts >= policy.verification_attempts:
-        return None
+def verification_due(t0: float, attempts: int, paused: float, policy: "WorkflowPolicy") -> float:
     delays = policy.verification_delays
     count = attempts + 1
     elapsed = sum(delays[:count]) + max(0, count - len(delays)) * delays[-1]
     return t0 + paused + elapsed
+
+
+def next_check(t0: float, attempts: int, paused: float, policy: "WorkflowPolicy", now: float, deadline: float) -> float:
+    """读价后仍无结论时的下一次执行时间；到期前固定留一次回查，之后只等截止。"""
+    last = deadline - final_check_lead(policy.verification_timeout)
+    if now >= last:
+        return deadline
+    due = verification_due(t0, attempts, paused, policy)
+    step = policy.verification_delays[-1]
+    if due < now and attempts + 1 >= len(policy.verification_delays):
+        due += ceil((now - due) / step) * step  # 跳过错过的节点，不连续补查
+    return min(max(due, now), last)
 
 
 class ReadGuard:

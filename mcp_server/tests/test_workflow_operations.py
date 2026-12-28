@@ -117,7 +117,7 @@ class OperationsTests(WorkflowCase):
     def test_unknown_review_requires_evidence_and_keeps_original_outcome(self):
         self.workflow.enqueue(self.task)
         self.assertEqual(self.admin().tasks("unfinished", older_than=5), [])
-        for delay in (0, 2, 5, 10):
+        for delay in (0, 2, 5, 10, 43):
             state = self.run_step(delay)
         original = state.outcome
         self.assertEqual(original["status"], "UNKNOWN")
@@ -249,7 +249,7 @@ class OperationsTests(WorkflowCase):
 
     def test_unresolved_age_does_not_unlock_and_rejection_must_match_submission(self):
         self.workflow.enqueue(self.task)
-        for delay in (0, 2, 5, 10, 0):
+        for delay in (0, 2, 5, 10, 43, 0):
             self.run_step(delay)
         self.now += 999999
         admin = self.admin()

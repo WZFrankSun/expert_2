@@ -62,7 +62,7 @@ class ResumeTests(WorkflowCase):
         self.tick(310)
         state = self.tick(320)
         self.assertEqual(starts, [5, 308, 320])
-        self.assertEqual(state.outcome["status"], "UNKNOWN")
+        self.assertIsNone(state.outcome)
         self.upstream.modify_price.assert_called_once()
 
     def test_union_and_two_intervals(self):
@@ -81,7 +81,7 @@ class ResumeTests(WorkflowCase):
         self.assertEqual((state.paused_seconds, state.verification_deadline), (28, 88))
         self.assertEqual(state.verification_attempts, 2)
 
-    def test_last_attempt_consumed_once(self):
+    def test_resume_reads_once_then_returns_to_schedule(self):
         self.submit()
         self.tick(5)
         self.tick(10)
@@ -89,7 +89,7 @@ class ResumeTests(WorkflowCase):
         self.resume(14)
         state = self.tick(14)
         self.assertEqual(state.verification_attempts, 3)
-        self.assertEqual(state.outcome["status"], "UNKNOWN")
+        self.assertEqual((state.outcome, state.next_attempt_at), (None, 33))
 
     def test_cap_before_submit(self):
         ControlStore(self.pool).set_paused(True, "ops")

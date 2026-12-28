@@ -102,7 +102,7 @@ class WorkflowHttpTest(MySQLTestCase):
         pricing = PricingService(SpHttpClient(settings.sp_base_url, settings.sp_api_key), self.execution_store())
         result_client = ResultHttpClient(f"{base_url}/pricing-results", token="mock-callback-token")
         workflow = PricingWorkflow(pricing, settings.access, result_client, policy=WorkflowPolicy(
-            verification_delays=(0.01,), verification_attempts=2, verification_timeout=5.0,
+            verification_delays=(0.01,), verification_timeout=5.0,
             delivery_retry_delays=(0.01,),
         ))
         workflow.enqueue(PricingTask(
@@ -115,7 +115,7 @@ class WorkflowHttpTest(MySQLTestCase):
             settings = load_settings(env | {
                 "WORKFLOW_ENABLED": "true", "RESULT_CALLBACK_ENABLED": "true",
                 "RESULT_CALLBACK_URL": f"{base_url}/pricing-results", "RESULT_CALLBACK_TOKEN": "mock-callback-token",
-                "VERIFY_DELAYS": "0.01", "VERIFY_MAX_ATTEMPTS": "2", "VERIFY_TIMEOUT_SECONDS": "5",
+                "VERIFY_DELAYS": "0.01", "VERIFY_TIMEOUT_SECONDS": "5",
                 "RESULT_RETRY_DELAYS": "0.01", "MCP_ENABLED": "false",
             })
             app = build_app(settings)
