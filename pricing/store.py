@@ -1,4 +1,5 @@
 import json
+import logging
 from pathlib import Path
 from dataclasses import astuple, dataclass
 from datetime import UTC, datetime
@@ -13,6 +14,7 @@ from .db.tx import Tx, retry_on_deadlock, tx
 
 
 _ACTIVE = {"PRECHECK", "SUBMITTING", "SUBMITTED", "UNKNOWN"}
+_LOG = logging.getLogger(__name__)
 _DUPLICATE_KEY = 1062
 # executions 含生成列 active_guard，INSERT 必须写出列名。
 _EXEC_COLUMNS = ("client_id, request_id, fingerprint, shop, shop_code, seller_sku, marketplace, marketplace_id, "
@@ -344,7 +346,47 @@ class ExecutionStore:
             ExecutionStore._audit(db, client_id, request_id, "FAILED", payload, when)
         return bool(changed)
 
-    def _put(self, db, client_id, request_id, expected_status, status, result, retry_precheck,
+    @staticmethod
+    def release_unresolved(
+        db: Tx, client_id: str, request_id: str, fingerprint: str, *, manual: bool = False,
+    ) -> str:
+        """结束未决提交对商品的占用。执行状态保持未核实，原审批保持已使用，不能再次提交。
+
+        返回 RELEASED（本次释放）、FREE（没有可释放的占用）或 FINAL（已有真实结论，未改动，调用方应改用该结论）。
+        自动收尾发生在截止时间或故障上限之后，远超提交超时，此时的 SUBMITTING 按提交结果不明处理；人工释放不接受 SUBMITTING。
+        """
+        row = ExecutionStore._find(db, client_id, request_id, lock=True)
+        if row is None or row["fingerprint"] != fingerprint:
+            return "FREE"
+        if row["status"] not in _ACTIVE:
+            return "FINAL"
+        if row["status"] == "SUBMITTING" and not manual:
+            record = _record(row)
+            ExecutionStore._put(db, client_id, request_id, "SUBMITTING", "UNKNOWN", {
+                "ok": False, "code": "PRICE_UPDATE_UNKNOWN", "message": "提交结果未确认", "retryable": False,
+                "data": {**record.result["data"], "execution_status": "UNKNOWN"},
+            }, False)
+        owner, when = (client_id, request_id), datetime.now(UTC).isoformat()
+        changed = db.execute("""
+            UPDATE executions SET occupied=0, updated_at=%s
+            WHERE client_id=%s AND request_id=%s AND occupied=1 AND retry_precheck=0
+              AND status IN ('SUBMITTED','UNKNOWN')
+        """, (when, *owner)).rowcount
+        if not changed:
+            return "FREE"
+        ledger = db.execute("""
+            UPDATE approval_executions SET pending=0, consumption='CONSUMED', updated_at=%s
+            WHERE client_id=%s AND request_id=%s AND pending=1 AND (stage IN ('SENT','UNKNOWN') OR %s)
+        """, (when, *owner, not manual)).rowcount
+        if ledger != 1:
+            if manual:
+                raise RuntimeError("Approval history does not match the unresolved submission")
+            # 不能因台账缺失让任务永远没有结论；台账异常会让该商品的后续审批转人工核实。
+            _LOG.critical("自动释放商品时审批台账不一致 request_id=%r", request_id)
+        return "RELEASED"
+
+    @staticmethod
+    def _put(db, client_id, request_id, expected_status, status, result, retry_precheck,
              known_not_submitted=False) -> bool:
         """仅在当前状态和占用条件匹配时更新执行状态，并同步审批证据和审计。"""
         when = datetime.now(UTC).isoformat()
@@ -358,7 +400,7 @@ class ExecutionStore:
         if changed:
             stage, evidence = approval.classify(expected_status, status, known_not_submitted)
             approval.record_evidence(db, client_id, request_id, stage, evidence)
-            self._audit(db, client_id, request_id, status, payload, when)
+            ExecutionStore._audit(db, client_id, request_id, status, payload, when)
         return bool(changed)
 
     def start_ready(self, client_id, task, guard):

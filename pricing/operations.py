@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime
 from math import isfinite
 from time import time
 
@@ -252,18 +252,7 @@ class TaskAdmin:
             state = self._task(db, request_id, lock=True)
             if (state.outcome or {}).get("status") != "UNKNOWN":
                 raise ValueError("Release requires an UNKNOWN outcome")
-            owner = self.client, request_id
-            changed = db.execute("""
-                UPDATE executions SET occupied=0, updated_at=%s
-                WHERE client_id=%s AND request_id=%s AND fingerprint=%s AND occupied=1 AND retry_precheck=0
-                  AND status IN ('SUBMITTED','UNKNOWN')
-            """, (datetime.now(UTC).isoformat(), *owner, state.task.normalized()[2])).rowcount
-            if changed != 1:
+            if self.service.store.release_unresolved(
+                    db, self.client, request_id, state.task.normalized()[2], manual=True) != "RELEASED":
                 raise ValueError("No unresolved listing to release")
-            ledger = db.execute("""
-                UPDATE approval_executions SET pending=0, consumption='CONSUMED', updated_at=%s
-                WHERE client_id=%s AND request_id=%s AND pending=1 AND stage IN ('SENT','UNKNOWN')
-            """, (datetime.now(UTC).isoformat(), *owner)).rowcount
-            if ledger != 1:
-                raise RuntimeError("Approval history does not match the unresolved submission")
             self.store.event(db, self.client, request_id, self.clock(), "RELEASE", "RELEASED", evidence, actor)

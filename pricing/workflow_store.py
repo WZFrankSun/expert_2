@@ -367,20 +367,24 @@ class WorkflowStore:
         return 1
 
     def _pause_limit(self, db, row, state, now):
-        """暂停总时长达到上限时，把未完成任务转为 UNKNOWN/FAILED 并安排回传，返回写入的最终结论。"""
+        """暂停总时长达到上限时，把未完成任务转为 UNKNOWN/FAILED、释放商品并安排回传，返回写入的最终结论。"""
         task, target, fingerprint = state.task.normalized()
         owner = state.client_id, task.request_id
         if row["execution"] in _FINAL_RESULTS:
             return None
         submitted = row["execution"] in {"SUBMITTING", "SUBMITTED", "UNKNOWN"} or state.submission_t0 is not None
         status = "UNKNOWN" if submitted else "FAILED"
-        message = "系统暂停超限，提交结果待核实" if submitted else "系统暂停超限，需重新确认"
+        message = ("接口故障超过时限，未能确认调价结果，请核对现价后再调价" if submitted
+                   else "接口故障超过时限，未提交改价，请重新确认后下发")
         data = json.loads(row["receipt"])["data"] if row["receipt"] else {"request_id": task.request_id}
         result = dict(ok=False, retryable=False, code="SYSTEM_PAUSE_LIMIT", message=message, data=data)
         if not submitted and not ExecutionStore.close_precheck(
                 db, *owner, fingerprint, target, result, approval_id=task.approval_id,
                 close_ready=state.post_epoch is not None):
             return None  # 单独的 MCP 持有者仍在执行自己的预查，不能在这里关闭它。
+        freed = submitted and self._release(db, state)
+        if freed == "FINAL":
+            return None  # 读取期间已有真实结论，由下一步采用。
         outcome = dict(request_id=task.request_id, shop=task.shop, seller_sku=task.seller_sku,
                        marketplace=task.marketplace, old_price=data.get("old_price"), target_price=task.new_price,
                        currency=data.get("currency"), actual_price=None, actual_currency=None, checked_at=None,
@@ -393,6 +397,8 @@ class WorkflowStore:
                     now if self.callback_enabled else None, *owner))
         self.event(db, *owner, now, "PAUSE_LIMIT", status, result["code"])
         self.event(db, *owner, now, "OUTCOME", status)
+        if freed == "RELEASED":
+            self.event(db, *owner, now, "RELEASE", "RELEASED", "AUTO")
         return outcome
 
     def probe_target(self, access):
@@ -510,9 +516,12 @@ class WorkflowStore:
 
     def save(
         self, state: TaskState, *, exhausted: ToolResult | None = None,
-        event: tuple[float, str, str, str | None] | None = None,
+        event: tuple[float, str, str, str | None] | None = None, release: bool = False,
     ) -> bool:
-        """带版本与 token 条件地保存任务状态；若 P1 重试耗尽则同事务关闭执行记录。"""
+        """带版本与 token 条件地保存任务状态；若 P1 重试耗尽则同事务关闭执行记录。
+
+        release=True 时同事务释放未决提交占用的商品。返回 False 表示须重新读取执行记录后再决定。
+        """
         with tx(self.pool) as db:
             row = self.find(db, state.client_id, state.task.request_id, lock=True)
             if (row is None or row["version"] != state.version or row["claim_token"] != state.token
@@ -524,6 +533,9 @@ class WorkflowStore:
                     db, state.client_id, task.request_id, fingerprint, target, exhausted, approval_id=task.approval_id,
                 ):
                     return False
+            freed = release and self._release(db, state)
+            if freed == "FINAL":
+                return False
             cursor = db.execute("""
                 UPDATE pricing_tasks SET next_attempt_at = %s, submission_attempts = %s, verification_attempts = %s,
                     fault_version=CASE WHEN (verification_deadline IS NULL AND %s IS NOT NULL)
@@ -551,4 +563,11 @@ class WorkflowStore:
                 self.event(db, state.client_id, state.task.request_id, self._clock(), "FAULT", "RESUMED")
             if event is not None:
                 self.event(db, state.client_id, state.task.request_id, *event)
+            if freed == "RELEASED":
+                self.event(db, state.client_id, state.task.request_id, self._clock(), "RELEASE", "RELEASED", "AUTO")
             return True
+
+    @staticmethod
+    def _release(db: Tx, state: TaskState) -> str:
+        task, _, fingerprint = state.task.normalized()
+        return ExecutionStore.release_unresolved(db, state.client_id, task.request_id, fingerprint)

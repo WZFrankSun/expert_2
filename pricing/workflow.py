@@ -436,9 +436,9 @@ class PricingWorkflow:
             self.store.save(replace(state, next_attempt_at=min(max(due, result["data"].get("retry_at", now)), deadline)))
 
     def _verification_timeout(self, state: TaskState, result: ToolResult) -> None:
-        """到截止时间仍无法确认时，以 UNKNOWN 结束并保留占用等待人工核对。"""
+        """到截止时间仍无法确认时，以 UNKNOWN 结束并释放商品，不自动重新提交。"""
         self._finish(state, {
-            **result, "code": "PRICE_VERIFICATION_TIMEOUT", "message": "达到回查上限，调价结果待核实",
+            **result, "code": "PRICE_VERIFICATION_TIMEOUT", "message": "规定时间内未确认目标价生效，请核对现价后再调价",
         }, "UNKNOWN")
 
     @staticmethod
@@ -498,10 +498,11 @@ class PricingWorkflow:
             next_attempt_at=self._clock() if enabled else None,
         )
         exhausted = result if status == "FAILED" and result["retryable"] else None
-        if self.store.save(finished, exhausted=exhausted, event=(self._clock(), "OUTCOME", status, None)):
+        if self.store.save(finished, exhausted=exhausted, event=(self._clock(), "OUTCOME", status, None),
+                           release=status == "UNKNOWN"):
             log_outcome(outcome)
         else:
-            # 并发 MCP 领取已抢先改变状态；下一步读取对方回执，而不是发布过期失败结论。
+            # 执行记录已被抢先改变（并发领取或已有真实结论）；下一步读取它，而不是发布过期结论。
             self.store.save(replace(state, next_attempt_at=self._clock() + _IDLE_INTERVAL))
 
     def _deliver(self, state: TaskState, outcome: dict[str, object], permit=None) -> None:

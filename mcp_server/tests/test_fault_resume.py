@@ -108,13 +108,33 @@ class ResumeTests(WorkflowCase):
         self.boot()
         self.resume(1802, "DB")
         state = self.tick(1802)
-        self.assertEqual(state.outcome["status"], "UNKNOWN")
+        self.assertEqual((state.outcome["status"], state.outcome["code"]), ("UNKNOWN", "SYSTEM_PAUSE_LIMIT"))
         self.assertEqual(state.verification_attempts, 0)
-        self.upstream.get_item.return_value = quote("42.99")
-        result = self.pricing.get_price(self.access, shop=self.task.shop, seller_sku=self.task.seller_sku,
-                                        marketplace=self.task.marketplace, request_id=self.task.request_id)
-        self.assertEqual(result["data"]["execution_status"], "CONFIRMED")
+        # 商品已释放，但原审批不能再次使用。
+        self.assertIsNone(self.pricing.store.listing_hold(self.task.normalized()[1], self.now, 60))
+        again = replace(self.task, request_id="again")
+        self.assertEqual(self.pricing.update_price(self.access, **asdict(again), dry_run=False)["code"], "APPROVAL_CONSUMED")
         self.upstream.modify_price.assert_called_once()
+
+    def test_pause_limit_frees_a_submission_whose_receipt_was_never_saved(self):
+        self.submit()
+        self.direct("UPDATE executions SET status='SUBMITTING'")
+        self.direct("UPDATE approval_executions SET stage='SUBMITTING', consumption='LOCKED'")
+        self.pause(5)
+        state = self.tick(1805)
+        self.assertEqual((state.outcome["status"], state.outcome["code"]), ("UNKNOWN", "SYSTEM_PAUSE_LIMIT"))
+        self.assertEqual(self.direct("SELECT status, occupied FROM executions")[0][:], ("UNKNOWN", 0))
+        self.assertEqual(self.direct("SELECT stage, pending, consumption FROM approval_executions")[0][:],
+                         ("UNKNOWN", 0, "CONSUMED"))
+
+    def test_pause_limit_keeps_a_result_confirmed_meanwhile(self):
+        self.submit()
+        self.pause(5)
+        self.tick(1804)
+        self.upstream.get_item.return_value = quote("42.99")
+        self.pricing.get_price(self.access, shop=self.task.shop, seller_sku=self.task.seller_sku,
+                               marketplace=self.task.marketplace, request_id=self.task.request_id)
+        self.assertEqual(self.tick(1805).outcome["status"], "CONFIRMED")
 
     def test_expired_before_outage_not_revived(self):
         self.submit()

@@ -12,6 +12,7 @@ from dbcase import MySQLTestCase
 from integrations.result_http import ResultHttpClient
 from integrations.sp_http import SpHttpClient, UpstreamError
 from pricing.service import ClientAccess, PricingService
+from pricing.store import ExecutionStore
 from pricing.workflow import PricingWorkflow, WorkflowPolicy
 from pricing.workflow_store import PricingTask
 from pricing.db.tx import tx
@@ -53,6 +54,11 @@ class WorkflowCase(MySQLTestCase):
         self.now += after
         self.assertTrue(self.workflow.run_once())
         return self.workflow.get(self.task.request_id)
+
+    @staticmethod
+    def legacy_unresolved():
+        """旧版本留下的未决任务：结论为 UNKNOWN，商品仍被占用，只能人工释放。"""
+        return patch.object(ExecutionStore, "release_unresolved", lambda *args, **kwargs: "FREE")
 
 
 class WorkflowTests(WorkflowCase):

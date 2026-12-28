@@ -20,7 +20,6 @@ from pricing.control_store import SubmissionGuard  # noqa: E402
 from pricing.db.errors import DatabaseUnavailable, Kind, PoolClosed, classify  # noqa: E402
 from pricing.db.instance_lock import InstanceLock  # noqa: E402
 from pricing.db.pool import open_connection  # noqa: E402
-from pricing.operations import TaskAdmin  # noqa: E402
 
 # 流程中三次关键写入对应的报文特征。
 ENQUEUE = rb"INSERT INTO pricing_tasks"
@@ -54,16 +53,6 @@ class NetworkCase(FaultFlowCase):
 
     def snapshot(self):
         return [self.direct(sql) for sql in STATE]
-
-    def recheck(self):
-        """网络或进程中断后的 UNKNOWN：占用和审批都保留，人工复核只读价格即可确认。"""
-        rid = self.task.request_id
-        self.assertEqual(self.direct("SELECT status, occupied FROM executions"), (("UNKNOWN", 1),))
-        self.assertEqual(self.direct("SELECT consumption, pending FROM approval_executions"), (("LOCKED", 1),))
-        self.assertEqual(TaskAdmin(self.pricing, self.access).recheck(rid, "ops")["status"], "CONFIRMED")
-        self.assertEqual(self.direct("SELECT status, occupied FROM executions"), (("CONFIRMED", 0),))
-        self.assertEqual(self.direct("SELECT consumption, pending FROM approval_executions"), (("CONSUMED", 0),))
-        self.assertEqual(len(self.posts), 1)
 
     def takeover(self):
         """新实例接管：独立网络、独立连接池和独立本地目录，与旧实例只共用数据库。"""
@@ -111,14 +100,10 @@ class OutageTests(NetworkCase):
         self.enqueue()
         state = self.drive(on_step=lambda step: self.proxy.restore() if step == 8 else None)
         self.assertEqual(len(self.posts), 1)
-        self.assertIsNotNone(state.outcome)
-        if state.outcome["status"] == "UNKNOWN":
-            self.recheck()
-        else:
-            self.check(state)
+        self.check(state)
 
     def test_restart_during_the_outage(self):
-        """POST 后数据库断开且进程丢失：故障期间无法启动，恢复后启动转为 UNKNOWN，不再次提交。"""
+        """POST 后数据库断开且进程丢失：故障期间无法启动，恢复后重新回查并得出结论，不再次提交。"""
         accept = self.accept
 
         def cut_after_post(*args):
@@ -135,8 +120,8 @@ class OutageTests(NetworkCase):
         self.proxy.restore()
         self.restart()
         state = self.drive()
-        self.assertEqual((state.outcome["status"], len(self.posts)), ("UNKNOWN", 1))
-        self.recheck()
+        self.assertEqual(len(self.posts), 1)
+        self.check(state)
 
     def test_database_and_instance_lock_lost_together(self):
         """数据库断开同时失锁：关闭连接池后，即使网络恢复，旧实例也不再写入或提交。"""
@@ -219,9 +204,11 @@ class LateWriterTests(NetworkCase):
     def test_late_receipt_does_not_overwrite_the_successor(self):
         self.enqueue()
         state, settled = self.late("modify_price", self.accept)
-        self.assertEqual((state.outcome["status"], len(self.posts)), ("UNKNOWN", 1))
+        self.assertEqual((state.outcome["status"], state.delivery_status), ("CONFIRMED", "DELIVERED"))
+        self.assertEqual(len(self.posts), 1)
         self.assertEqual(self.snapshot(), settled, "旧线程的迟到回执改动了接管后的状态")
-        self.recheck()
+        self.assertEqual(self.direct("SELECT status, occupied FROM executions"), (("CONFIRMED", 0),))
+        self.assertEqual(self.direct("SELECT consumption, pending FROM approval_executions"), (("CONSUMED", 0),))
 
     def test_late_verification_does_not_overwrite_the_successor(self):
         self.enqueue()

@@ -9,6 +9,7 @@ from unittest.mock import patch
 from mcp_server.admin import main
 from pricing.contract import format_money
 from pricing.operations import TaskAdmin
+from pricing.store import ExecutionStore
 from test_workflow import WorkflowCase, quote
 
 
@@ -52,14 +53,58 @@ class ListingQueueTests(ListingCase):
         self.assertEqual(self.workflow.get("req-b").submission_attempts, 0)
         self.assertEqual(self.upstream.modify_price.call_count, 2)
 
-    def test_waiter_fails_locked_once_owner_needs_manual_review(self):
+    def test_waiter_submits_after_owner_times_out(self):
         self.applies = False
         self.workflow.enqueue(self.first)
         self.workflow.enqueue(self.second)
-        self.drive(10)
-        # The owner still has verification attempts left (2/5/10 s schedule): wait, do not fail.
+        self.drive(55)
         self.assertIsNone(self.workflow.get("req-b").outcome)
-        self.drive(120)
+        self.assertEqual(self.upstream.modify_price.call_count, 1)
+        self.applies = True
+        self.drive(15)
+        self.assertEqual(self.outcome("req-a"), ("UNKNOWN", "PRICE_VERIFICATION_TIMEOUT"))
+        self.assertEqual(self.outcome("req-b")[0], "CONFIRMED")
+        self.assertEqual(self.upstream.modify_price.call_count, 2)
+
+    def test_timeout_releases_listing_and_keeps_approval_consumed(self):
+        self.applies = False
+        self.workflow.enqueue(self.first)
+        self.drive(62)
+        self.assertEqual(self.outcome("req-a"), ("UNKNOWN", "PRICE_VERIFICATION_TIMEOUT"))
+        self.assertEqual([(e["status"], e["detail"]) for e in self.admin().history("req-a") if e["kind"] == "RELEASE"],
+                         [("RELEASED", "AUTO")])
+        self.applies = True
+        self.workflow.enqueue(self.second)
+        self.drive(5)
+        self.assertEqual(self.outcome("req-b")[0], "CONFIRMED")
+        self.workflow.enqueue(replace(self.first, request_id="req-c"))
+        self.drive(2)
+        self.assertEqual(self.outcome("req-c"), ("REJECTED", "APPROVAL_CONSUMED"))
+        self.assertEqual(self.upstream.modify_price.call_count, 2)
+
+    def test_timeout_reports_the_real_result_when_already_confirmed(self):
+        self.applies = False
+        self.workflow.enqueue(self.first)
+        self.drive(55)
+        release = ExecutionStore.release_unresolved
+
+        def confirmed_first(db, client_id, request_id, *args, **kwargs):
+            db.execute("UPDATE executions SET status='CONFIRMED', occupied=0, "
+                       "result=JSON_SET(result, '$.data.execution_status', 'CONFIRMED') WHERE request_id=%s", (request_id,))
+            return release(db, client_id, request_id, *args, **kwargs)
+
+        with patch.object(ExecutionStore, "release_unresolved", confirmed_first):
+            self.drive(8)
+        self.assertEqual(self.outcome("req-a")[0], "CONFIRMED")
+        self.upstream.modify_price.assert_called_once()
+
+    def test_waiter_fails_locked_behind_a_legacy_unresolved_owner(self):
+        self.applies = False
+        self.workflow.enqueue(self.first)
+        with self.legacy_unresolved():
+            self.drive(62)
+        self.workflow.enqueue(self.second)
+        self.drive(5)
         self.assertEqual(self.outcome("req-a"), ("UNKNOWN", "PRICE_VERIFICATION_TIMEOUT"))
         self.assertEqual(self.outcome("req-b"), ("FAILED", "LISTING_LOCKED"))
         self.assertEqual(self.workflow.get("req-b").submission_attempts, 0)
@@ -86,7 +131,8 @@ class ListingReleaseTests(ListingCase):
         super().setUp()
         self.applies = False
         self.workflow.enqueue(self.first)
-        self.drive(90)
+        with self.legacy_unresolved():
+            self.drive(90)
         self.assertEqual(self.outcome("req-a"), ("UNKNOWN", "PRICE_VERIFICATION_TIMEOUT"))
         self.applies = True
 
