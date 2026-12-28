@@ -88,10 +88,10 @@ class LoadTests(unittest.TestCase):
     def test_mixed_with_mcp(self):
         report = run_batch(100, 10, mcp=10)
         _save("load-100-c10-mcp10", report)
-        self.assertEqual(report["mcp_results"].count("SUBMITTED"), 10)
-        self.assertEqual(report["mcp_posts"], 10)
-        # MCP calls run on caller threads, outside the workflow pool, but share the same request limits.
-        report = dict(report, concurrency=report["concurrency"] + 10)
+        # Every MCP request is accepted twice, then submitted and delivered once by the same workflow pool.
+        self.assertEqual([(r["ok"], r["code"]) for r in report["mcp_results"]], [(True, "OK")] * 20)
+        self.assertEqual((len(report["records"]), report["price_posts"]), (110, 110))
+        self.assertEqual((report["confirmed"], report["lost"], report["duplicates"]), (110, 0, 0))
         self.assertPasses(report, submit_limit=None, deliver_limit=None)
 
     @unittest.skipUnless(os.environ.get("LOAD_GRADIENTS") == "1", "set LOAD_GRADIENTS=1 (about 45 minutes)")

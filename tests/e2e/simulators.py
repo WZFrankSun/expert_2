@@ -58,6 +58,8 @@ class World:
             item = self.product(shop_code, marketplace_id, sku)
             if item is None or item["behavior"] == "missing":
                 return 404, {"code": 404, "message": "listing not found", "data": None}
+            if item["behavior"] == "shop_disabled":
+                return 200, {"code": 20001, "msg": "店铺状态为 disabled，只有 'active' 的店铺可以调用", "data": None}
             item["reads"] += 1
             if item["behavior"] == "flaky_read" and item["reads"] <= 2:
                 return 503, {"code": 503, "message": "temporary failure", "data": None}
@@ -87,7 +89,7 @@ class World:
             self.posts.append(dict(at=start, done=start, sku=sku, price=price, submission=submission))
             item = self.product(body["shop_code"], body["marketplace_id"], sku)
             behavior = item["behavior"]
-            if behavior not in ("invalid", "issue", "stuck"):
+            if behavior not in ("invalid", "refused", "issue", "stuck"):
                 item["pending"].append((start + self.post_delay + self.effect_delay, price))
             if behavior == "issue":
                 item["issues"].append(dict(severity="ERROR", code="90220", message="price rejected",
@@ -101,6 +103,9 @@ class World:
             return 502, {"code": 502, "message": "bad gateway", "data": None}
         if behavior == "invalid":
             return 200, {"code": 0, "message": "ok", "data": {"status": "INVALID", "submissionId": None, "issues": [
+                dict(severity="ERROR", code="4000003", message="invalid price", attributeNames=["purchasable_offer"])]}}
+        if behavior == "refused":  # 刊登平台把 Amazon 的拒绝包装成 HTTP 200 加业务错误码
+            return 200, {"code": 70001, "msg": "Amazon 返回 400", "data": {"http_status": 400, "issues": [
                 dict(severity="ERROR", code="4000003", message="invalid price", attributeNames=["purchasable_offer"])]}}
         return 200, {"code": 0, "message": "ok", "data": {"status": "ACCEPTED", "submissionId": submission, "issues": [],
                                                           "old_price": item["price"], "new_price": price}}
