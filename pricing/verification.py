@@ -21,6 +21,11 @@ def final_check_lead(timeout: float) -> float:
     return min(FINAL_CHECK_LEAD, timeout / 2)
 
 
+def catch_up_step(get_rps: int) -> float:
+    """大量任务同时到期时，相邻两条截止时间错开的秒数：按读价限速的一半排队，保证每条都能先读到一次价。"""
+    return 2 / get_rps
+
+
 def effective_deadline(t0: float, paused: float, timeout: float) -> float:
     return t0 + timeout + paused
 

@@ -161,7 +161,7 @@ class WorkflowStore:
         return replace(state, verification_deadline=now + timeout,
                        precheck_observed_at=observed if isinstance(observed, str) else None)
 
-    def resume_storage_faults(self, client_id: str, now: float, timeout: float) -> None:
+    def resume_storage_faults(self, client_id: str, now: float, timeout: float, step: float) -> None:
         """恢复最近一次持久化阶段，不重放已经完成的提交。"""
         with tx(self.pool) as db:
             rows = db.execute(f"""
@@ -175,6 +175,7 @@ class WorkflowStore:
                   AND f.status='ISOLATED' AND f.detail IN ({", ".join(["%s"] * len(TRANSIENT_NAMES))})
                 FOR UPDATE OF t
             """, (client_id, *TRANSIENT_NAMES)).fetchall()
+            slot = now + final_check_lead(timeout)
             for row in rows:
                 try:
                     state = self._resume_state(row, now, timeout)
@@ -182,10 +183,11 @@ class WorkflowStore:
                     continue
                 if state is None:
                     continue
-                if state.outcome is None and state.verification_deadline is not None:
-                    # 隔离期间已到期的任务，恢复后仍先读一次价再下结论。
-                    state = replace(state, verification_deadline=max(
-                        state.verification_deadline, now + final_check_lead(timeout)))
+                if (state.outcome is None and state.verification_deadline is not None
+                        and state.verification_deadline < slot):
+                    # 隔离期间已到期的任务，恢复后仍先读一次价再下结论；多条同时到期时依次错开。
+                    state = replace(state, verification_deadline=slot)
+                    slot += step
                 db.execute("""
                     UPDATE pricing_tasks SET next_attempt_at=%s, verification_deadline=%s, precheck_observed_at=%s,
                         version=version+1, claim_token=NULL
@@ -219,14 +221,24 @@ class WorkflowStore:
                 broken.append(row["request_id"])
         return states, broken
 
-    def extend_overdue(self, client_id: str, now: float, lead: float) -> int:
-        """服务启动后调用一次：停机期间到期或来不及再查的回查任务，顺延到还能读一次价。"""
+    def extend_overdue(self, client_id: str, now: float, timeout: float, step: float) -> int:
+        """服务启动后调用一次：停机期间到期或来不及再查的回查任务，顺延到还能读一次价。
+
+        多条任务按原截止时间排队，依次错开 step 秒，避免同时到期后排不上读价就报超时。
+        旧版本按较短窗口保存的截止时间，补足到受理后 timeout 秒。
+        """
         with tx(self.pool) as db:
             return db.execute("""
-                UPDATE pricing_tasks SET verification_deadline=%s, next_attempt_at=%s, resume_due=1, version=version+1
-                WHERE client_id=%s AND stage='VERIFY' AND verification_deadline<%s
-                  AND claim_token IS NULL AND paused_at IS NULL AND next_attempt_at IS NOT NULL
-            """, (now + lead, now, client_id, now + lead)).rowcount
+                UPDATE pricing_tasks t JOIN (
+                    SELECT client_id, request_id, GREATEST(
+                        COALESCE(submission_t0 + %s + paused_seconds, verification_deadline),
+                        %s + %s * (ROW_NUMBER() OVER (ORDER BY verification_deadline, request_id) - 1)) AS deadline
+                    FROM pricing_tasks WHERE client_id=%s AND stage='VERIFY'
+                      AND claim_token IS NULL AND paused_at IS NULL AND next_attempt_at IS NOT NULL
+                ) s USING(client_id, request_id)
+                SET t.verification_deadline=s.deadline, t.next_attempt_at=%s, t.resume_due=1, t.version=t.version+1
+                WHERE t.verification_deadline < s.deadline - 0.001  -- 忽略浮点误差，未到期的任务不受影响
+            """, (timeout, now + final_check_lead(timeout), step, client_id, now)).rowcount
 
     def fault(self, client_id: str, request_id: str, now: float, error: str, delays: tuple[float, ...], *, transient: bool,
         version: int, token: str | None,

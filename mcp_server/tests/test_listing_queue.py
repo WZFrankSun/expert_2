@@ -124,6 +124,21 @@ class ListingQueueTests(ListingCase):
         self.assertEqual(replay["code"], "LISTING_LOCKED")
         self.assertEqual(self.upstream.modify_price.call_count, 1)
 
+    def test_waiter_fails_locked_behind_an_unreadable_owner(self):
+        """占用者的任务内容或执行记录损坏后不会再推进，排队任务要有结论，不能一直等。"""
+        for damage in ("UPDATE pricing_tasks SET task='{}' WHERE request_id='req-a'",
+                       "UPDATE executions SET result='{}' WHERE request_id='req-a'"):
+            with self.subTest(damage=damage):
+                self.reset_data()
+                self.restart()
+                self.price = "49.99"
+                self.workflow.enqueue(self.first)
+                self.workflow.run_once()
+                self.workflow.enqueue(self.second)
+                self.direct(damage)
+                self.drive(5)
+                self.assertEqual(self.outcome("req-b"), ("FAILED", "LISTING_LOCKED"))
+
     def test_mcp_owner_blocks_only_within_its_verification_window(self):
         self.applies = False
         direct = self.pricing.update_price(self.access, **asdict(self.first), dry_run=False)

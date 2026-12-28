@@ -230,7 +230,7 @@ Select-String -Path .mcp_data\logs\service*.log -Encoding utf8 -Pattern "REQ-001
 |---|---|---|
 | `isError=false`，`code=OK` | 已接收并写入后台任务，不代表改价成功 | 等待结果回传，不需要轮询 |
 | `isError=true` | 明确未接收，`code` 说明原因，例如 `INVALID_ARGUMENT`、`REQUEST_ID_CONFLICT`、`SERVICE_NOT_READY` | 修正后重新提交 |
-| JSON-RPC `error`、超时或连接中断 | 不确定是否已接收 | 用原 `request_id` 和原参数重发，重复请求只处理一次 |
+| JSON-RPC `error`、超时或连接中断 | 不确定是否已接收，或后台已停止、暂不接收 | 用原 `request_id` 和原参数重发，重复请求只处理一次 |
 
 需要主动核对时，用查询工具传入原店铺、SKU、站点和 `request_id`。已有结论时返回与回传报文相同的内容，尚无结论时返回 `RESULT_NOT_READY`，不返回中间状态。旧版本直接提交、没有后台任务的记录仍按原方式回读一次报价。试运行在调用内返回结果，`VALIDATED` 表示通过。
 
@@ -317,7 +317,7 @@ EXCEPTION_RETRY_CODES=
 
 - 启用后台处理前核对刊登地址、数据库名和调用方。设置 `WORKFLOW_ENABLED=true` 后会执行该调用方已入队的到期任务，**可能正式改价**。须开启 MCP 读写权限并配置店铺、站点白名单。离线测试请使用上面的模拟命令。
 - 后台与 MCP 共用调价服务，MCP 正式改价也写入同一个队列。模拟任务通过 `PricingWorkflow.enqueue` 入队。关闭 MCP 时不注册 /mcp 路由，仍启动 ASGI 进程并使用 MCP_CLIENT_ID 和相同授权配置。两个入口不能同时关闭。Kafka 配置、依赖和验收要求见第 9 节。
-- 间隔单位均为秒。P1 首次失败后默认重试三次。P3 在受理后第 5、10、20 秒回查，之后按 `VERIFY_DELAYS` 的最后一个间隔重复，满 `VERIFY_TIMEOUT_SECONDS` 结束，到期前最后查一次，单次接口异常不结束任务。`VERIFY_MAX_ATTEMPTS` 已停用，仍设置时拒绝启动。P1 耗尽后同编号重放只返回失败，重新执行需新编号。P2 结果不明时只回查。
+- 间隔单位均为秒。P1 首次失败后默认重试三次。P3 在受理后第 5、10、20 秒回查，之后按 `VERIFY_DELAYS` 的最后一个间隔重复，满 `VERIFY_TIMEOUT_SECONDS` 结束，到期前最后查一次，单次接口异常不结束任务。服务重启或数据库恢复时已到期的任务，先读一次价再下结论，多条同时到期时按读价限速依次错开。旧版本按较短窗口保存的任务，重启后补足到 `VERIFY_TIMEOUT_SECONDS`。`VERIFY_MAX_ATTEMPTS` 已停用，仍设置时拒绝启动。P1 耗尽后同编号重放只返回失败，重新执行需新编号。P2 结果不明时只回查。
 - 刊登服务以 HTTP 200 返回业务错误码时，按错误码处理。预查：10001、10002、70005 和店铺未启用（20001）直接失败，其他 20001、70001、10500 按 `PRECHECK_RETRY_DELAYS` 重试。提交：70001 且带 Amazon 明确拒绝信息时判拒绝，其余错误码一律进入回查，不重复提交。分类集中在 `pricing/upstream_codes.py`。
 - 刊登平台限制改价接口每秒最多 2 次，`SP_POST_RPS` 大于 2 时拒绝启动。MCP 与后台共用这一额度。
 - HTTP 回传要求启用工作流并设置 RESULT_CALLBACK_ENABLED=true 和 RESULT_CALLBACK_URL，可选独立 Bearer Token。关闭回传时新结果记为 DISABLED，不自动补发。已有 PENDING 记录暂停，重新启用时恢复。正式接收协议待确认。
@@ -353,7 +353,7 @@ uv run --no-sync python -m mcp_server.admin list failed
 uv run --no-sync python -m mcp_server.admin history REQ-001
 ```
 
-时间字段为 Unix 秒，`--older-than` 单位为秒。健康检查退出码 0 表示正常，1 表示心跳缺失、超过 60 秒、已停或连续异常达到 3 次，2 表示命令失败。后台空闲时约每 5 秒更新心跳。异常隔离和回传失败写入日志。队列或故障日志不可用时，后台依次等待 2、5、10 秒。此后若仍为可恢复的数据库故障，每 30 秒重试一次。其他持续性错误会停止后台，需排查数据库及磁盘，恢复后重启服务。
+时间字段为 Unix 秒，`--older-than` 单位为秒。健康检查退出码 0 表示正常，1 表示心跳缺失、超过 60 秒、已停或连续异常达到 3 次，2 表示命令失败。后台空闲时约每 5 秒更新心跳。异常隔离和回传失败写入日志。队列或故障日志不可用时，后台依次等待 2、5、10 秒。此后若仍为可恢复的数据库故障，每 30 秒重试一次。其他持续性错误会停止后台，需排查数据库及磁盘，恢复后重启服务。后台停止或故障日志不可用期间，MCP 正式改价返回 JSON-RPC 错误，不写入任务。
 
 数据库错误分两类处理：
 
@@ -388,7 +388,7 @@ uv run --no-sync python -m mcp_server.admin release REQ-001 --operator ops01 --e
 ### 同一商品排队与限流上限
 
 - 同一店铺、SKU、站点已有调价在途时，后到的队列任务每 2 秒重新检查一次，不消耗提交重试次数。前一条确认或拒绝后，后一条正常提交。
-- 前一条是旧版本留下的 UNKNOWN 占用，或者旧版本直接提交的调价超过回查窗口仍未确认时，排队任务以 `FAILED`、`LISTING_LOCKED` 结束并回传。重放同一请求号只返回这一结论，不会提交。人工 `release` 后由平台重新下发。
+- 前一条是旧版本留下的 UNKNOWN 占用，旧版本直接提交的调价超过回查窗口仍未确认，或者前一条任务内容损坏、无法继续时，排队任务以 `FAILED`、`LISTING_LOCKED` 结束并回传。重放同一请求号只返回这一结论，不会提交。人工 `release` 后由平台重新下发。
 - 服务端的 `Retry-After` 在刊登 GET 和 POST 上最多采纳 60 秒，在结果回传和异常通知上最多 300 秒，超出部分截断并记录告警。MCP 和运维命令等待共享请求额度最多 10 秒，超时返回可重试的 `UPSTREAM_RATE_LIMITED`。正式改价没有拿到 POST 额度时保留可重试的预查，不写入 SUBMITTING。
 
 ### 补发失败回传
