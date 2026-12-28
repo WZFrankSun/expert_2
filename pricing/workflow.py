@@ -302,6 +302,7 @@ class PricingWorkflow:
             self._wait_for_listing(state, result)
             return
         status = _status(result)
+        trace = result["data"].get("upstream_error")
         if status == "CANCELLED":
             # 取消事务已经写入最终结果并使当前租约失效，这里不再重复落库。
             return
@@ -318,10 +319,10 @@ class PricingWorkflow:
                 state, verification_deadline=deadline,
                 precheck_observed_at=observed_at if isinstance(observed_at, str) else None,
                 next_attempt_at=min(first, deadline - final_check_lead(timeout)),
-            ))
+            ), trace=trace)
             return
         if status in _FINAL:
-            self._finish(state, result, status)
+            self._finish(state, result, status, trace)
             return
 
         if status == "SUBMITTING" or (status == "PRECHECK" and not result["retryable"]):
@@ -334,9 +335,9 @@ class PricingWorkflow:
                 self.store.save(replace(
                     state, submission_attempts=state.submission_attempts + 1,
                     next_attempt_at=result["data"].get("retry_at", self._clock() + retry_delays[state.submission_attempts]),
-                ))
+                ), trace=trace)
                 return
-            self._finish(state, result, "FAILED")
+            self._finish(state, result, "FAILED", trace)
             return
         self._finish(state, result, "REJECTED")
 
@@ -416,8 +417,10 @@ class PricingWorkflow:
         except TimeoutError:
             self._verification_timeout(state, record.result)
             return
+        # 只记录本次读价的错误；result 成功时 data 中不会再有旧错误。
+        trace = None if result["ok"] else result["data"].get("upstream_error")
         if self._clock() >= deadline:
-            self._verification_timeout(state, record.result)
+            self._verification_timeout(state, record.result, trace)
             return
         if result["ok"] and not self.store.save_observation(self.service.store, lease, record.status, result):
             if self._clock() >= deadline:
@@ -433,13 +436,16 @@ class PricingWorkflow:
             # 读价出错也继续排期，窗口内的单次异常不结束任务。
             now = self._clock()
             due = next_check(t0, state.verification_attempts, state.paused_seconds, self._policy, now, deadline)
-            self.store.save(replace(state, next_attempt_at=min(max(due, result["data"].get("retry_at", now)), deadline)))
+            self.store.save(replace(state, next_attempt_at=min(max(due, result["data"].get("retry_at", now)), deadline)),
+                            trace=trace)
 
-    def _verification_timeout(self, state: TaskState, result: ToolResult) -> None:
+    def _verification_timeout(
+        self, state: TaskState, result: ToolResult, trace: dict[str, object] | None = None,
+    ) -> None:
         """到截止时间仍无法确认时，以 UNKNOWN 结束并释放商品，不自动重新提交。"""
         self._finish(state, {
             **result, "code": "PRICE_VERIFICATION_TIMEOUT", "message": "规定时间内未确认目标价生效，请核对现价后再调价",
-        }, "UNKNOWN")
+        }, "UNKNOWN", trace)
 
     @staticmethod
     def _with_observation(state: TaskState, result: ToolResult) -> TaskState:
@@ -452,7 +458,7 @@ class PricingWorkflow:
         return state
 
     def _finish(
-        self, state: TaskState, result: ToolResult, status: str,
+        self, state: TaskState, result: ToolResult, status: str, trace: dict[str, object] | None = None,
     ) -> None:
         """写入任务最终结论及待回传记录；结论、事件和释放占用在同一事务中完成。"""
         data = result["data"]
@@ -499,7 +505,7 @@ class PricingWorkflow:
         )
         exhausted = result if status == "FAILED" and result["retryable"] else None
         if self.store.save(finished, exhausted=exhausted, event=(self._clock(), "OUTCOME", status, None),
-                           release=status == "UNKNOWN"):
+                           release=status == "UNKNOWN", trace=trace):
             log_outcome(outcome)
         else:
             # 执行记录已被抢先改变（并发领取或已有真实结论）；下一步读取它，而不是发布过期结论。

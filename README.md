@@ -191,6 +191,7 @@ uv run --no-sync python -m mcp_server
 | `mcp.call` | 每次 MCP 工具调用一行，含试运行、参数错误、权限不足、编号冲突、商品占用和未处理异常。没有请求编号时写 `request_id=-` |
 | `pricing.outcome` | 异步任务的调价最终结果，存库成功后记录 |
 | `pricing.delivery` | 异步任务的回传最终结果，存库成功后记录。人工补发会再记一行 |
+| `pricing.upstream` | 刊登接口每次返回错误时一行，含阶段（`PRECHECK`、`SUBMIT`、`VERIFY`、`QUERY`）、HTTP 状态、错误码和脱敏后的说明。只供排查，不回传平台 |
 | `uvicorn.*` 及其他模块 | 服务启停、HTTP 访问和异常 |
 
 按请求编号查找，包含历史文件：
@@ -200,7 +201,7 @@ Select-String -Path .mcp_data\logs\service*.log -Encoding utf8 -Pattern "REQ-001
 ```
 
 - 日志是北京时间。MySQL 的 `executions`、`execution_events` 是 UTC 时间，加 8 小时换算。`workflow_events` 是 Unix 秒，可用 `DATE_ADD('1970-01-01 08:00:00', INTERVAL event_at SECOND)` 换算。
-- 异步任务的中间步骤不写日志，用 `python -m mcp_server.admin history <请求号>` 查看。管理命令是独立进程，不写该日志文件，用它取消的任务只记录在 MySQL 中。
+- 异步任务的中间步骤不写日志，用 `python -m mcp_server.admin history <请求号>` 查看，刊登接口错误记为 `UPSTREAM` 事件。管理命令是独立进程，不写该日志文件，用它取消的任务只记录在 MySQL 中。
 - 日志目录不可用或磁盘写满时，业务照常运行，日志仅输出到终端并告警。磁盘恢复后自动继续写入。启动时目录就不可用的，修复后需重启服务。
 - 每个服务实例使用独立的 `LOG_DIR`。日志不含密码、Token 和刊登接口的完整响应。
 

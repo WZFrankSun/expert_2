@@ -7,6 +7,7 @@ _MAX_VALUE = 256
 _PLAIN = re.compile(r'[^\s"=\\]+')
 _OUTCOME = logging.getLogger("pricing.outcome")
 _DELIVERY = logging.getLogger("pricing.delivery")
+_UPSTREAM = logging.getLogger("pricing.upstream")
 
 
 def _text(value: object) -> str:
@@ -44,6 +45,11 @@ def log_outcome(outcome: dict[str, object]) -> None:
           shop=outcome.get("shop"), sku=outcome.get("seller_sku"), site=outcome.get("marketplace"),
           target=outcome.get("target_price"), status=outcome.get("status"), code=outcome.get("code"),
           reason=outcome.get("message"), issues=issues or None)
+
+
+def log_upstream(request_id: str | None, trace: dict[str, object]) -> None:
+    """刊登接口的一次错误，含发生阶段和刊登平台返回的原因。只供内部排查，不对外返回。"""
+    write(_UPSTREAM, logging.WARNING, request_id=request_id, **trace)
 
 
 def log_delivery(request_id: str, status: str, attempts: int, error: str | None) -> None:

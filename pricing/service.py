@@ -17,6 +17,7 @@ from .faults import classify
 from .db.errors import CommitUncertain, DB_ERRORS, PoolClosed, is_transient
 from .verification import verification_guard
 from .listing import ListingSnapshot, listing_data, read_listing
+from .log_fields import log_upstream
 from .store import ExecutionRecord, ExecutionStore, SubmissionReceipt
 from .upstream_codes import precheck_failure, submit_verdict
 
@@ -83,6 +84,14 @@ def _authorized_target(access: ClientAccess, shop: str, sku: str, marketplace: s
     if target.shop not in access.allowed_shops or target.marketplace not in access.allowed_marketplaces:
         raise TargetError("FORBIDDEN", "店铺或站点超出调用方授权范围")
     return target
+
+
+def _trace(stage: str, error: UpstreamError, request_id: str | None = None) -> dict[str, object]:
+    """记录一次刊登接口错误的阶段和原因，返回值并入结果 data，由工作流写入任务事件。"""
+    trace = {"stage": stage, "http_status": error.http_status, "server_code": error.server_code,
+             "message": error.server_msg or str(error)}
+    log_upstream(request_id, trace)
+    return {"upstream_error": trace}
 
 
 def _read_error(error: UpstreamError) -> ToolResult:
@@ -221,6 +230,7 @@ class PricingService:
         try:
             snapshot = self._read(target)
         except UpstreamError as error:
+            _trace("QUERY", error)
             return _read_error(error)
         return _usable_quote(snapshot) or tool_result(
             "PRICE_QUERY_SUCCESS", "已读取当前报价", ok=True, data=listing_data(snapshot),
@@ -385,7 +395,7 @@ class PricingService:
         except UpstreamError as error:
             issue = _read_error(error)
             status = "PRECHECK" if issue["retryable"] else "FAILED"
-            return status, _execution(status, data, issue)
+            return status, _execution(status, {**data, **_trace("PRECHECK", error, data["request_id"])}, issue)
         data = {**data, **listing_data(snapshot),
                 "old_price": format_money(snapshot.price) if snapshot.price is not None else None}
         if missing := _usable_quote(snapshot):
@@ -410,6 +420,7 @@ class PricingService:
             self._throttle("POST", error)
             detected = error.detected_at if error.detected_at is not None else self._clock()
             verdict = submit_verdict(error)
+            data = {**data, **_trace("SUBMIT", error, data["request_id"])}
             if verdict != "REJECTED":
                 data = {**data, "upstream_http_status": error.http_status}
                 if verdict == "NOT_SENT":
@@ -464,10 +475,12 @@ class PricingService:
         try:
             snapshot = self._read(record.target, timeout=timeout, permit=permit)
         except UpstreamError as error:
-            return _execution(record.status, record.result["data"], _read_error(error))
+            trace = _trace("VERIFY", error, record.result["data"].get("request_id"))
+            return _execution(record.status, {**record.result["data"], **trace}, _read_error(error))
         status = self._verified_status(record, snapshot)
         observed = listing_data(snapshot)
         data = {**record.result["data"], **observed, "currency": record.result["data"]["currency"]}
+        data.pop("upstream_error", None)  # 已成功读价，不再带着上一次的错误
         if observed["currency"] != data["currency"]:
             data["observed_currency"] = observed["currency"]
         else:
