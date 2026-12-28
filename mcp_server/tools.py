@@ -11,6 +11,7 @@ from pricing.contract import ToolResult
 from pricing.db.errors import fault_name
 from pricing.log_fields import write
 from pricing.service import ClientAccess, PricingService, tool_result
+from pricing.workflow import NOT_READY, PricingWorkflow
 
 
 _CALL = logging.getLogger("mcp.call")
@@ -57,7 +58,7 @@ def tool_definitions() -> list[types.Tool]:
             inputSchema=_SCHEMAS[_QUERY],
         ),
         types.Tool(
-            name=_UPDATE, description="运营确认后提交单条改价，默认只试运行",
+            name=_UPDATE, description="运营确认后提交单条改价，默认只试运行。正式改价返回 OK 表示已接收，结果由后台回传一次",
             inputSchema=_SCHEMAS[_UPDATE],
         ),
     ]
@@ -93,10 +94,11 @@ def _log_call(access: ClientAccess, name: str, args: dict[str, object], started:
 
 def call_pricing_tool(
     service: PricingService, access: ClientAccess, name: str, arguments: dict[str, object],
+    workflow: PricingWorkflow | None = None,
 ) -> types.CallToolResult:
     started = perf_counter()
     try:
-        result = _run_tool(service, access, name, arguments)
+        result = _run_tool(service, access, name, arguments, workflow)
     except Exception as exc:
         _log_call(access, name, arguments, started, error=exc)
         raise
@@ -113,6 +115,7 @@ def call_pricing_tool(
 
 def _run_tool(
     service: PricingService, access: ClientAccess, name: str, arguments: dict[str, object],
+    workflow: PricingWorkflow | None,
 ) -> ToolResult:
     validator = _VALIDATORS.get(name)
     if validator is None:
@@ -123,4 +126,10 @@ def _run_tool(
         return tool_result("INVALID_ARGUMENT", "请求字段或数据类型不符合工具契约")
     if name == _QUERY:
         return service.get_price(access, **arguments)
-    return service.update_price(access, **({"dry_run": True} | arguments))
+    arguments = {"dry_run": True} | arguments
+    if arguments["dry_run"]:
+        return service.update_price(access, **arguments)
+    if workflow is None:
+        checked = service.check_update(access, **arguments)
+        return checked if isinstance(checked, dict) else NOT_READY
+    return workflow.accept(arguments)

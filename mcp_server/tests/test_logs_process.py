@@ -103,30 +103,33 @@ class ServiceLogTests(MySQLTestCase):
                            approval_id="APR-" + request_id, operator_id="OP-1", new_price="42.99")
         WorkflowStore(self.pool).enqueue("client", task, time.time())
 
+    def delivered(self, count):
+        done = "SELECT COUNT(*) FROM pricing_tasks WHERE delivery_status='DELIVERED'"
+        self.until(lambda: self.direct(done)[0][0] == count, "异步任务没有完成")
+
     def test_calls_tasks_and_secrets(self):
         service = self.start()
         results = [
             self.call("get_amazon_listing_price", seller_sku="MCP-SKU"),
             self.update("MCP-1", dry_run=True),
             self.update("MCP-1"),
-            self.update("MCP-2"),                                # 同商品已有在途调价
+            self.update("MCP-2"),                                # 同商品已有在途调价，排队等待
             self.update("MCP-1", new_price="41.99"),             # 编号冲突
             self.update("MCP-3", shop="H1-A1"),                  # 店铺未授权
             self.update("MCP-4", seller_sku="A\nB", extra=1),    # 参数错误
         ]
-        time.sleep(0.5)
+        self.delivered(2)
         results.append(self.call("get_amazon_listing_price", seller_sku="MCP-SKU", request_id="MCP-1"))
         self.assertEqual([r["code"] for r in results], [
-            "PRICE_QUERY_SUCCESS", "PRICE_UPDATE_VALIDATED", "PRICE_UPDATE_SUBMITTED", "LISTING_BUSY",
+            "PRICE_QUERY_SUCCESS", "PRICE_UPDATE_VALIDATED", "OK", "OK",
             "REQUEST_ID_CONFLICT", results[5]["code"], "INVALID_ARGUMENT", "PRICE_UPDATE_CONFIRMED"])
         self.assertFalse(results[5]["ok"])
         self.assertEqual(self.post({}, token="WRONG-TOKEN-VALUE", query="?token=QUERY-SECRET-VALUE").status_code, 401)
 
         for request_id, sku in (("TASK-OK", "OK SKU"), ("TASK-ISSUE", "ISSUE-SKU"), ("TASK-SAME", "SAME-SKU")):
             self.enqueue(request_id, sku)
-        done = "SELECT COUNT(*) FROM pricing_tasks WHERE delivery_status='DELIVERED'"
-        self.until(lambda: self.direct(done)[0][0] == 3, "异步任务没有完成")
-        self.until(lambda: sum(" pricing.delivery " in line for line in self.lines()) == 3, "缺少回传日志")
+        self.delivered(5)
+        self.until(lambda: sum(" pricing.delivery " in line for line in self.lines()) == 5, "缺少回传日志")
         self.stop(service)
 
         lines = self.lines()
@@ -137,9 +140,10 @@ class ServiceLogTests(MySQLTestCase):
         calls = [line for line in lines if " mcp.call " in line]
         self.assertEqual([re.search(r" code=(\w+)", line)[1] for line in calls], [r["code"] for r in results])
         saved = dict(self.direct("SELECT request_id, JSON_UNQUOTE(JSON_EXTRACT(outcome, '$.status')) FROM pricing_tasks"))
-        self.assertEqual(saved, {"TASK-OK": "CONFIRMED", "TASK-ISSUE": "REJECTED", "TASK-SAME": "NO_CHANGE"})
+        self.assertEqual(saved, {"MCP-1": "CONFIRMED", "MCP-2": "NO_CHANGE", "TASK-OK": "CONFIRMED",
+                                 "TASK-ISSUE": "REJECTED", "TASK-SAME": "NO_CHANGE"})
         for request_id, status in saved.items():
-            own = [line for line in lines if f"request_id={request_id} " in line]
+            own = [line for line in lines if f"request_id={request_id} " in line and " mcp.call " not in line]
             self.assertEqual(len(own), 2, own)
             self.assertIn(f" status={status} ", next(line for line in own if " pricing.outcome " in line))
             self.assertIn(" status=DELIVERED attempts=1", next(line for line in own if " pricing.delivery " in line))
@@ -159,8 +163,8 @@ class ServiceLogTests(MySQLTestCase):
     def test_unusable_log_directory_does_not_stop_pricing(self):
         self.log_dir.write_text("occupied by a file", encoding="utf-8")
         service = self.start()
-        self.assertEqual(self.update("MCP-1")["code"], "PRICE_UPDATE_SUBMITTED")
-        time.sleep(0.5)
+        self.assertEqual(self.update("MCP-1")["code"], "OK")
+        self.delivered(1)
         self.assertEqual(self.call("get_amazon_listing_price", seller_sku="MCP-SKU", request_id="MCP-1")["code"],
                          "PRICE_UPDATE_CONFIRMED")
         self.stop(service)

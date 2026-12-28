@@ -175,10 +175,15 @@ class SharedExecutionTests(MySQLTestCase):
         asyncio.run(step())
         self.assertEqual(self.trace.offset, 1)
 
+    def update(self, **changes):
+        """绕过队列直接执行，用于核对领取规则。"""
+        args = json.loads(record(**changes).value) | {"dry_run": False}
+        return self.workflow.service.update_price(ACCESS, **args)["code"]
+
     def mcp(self, **changes):
         args = json.loads(record(**changes).value) | {"dry_run": False}
         return call_pricing_tool(self.workflow.service, ACCESS, "update_amazon_listing_price",
-                                 args).structuredContent["code"]
+                                 args, self.workflow).structuredContent["code"]
 
     def test_concurrent_mcp_and_kafka(self):
         entered, release = Event(), Event()
@@ -194,10 +199,12 @@ class SharedExecutionTests(MySQLTestCase):
         future = self.executor.submit(self.workflow.run_once)
         try:
             self.assertTrue(entered.wait(3))
-            self.assertEqual(self.mcp(request_id="other", approval_id="new"), "LISTING_BUSY")
+            self.assertEqual(self.mcp(request_id="other", approval_id="new"), "OK")
         finally:
             release.set()
         self.assertTrue(future.result(5))
+        self.assertTrue(self.workflow.run_once())  # 同商品的后一条排队等待，不并行提交
+        self.assertIsNone(self.workflow.get("other").outcome)
         self.upstream.modify_price.assert_called_once()
 
     def test_dlq_timeout_only_pauses_failed_partition(self):
@@ -239,7 +246,7 @@ class SharedExecutionTests(MySQLTestCase):
         self.assertIsNotNone(self.workflow.get("r").outcome)
         self.upstream.modify_price.assert_not_called()
         self.upstream.get_item.side_effect = None
-        self.assertEqual(self.mcp(request_id="retry"), "PRICE_UPDATE_SUBMITTED")
+        self.assertEqual(self.update(request_id="retry"), "PRICE_UPDATE_SUBMITTED")
         self.upstream.modify_price.assert_called_once()
 
     def test_crash_before_post(self):
@@ -261,11 +268,11 @@ class SharedExecutionTests(MySQLTestCase):
         store.recover_on_start()
         row = self.direct("SELECT stage, consumption FROM approval_executions WHERE request_id='r'")[0]
         self.assertEqual(tuple(row), ("UNKNOWN", "LOCKED"))
-        self.assertEqual(self.mcp(request_id="new", approval_id="new"), "LISTING_BUSY")
+        self.assertEqual(self.update(request_id="new", approval_id="new"), "LISTING_BUSY")
         self.upstream.get_item.return_value = quote("42.99")
         self.workflow.service.get_price(ACCESS, shop=TASK.shop, marketplace=TASK.marketplace,
                                         seller_sku=TASK.seller_sku, request_id="r")
-        self.assertEqual(self.mcp(request_id="again"), "APPROVAL_CONSUMED")
+        self.assertEqual(self.update(request_id="again"), "APPROVAL_CONSUMED")
         self.upstream.modify_price.assert_not_called()
 
     @unittest.skipUnless(find_spec("pricing.control_store"), "requires P1 pause control")

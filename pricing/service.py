@@ -76,7 +76,7 @@ def _is_identifier(value: object, max_len: int | None = None) -> bool:
     return isinstance(value, str) and bool(value.strip()) and (max_len is None or len(value) <= max_len)
 
 
-def _authorized_target(access: ClientAccess, shop: str, sku: str, marketplace: str, *, write: bool) -> Target:
+def authorized_target(access: ClientAccess, shop: str, sku: str, marketplace: str, *, write: bool) -> Target:
     """校验调用方读写权限及店铺、站点白名单后解析目标标的。"""
     if not (access.can_write if write else access.can_read):
         raise TargetError("FORBIDDEN", "调用方没有该操作权限")
@@ -217,7 +217,7 @@ class PricingService:
     ) -> ToolResult:
         """读取当前 B2C 报价；传入 request_id 时改为按原请求编号执行一次 P3 回查。"""
         try:
-            target = _authorized_target(access, shop, seller_sku, marketplace, write=False)
+            target = authorized_target(access, shop, seller_sku, marketplace, write=False)
         except TargetError as error:
             return tool_result(error.code, str(error))
         if request_id is not None:
@@ -236,15 +236,15 @@ class PricingService:
             "PRICE_QUERY_SUCCESS", "已读取当前报价", ok=True, data=listing_data(snapshot),
         )
 
-    def update_price(
-        self, access: ClientAccess, *, shop: str, seller_sku: str, marketplace: str,
+    @staticmethod
+    def check_update(
+        access: ClientAccess, *, shop: str, seller_sku: str, marketplace: str,
         request_id: str, approval_id: str, operator_id: str, new_price: str,
         expected_current_price: str | None = None, reason: str | None = None, dry_run: bool = True,
-        guard: SubmissionGuard | None = None, permit=None,
-    ) -> ToolResult:
-        """运营确认后的单条改价入口；默认试运行，正式提交前执行幂等领取和审批校验。"""
+    ) -> ToolResult | tuple[Target, Decimal, Decimal | None]:
+        """校验授权、审批信息和金额，不访问数据库和刊登接口。通过时返回标的、目标价和现价快照，否则返回错误结果。"""
         try:
-            target = _authorized_target(access, shop, seller_sku, marketplace, write=True)
+            target = authorized_target(access, shop, seller_sku, marketplace, write=True)
             if not (_is_identifier(approval_id) and _is_identifier(operator_id)):
                 return tool_result("APPROVAL_REQUIRED", "缺少运营确认记录或操作人")
             if len(approval_id) > MAX_APPROVAL_ID:
@@ -257,7 +257,23 @@ class PricingService:
             return tool_result(error.code, str(error))
         except ValueError as error:
             return tool_result("INVALID_ARGUMENT", str(error))
+        return target, price, expected
 
+    def update_price(
+        self, access: ClientAccess, *, shop: str, seller_sku: str, marketplace: str,
+        request_id: str, approval_id: str, operator_id: str, new_price: str,
+        expected_current_price: str | None = None, reason: str | None = None, dry_run: bool = True,
+        guard: SubmissionGuard | None = None, permit=None,
+    ) -> ToolResult:
+        """运营确认后的单条改价入口；默认试运行，正式提交前执行幂等领取和审批校验。"""
+        checked = self.check_update(
+            access, shop=shop, seller_sku=seller_sku, marketplace=marketplace, request_id=request_id,
+            approval_id=approval_id, operator_id=operator_id, new_price=new_price,
+            expected_current_price=expected_current_price, reason=reason, dry_run=dry_run,
+        )
+        if isinstance(checked, dict):
+            return checked
+        target, price, expected = checked
         data = _target_data(target, request_id, approval_id, operator_id, price)
         if reason is not None:
             data["reason"] = reason
@@ -341,7 +357,7 @@ class PricingService:
 
     def submit_ready(self, access, task, guard, permit):
         """对已保存预查快照的任务执行正式提交，先再次校验预查所有权。"""
-        target = _authorized_target(access, task.shop, task.seller_sku, task.marketplace, write=True)
+        target = authorized_target(access, task.shop, task.seller_sku, task.marketplace, write=True)
         price = parse_amount(task.new_price)
         self.flush_receipt(access.client_id, task.request_id)
         try:

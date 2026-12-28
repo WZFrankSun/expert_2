@@ -179,7 +179,7 @@ def build_app(
 
     @mcp.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, object]) -> types.CallToolResult:
-        return await run_in_threadpool(call_pricing_tool, service, settings.access, name, arguments)
+        return await run_in_threadpool(call_pricing_tool, service, settings.access, name, arguments, workflow)
 
     sessions = StreamableHTTPSessionManager(
         app=mcp,
