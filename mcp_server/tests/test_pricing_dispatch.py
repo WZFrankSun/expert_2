@@ -111,6 +111,9 @@ class DispatchTests(WorkflowCase):
                     _policy({key: value})
         with self.assertRaises(ValueError):
             _policy({"WORKFLOW_CONCURRENCY": "21"})
+        self.assertEqual([_policy({"SP_POST_RPS": value}).post_rps for value in ("1", "2")], [1, 2])
+        with self.assertRaisesRegex(ValueError, "SP_POST_RPS 不得大于 2"):
+            _policy({"SP_POST_RPS": "3"})
 
     def test_429_channels(self):
         self.start(concurrency=1)

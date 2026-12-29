@@ -96,6 +96,12 @@ class ListenerSettingsTests(unittest.TestCase):
                     ValueError, "VERIFY_MAX_ATTEMPTS.*VERIFY_DELAYS.*VERIFY_TIMEOUT_SECONDS"):
                 load_settings(env | {"VERIFY_MAX_ATTEMPTS": value})
 
+    def test_submission_rate_cannot_exceed_the_listing_platform_limit(self):
+        for value in (1, 2):
+            self.assertEqual(load_settings(self.environ | {"SP_POST_RPS": str(value)}).sp_post_rps, value)
+        with self.assertRaisesRegex(ValueError, "SP_POST_RPS 不得大于 2"):
+            load_settings(self.environ | {"SP_POST_RPS": "3"})
+
     def test_environment_can_override_bind_address_and_port(self):
         settings = load_settings(self.environ | {"MCP_BIND_HOST": "::1", "MCP_PORT": "8020"})
         self.assertEqual((settings.bind_host, settings.port), ("::1", 8020))

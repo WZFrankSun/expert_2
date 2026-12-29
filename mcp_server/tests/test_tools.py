@@ -35,6 +35,14 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(result.structuredContent["code"], "FORBIDDEN")
         self.assertEqual(json.loads(result.content[0].text), result.structuredContent)
 
+    def test_upstream_error_details_stay_internal(self):
+        trace = {"stage": "QUERY", "http_status": 200, "server_code": 70001, "message": "internal detail"}
+        self.service.get_price.return_value = tool_result(
+            "UPSTREAM_READ_FAILED", "暂时无法读取刊登报价", retryable=True, data={"upstream_error": trace, "shop": "H4-A1"})
+        result = call_pricing_tool(self.service, self.access, "get_amazon_listing_price", self.query)
+        self.assertEqual(result.structuredContent["data"], {"shop": "H4-A1"})
+        self.assertNotIn("internal detail", result.content[0].text)
+
     def test_confirmation_validation_has_its_own_code(self):
         bad = {k: v for k, v in self.update.items() if k != "approval_id"}
         result = call_pricing_tool(self.service, self.access, "update_amazon_listing_price", bad)

@@ -1,4 +1,5 @@
 """异步任务的最终结果日志（#24）：只在存库确认成功后输出，每个任务一条调价结果、一条回传结果。"""
+import json
 import logging
 from contextlib import contextmanager
 from unittest.mock import patch
@@ -13,12 +14,12 @@ _OUTCOME, _DELIVERY = "pricing.outcome", "pricing.delivery"
 
 
 @contextmanager
-def captured():
-    """收集两类结果日志；没有任何输出时也不报错。"""
+def captured(*extra):
+    """收集两类结果日志，可额外指定日志名；没有任何输出时也不报错。"""
     records = []
     handler = logging.Handler()
     handler.emit = lambda record: records.append((record.name, record.levelname, record.getMessage()))
-    loggers = [logging.getLogger(name) for name in (_OUTCOME, _DELIVERY)]
+    loggers = [logging.getLogger(name) for name in (_OUTCOME, _DELIVERY, *extra)]
     levels = [logger.level for logger in loggers]
     for logger in loggers:
         logger.addHandler(handler)
@@ -29,6 +30,51 @@ def captured():
         for logger, level in zip(loggers, levels):
             logger.removeHandler(handler)
             logger.setLevel(level)
+
+
+class UpstreamTraceTests(WorkflowCase):
+    def traces(self):
+        history = TaskAdmin(self.pricing, self.access).history(self.task.request_id)
+        return [(event["status"], json.loads(event["detail"])) for event in history if event["kind"] == "UPSTREAM"]
+
+    def test_upstream_errors_are_recorded_by_stage_but_not_reported(self):
+        failure = UpstreamError("x", http_status=200, server_code=70001, server_msg="线上回读失败 HTTP 404")
+        self.upstream.get_item.side_effect = failure
+        self.workflow.enqueue(self.task)
+        with captured("pricing.upstream") as logs:
+            for wait in (0, 2, 5, 10):
+                self.run_step(wait)
+            self.run_step()
+        lines = [(level, line) for name, level, line in logs if name == "pricing.upstream"]
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[0], ("WARNING", 'request_id=test-request stage=PRECHECK http_status=200 server_code=70001 '
+                                               'message="线上回读失败 HTTP 404"'))
+        self.assertEqual(self.traces(), [("PRECHECK", {"stage": "PRECHECK", "http_status": 200, "server_code": 70001,
+                                                       "message": "线上回读失败 HTTP 404"})] * 4)
+        self.assertNotIn("线上回读失败", json.dumps(self.receiver.post.call_args.kwargs["json"], ensure_ascii=False))
+
+    def test_submit_and_verify_errors_are_traced_once_each(self):
+        self.upstream.modify_price.side_effect = UpstreamError("x", http_status=200, server_code=10500)
+        self.workflow.enqueue(self.task)
+        self.assertIsNone(self.run_step().outcome)
+        self.upstream.get_item.side_effect = UpstreamError("x", http_status=200, server_code=20001)
+        self.assertIsNone(self.run_step(2).outcome)
+        self.upstream.get_item.side_effect = None
+        self.assertIsNone(self.run_step(5).outcome)  # 读价恢复但未到目标价：不重复记录旧错误
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertEqual(self.run_step(10).outcome["status"], "CONFIRMED")
+        self.assertEqual([(stage, trace["server_code"], trace["message"]) for stage, trace in self.traces()],
+                         [("SUBMIT", 10500, "x"), ("VERIFY", 20001, "x")])
+        result = self.pricing.store.get(self.access.client_id, self.task.request_id).result
+        self.assertNotIn("upstream_error", result["data"])
+        self.upstream.modify_price.assert_called_once()
+
+    def test_timeouts_are_traced_with_a_plain_reason(self):
+        self.upstream.get_item.side_effect = UpstreamError("Listing query timed out", timed_out=True)
+        self.workflow.enqueue(self.task)
+        self.run_step()
+        self.assertEqual(self.traces(), [("PRECHECK", {"stage": "PRECHECK", "http_status": None, "server_code": None,
+                                                       "message": "Listing query timed out"})])
 
 
 class ResultLogTests(WorkflowCase):

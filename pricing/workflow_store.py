@@ -517,10 +517,12 @@ class WorkflowStore:
     def save(
         self, state: TaskState, *, exhausted: ToolResult | None = None,
         event: tuple[float, str, str, str | None] | None = None, release: bool = False,
+        trace: dict[str, object] | None = None,
     ) -> bool:
         """带版本与 token 条件地保存任务状态；若 P1 重试耗尽则同事务关闭执行记录。
 
-        release=True 时同事务释放未决提交占用的商品。返回 False 表示须重新读取执行记录后再决定。
+        release=True 时同事务释放未决提交占用的商品。trace 为本次刊登接口错误，写入任务事件。
+        返回 False 表示须重新读取执行记录后再决定。
         """
         with tx(self.pool) as db:
             row = self.find(db, state.client_id, state.task.request_id, lock=True)
@@ -561,6 +563,9 @@ class WorkflowStore:
             """, (state.client_id, state.task.request_id)).fetchone()
             if last and last["status"] == "RETRY":
                 self.event(db, state.client_id, state.task.request_id, self._clock(), "FAULT", "RESUMED")
+            if trace is not None:
+                self.event(db, state.client_id, state.task.request_id, self._clock(), "UPSTREAM",
+                           str(trace["stage"]), json.dumps(trace, ensure_ascii=False))
             if event is not None:
                 self.event(db, state.client_id, state.task.request_id, *event)
             if freed == "RELEASED":

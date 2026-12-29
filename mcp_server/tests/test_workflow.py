@@ -704,6 +704,45 @@ class WorkflowTests(WorkflowCase):
         self.assertEqual(offline.get(self.task.request_id).delivery_status, "PENDING")
         self.assertEqual(self.run_step().delivery_status, "DELIVERED")
 
+    def test_precheck_70001_retries_then_fails_without_submitting(self):
+        self.upstream.get_item.side_effect = UpstreamError("x", http_status=200, server_code=70001)
+        self.workflow.enqueue(self.task)
+        for wait in (0, 2, 5):
+            self.assertIsNone(self.run_step(wait).outcome)
+        state = self.run_step(10)
+        self.assertEqual((state.outcome["status"], state.outcome["code"]), ("FAILED", "UPSTREAM_READ_FAILED"))
+        self.upstream.modify_price.assert_not_called()
+
+    def test_amazon_rejection_by_code_ends_at_once_with_reasons(self):
+        self.upstream.modify_price.side_effect = UpstreamError("x", http_status=200, server_code=70001, data={
+            "http_status": 400, "issues": [{"severity": "ERROR", "code": "90117", "message": "invalid price"}]})
+        self.workflow.enqueue(self.task)
+        self.run_step()
+        outcome = self.run_step().outcome
+        self.assertEqual((outcome["status"], outcome["code"]), ("REJECTED", "PRICE_UPDATE_REJECTED"))
+        self.assertEqual(outcome["rejection_reasons"], [{"code": "90117", "message": "invalid price"}])
+        self.upstream.modify_price.assert_called_once()
+
+    def test_accepted_with_errors_is_verified_with_its_submission_id(self):
+        self.upstream.modify_price.side_effect = UpstreamError("x", http_status=200, server_code=70001, data={
+            "http_status": 200, "status": "ACCEPTED", "submissionId": "s1", "issues": [{"severity": "ERROR"}]})
+        self.workflow.enqueue(self.task)
+        self.assertIsNone(self.run_step().outcome)
+        self.upstream.get_item.return_value = quote("42.99")
+        outcome = self.run_step(2).outcome
+        self.assertEqual((outcome["status"], outcome["amazon_submission_id"]), ("CONFIRMED", "s1"))
+        self.upstream.modify_price.assert_called_once()
+
+    def test_confirmed_not_sent_code_fails_and_frees_the_approval(self):
+        self.upstream.modify_price.side_effect = UpstreamError("x", http_status=200, server_code=20001)
+        self.workflow.enqueue(self.task)
+        with patch("pricing.upstream_codes.CONFIRMED_NOT_SENT", frozenset({20001})):
+            self.run_step()
+            outcome = self.run_step().outcome
+        self.assertEqual((outcome["status"], outcome["code"]), ("FAILED", "UPSTREAM_AUTH_FAILED"))
+        self.assertEqual(self.direct("SELECT consumption, pending FROM approval_executions"), (("AVAILABLE", 0),))
+        self.upstream.modify_price.assert_called_once()
+
     def test_failed_task_write_rolls_back_execution_and_audit(self):
         self.upstream.get_item.side_effect = UpstreamError("timeout")
         self.workflow.enqueue(self.task)

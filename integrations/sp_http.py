@@ -12,7 +12,7 @@ import httpx
 import requests
 
 from .retry_after import retry_after
-from pricing.contract import Target, normalize_issues
+from pricing.contract import Target, normalize_issues, safe_text
 
 
 # Longest wait a listing-service Retry-After may impose on GET or POST (seconds).
@@ -44,10 +44,12 @@ class UpstreamError(Exception):
         detected_at: float | None = None,
         timed_out: bool = False,
         retry_at: float | None = None,
+        server_msg: str | None = None,
     ):
         super().__init__(message)
         self.http_status = http_status
         self.server_code = server_code
+        self.server_msg = server_msg  # 已脱敏，只用于分类和内部排查
         self.data = data
         self.known_not_submitted = known_not_submitted
         self.detected_at = detected_at
@@ -169,6 +171,7 @@ class SpHttpClient:
             body = None
         if isinstance(body, dict):
             code = body.get("code")
+            message = body.get("msg")
             data = body.get("data")
             if isinstance(data, dict):
                 data = self._sanitize_issues(data)
@@ -177,12 +180,12 @@ class SpHttpClient:
             if status == 200 and type(code) is int and code == 0 and isinstance(data, dict):
                 return data
         else:
-            code = None
-            data = None
+            code = message = data = None
         raise UpstreamError(
             "刊登服务返回异常",
             http_status=status,
             server_code=code if type(code) in {int, str} else None,
+            server_msg=safe_text(message, self._api_key) if isinstance(message, str) else None,
             data=data if isinstance(data, dict) else None,
             # The documented API rejects an invalid service credential before processing.
             known_not_submitted=status == 401,

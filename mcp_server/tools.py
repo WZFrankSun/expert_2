@@ -101,6 +101,9 @@ def call_pricing_tool(
         _log_call(access, name, arguments, started, error=exc)
         raise
     _log_call(access, name, arguments, started, result=result)
+    if "upstream_error" in result["data"]:
+        # 刊登接口的错误细节只写日志和任务事件。
+        result = {**result, "data": {k: v for k, v in result["data"].items() if k != "upstream_error"}}
     return types.CallToolResult(
         isError=not result["ok"],
         structuredContent=result,
