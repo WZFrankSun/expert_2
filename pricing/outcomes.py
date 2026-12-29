@@ -10,6 +10,8 @@ if TYPE_CHECKING:
 
 # 等待到期或服务重启时，由系统自动取消的操作人。
 SYSTEM = "SYSTEM"
+# 查价连续失败的原因码：没有提交过，之后可以用原编号重新执行。
+READ_FAILURES = frozenset({"UPSTREAM_READ_FAILED", "UPSTREAM_RATE_LIMITED", "UPSTREAM_AUTH_FAILED"})
 
 
 def to_callback(outcome: dict[str, object]) -> dict[str, object]:

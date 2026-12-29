@@ -4,6 +4,10 @@ from .db.tx import Tx
 from .contract import Target
 
 
+# execution_events 中的分界：之后的事件属于用原编号重新执行的这一次。
+REOPENED = "REOPENED"
+
+
 class ApprovalReviewRequired(RuntimeError):
     """Stop workflow scheduling without reporting an unsupported rejection."""
 
@@ -136,6 +140,8 @@ def review_inventory(db: Tx) -> list[tuple[int, str, str]]:
         history = [r[0] for r in db.execute(
             "SELECT status FROM execution_events WHERE client_id=%s AND request_id=%s ORDER BY id", owner
         )]
+        if REOPENED in history:  # 只核对最近一次执行
+            history = history[len(history) - history[::-1].index(REOPENED):]
         entry = db.execute(
             "SELECT approval_id, fingerprint, stage, evidence FROM approval_executions WHERE client_id=%s AND request_id=%s",
             owner,

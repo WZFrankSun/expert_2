@@ -153,13 +153,14 @@ class PricingService:
         # SUBMITTING 落库结果不确定、且本进程确定没有发出 POST 的请求。
         self._unsent: set[tuple[str, str]] = set()
 
-    def _release_interrupted(self, client_id: str, request_id: str, result: ToolResult) -> None:
+    def _release_interrupted(self, client_id: str, request_id: str, result: ToolResult,
+                             guard: SubmissionGuard | None = None) -> None:
         """把中断的预查写回可重试状态并记录待释放结果，防止误释放新持有者的占用。"""
         # 必须在领取锁内调用：记录待写结果后把仍处于 PRECHECK 的执行写回可重试状态，
         # 防止迟到的清理误释放已经换了新持有者的 P1 占用。
         key = (client_id, request_id)
         self._pending_releases[key] = result
-        self.store.put_result(client_id, request_id, "PRECHECK", "PRECHECK", result, retry_precheck=True)
+        self.store.put_result(client_id, request_id, "PRECHECK", "PRECHECK", result, retry_precheck=True, guard=guard)
         self._pending_releases.pop(key)
 
     def flush_receipt(self, client_id: str, request_id: str) -> None:
@@ -343,7 +344,7 @@ class PricingService:
                 with self._release_lock:
                     if status == "SUBMITTING" and isinstance(exc, CommitUncertain):
                         self._mark_unsent(access.client_id, request_id)
-                    self._release_interrupted(access.client_id, request_id, interrupted)
+                    self._release_interrupted(access.client_id, request_id, interrupted, guard)
             raise
         if not saved:
             if post:

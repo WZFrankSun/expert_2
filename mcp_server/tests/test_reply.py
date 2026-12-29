@@ -10,7 +10,7 @@ import anyio
 from integrations.sp_http import UpstreamError
 from mcp_server.tools import answer_tool
 from pricing.db.errors import CommitUncertain, DatabaseUnavailable
-from pricing.workflow import PricingWorkflow, WorkflowPolicy, WorkflowStopped
+from pricing.workflow import MCP, PricingWorkflow, WorkflowPolicy, WorkflowStopped
 from test_workflow import WorkflowCase, quote
 
 UPDATE = "update_amazon_listing_price"
@@ -320,10 +320,94 @@ class AbandonedTests(ReplyCase):
         self.assertEqual((self.outcome()["code"], self.posts), ("CANCELLED_BEFORE_SUBMISSION", 0))
 
     def test_one_failed_cancel_does_not_block_other_tasks(self):
-        self.workflow._unsettled.update({"missing", "test-request"})
-        self.workflow.enqueue(self.task)
+        self.workflow._unsettled.update({"missing", "broken", "test-request"})
+        self.workflow.enqueue(self.task, source=MCP)
+        self.workflow.enqueue(replace(self.task, request_id="broken", approval_id="b", seller_sku="B"), source=MCP)
+        self.direct("UPDATE pricing_tasks SET task='{}' WHERE request_id='broken'")
         self.recover()
         self.assertEqual((self.workflow._unsettled, self.posts), (set(), 0))
+        self.assertEqual(self.outcome()["code"], "CANCELLED_BEFORE_SUBMISSION")
+
+    def test_uncertain_duplicate_never_cancels_a_kafka_task(self):
+        self.workflow.enqueue(self.task)
+        with patch.object(self.workflow.store, "enqueue", side_effect=CommitUncertain("lost")), \
+                self.assertRaises(CommitUncertain):
+            self.answer()
+        self.effect = 0
+        self.recover()
+        self.assertEqual((self.outcome()["status"], self.posts), ("CONFIRMED", 1))
+
+    def test_earlier_mark_does_not_cancel_a_reopened_task(self):
+        self.workflow.enqueue(self.task, source=MCP)
+        self.workflow.settle_reply("test-request")
+        self.workflow._unsettled.add("test-request")  # 上一次的取消已保存，但当时没有收到数据库确认
+        self.upstream.get_item.side_effect = self.current
+        self.effect = 3
+        self.assertTrue(self.call()["ok"])
+        self.assertEqual(self.posts, 1)
+
+
+class RestartTests(ReplyCase):
+    """重启后，重启前收到的 MCP 请求已没有人在等：没提交的取消，已提交的继续回查。"""
+    effect = 3
+
+    def restarted(self, seconds=60):
+        self.now += 1
+        self.restart()
+        self.advance(seconds)
+
+    def replies(self):
+        return self.direct("SELECT COUNT(*) FROM workflow_events WHERE kind='REPLY' AND status='FAILED'")[0][0]
+
+    def test_queued_request_is_cancelled_and_can_run_again(self):
+        self.workflow.enqueue(self.task, source=MCP)
+        self.restarted()
+        self.assertEqual((self.outcome()["code"], self.posts), ("CANCELLED_BEFORE_SUBMISSION", 0))
+        self.receiver.post.assert_not_called()
+        self.assertTrue(self.call()["ok"])
+        self.assertEqual(self.posts, 1)
+
+    def test_submitted_request_keeps_verifying(self):
+        self.workflow.enqueue(self.task, source=MCP)
+        self.workflow.run_once()
+        self.assertEqual(self.posts, 1)
+        self.restarted()
+        self.assertEqual((self.outcome()["status"], self.posts, self.replies()), ("CONFIRMED", 1, 1))
+        self.receiver.post.assert_called_once()
+
+    def test_request_already_answered_is_not_answered_again(self):
+        self.effect = 290
+        self.assertFalse(self.call()["ok"])
+        self.restarted(300)
+        self.assertEqual((self.outcome()["status"], self.replies()), ("CONFIRMED", 1))
+
+    def test_kafka_task_is_not_affected(self):
+        self.workflow.enqueue(self.task)
+        self.restarted()
+        self.assertEqual((self.outcome()["status"], self.posts, self.replies()), ("CONFIRMED", 1, 0))
+
+    def test_request_received_after_restart_is_not_affected(self):
+        self.now += 1
+        self.restart()
+        self.assertTrue(self.call()["ok"])
+        self.assertEqual((self.posts, self.replies()), (1, 0))
+
+    def test_request_received_by_the_old_instance_during_startup(self):
+        """新实例已创建但还没取得实例锁时，旧实例仍可能收到请求。"""
+        self.now += 5
+        self.workflow.enqueue(self.task, source=MCP)
+        self.now += 5
+
+        async def serve():
+            async with anyio.create_task_group() as workers:
+                workers.start_soon(self.workflow.run)
+                with anyio.fail_after(20):
+                    while self.outcome() is None:
+                        await anyio.sleep(0.05)
+                workers.cancel_scope.cancel()
+
+        anyio.run(serve)
+        self.assertEqual((self.outcome()["code"], self.posts), ("CANCELLED_BEFORE_SUBMISSION", 0))
 
 
 if __name__ == "__main__":

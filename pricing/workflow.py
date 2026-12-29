@@ -17,7 +17,7 @@ from .contract import TargetError, ToolResult
 from .dispatch import Dispatcher
 from .control_store import ControlStore, SubmissionGuard
 from .log_fields import log_delivery, log_outcome
-from .outcomes import SYSTEM, to_callback, to_reply
+from .outcomes import READ_FAILURES, SYSTEM, to_callback, to_reply
 from .service import ClientAccess, PricingService, authorized_target, is_price_rejection, tool_result
 from .store import InvalidStoredRequest, RequestConflict
 from .db.errors import DB_ERRORS, CommitUncertain, DatabaseUnavailable, fault_name, is_outage, is_transient
@@ -177,6 +177,7 @@ class PricingWorkflow:
         self._alerted: set[str] = set()
         self._waiting: set[str] = set()  # 正有调用方等待结果的请求编号
         self._unsettled: set[str] = set()  # 没能给出答复的请求编号，领取任务前先处理
+        self._started = clock()  # 早于此刻的 MCP 请求由上一个进程接收，已没有调用方在等
         self._pending_deliveries: dict[str, tuple[int, DeliveryAttempt]] = {}
         self._errors = 0
         self._progress: float | None = None
@@ -209,7 +210,10 @@ class PricingWorkflow:
             raise WorkflowStopped("后台已停止，暂不接收新请求")
         task = PricingTask(**{key: value for key, value in arguments.items() if key != "dry_run"})
         try:
-            return self.enqueue(task, source=MCP)
+            state = self.enqueue(task, source=MCP)
+            if state.newly_enqueued:
+                self._unsettled.discard(task.request_id)  # 重新执行后不再处理上一次留下的标记
+            return state
         except (RequestConflict, InvalidStoredRequest):
             return tool_result("REQUEST_ID_CONFLICT", "请求编号已被占用或请求参数不一致")
         except CommitUncertain:
@@ -248,7 +252,8 @@ class PricingWorkflow:
         """处理没能给出答复的请求：调用方会当作失败，因此还没提交的不能再改价。"""
         for request_id in list(self._unsettled):
             try:
-                self.settle_reply(request_id)
+                if self.store.source(self.access.client_id, request_id) == MCP:  # Kafka 任务没有调用方，照常执行
+                    self.settle_reply(request_id)
             except Exception as exc:
                 if is_transient(exc):
                     raise  # 数据库恢复后先处理这些请求，再领取任务
@@ -298,6 +303,7 @@ class PricingWorkflow:
         """常驻运行入口：调用方必须已持有数据库服务锁，内部用 Dispatcher 有界调度。"""
         dispatcher = Dispatcher(self)
         self._stopped = False
+        self._started = self._clock()  # 取得实例锁后才运行到这里，此前旧实例仍可能接收请求
         failures = 0
         try:
             while True:
@@ -360,8 +366,10 @@ class PricingWorkflow:
         self.store.release_lost_claims()
         if self._pending_fault is not None:
             self._flush_fault()
-        self._settle_abandoned()
         started = self._overdue_extended
+        if not started:
+            self._unsettled.update(self.store.unanswered(self.access.client_id, self._started))
+        self._settle_abandoned()
         timeout, step = self._policy.verification_timeout, catch_up_step(self._policy.get_rps)
         if not started:
             self.store.extend_overdue(self.access.client_id, now, timeout, step)
@@ -677,13 +685,17 @@ class PricingWorkflow:
                     reasons.append(reason)
             if reasons:
                 outcome["rejection_reasons"] = reasons
+        exhausted = result if status == "FAILED" and result["retryable"] else None
         # 最终结果和待回传记录在同一次事务中保存，避免只存了一半。
         enabled = self._result_client is not None
+        if (exhausted is not None and result["code"] in READ_FAILURES
+                and self.store.source(state.client_id, state.task.request_id) == MCP):
+            # 查价连续失败，没有提交过：已当场返回失败，不再回传，平台可用原编号重新执行。
+            outcome["rerun"], enabled = True, False
         finished = replace(
             state, observation=observation, outcome=outcome, delivery_status="PENDING" if enabled else "DISABLED",
             next_attempt_at=self._clock() if enabled else None,
         )
-        exhausted = result if status == "FAILED" and result["retryable"] else None
         saved = self.store.save(finished, exhausted=exhausted, event=(self._clock(), "OUTCOME", status, None),
                                 release=status == "UNKNOWN", trace=trace, abandoned=abandoned)
         if saved:
