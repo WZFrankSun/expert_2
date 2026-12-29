@@ -420,7 +420,8 @@ class PricingService:
         if units is None or len(format_money(price).partition(".")[2]) > units:
             error = tool_result("INVALID_ARGUMENT", "目标金额超出报价币种精度或币种暂未支持")
             return "REJECTED", _execution("REJECTED", data, error)
-        if expected is not None and snapshot.price != expected:
+        # 正式改价时目标已达到就算成功：重新发起的请求可能仍带着上次生效前的现价。
+        if expected is not None and snapshot.price != expected and (dry_run or snapshot.price != price):
             error = tool_result("PRICE_CHANGED_SINCE_APPROVAL", "现价已变化，请重新确认")
             return "REJECTED", _execution("REJECTED", data, error)
         status = "VALIDATED" if dry_run else "NO_CHANGE" if snapshot.price == price else "SUBMITTING"

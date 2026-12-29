@@ -95,6 +95,21 @@ class UpdateTests(PricingCase):
         self.assertEqual(self.query()["data"]["current_price"], "49.99")
         self.http.modify_price.assert_not_called()
 
+    def test_price_already_at_target_wins_over_stale_expected_price(self):
+        # 上一次改价生效后重新发起，带来的仍是旧现价：目标已达到，不能报“现价已变化”。
+        self.http.get_item.return_value = quote("42.99")
+        result = self.update(expected_current_price="49.99")
+        self.assertEqual((result["ok"], result["code"]), (True, "PRICE_ALREADY_AT_TARGET"))
+        self.http.modify_price.assert_not_called()
+
+    def test_stale_expected_price_still_blocks_other_cases(self):
+        self.http.get_item.return_value = quote("45.00")
+        self.assertEqual(self.update(expected_current_price="49.99")["code"], "PRICE_CHANGED_SINCE_APPROVAL")
+        self.http.get_item.return_value = quote("42.99")
+        preview = self.update(request_id="preview", expected_current_price="49.99", dry_run=True)
+        self.assertEqual(preview["code"], "PRICE_CHANGED_SINCE_APPROVAL")
+        self.http.modify_price.assert_not_called()
+
     def test_read_only_identity_cannot_submit_even_when_scope_matches(self):
         self.access = ClientAccess("client", True, False, self.access.allowed_shops, self.access.allowed_marketplaces)
         self.assertEqual(self.update()["code"], "FORBIDDEN")
