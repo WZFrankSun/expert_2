@@ -289,7 +289,7 @@ WORKFLOW_ENABLED=false
 KAFKA_ENABLED=false
 RESULT_CALLBACK_ENABLED=false
 PRECHECK_RETRY_DELAYS=2,5,10
-VERIFY_DELAYS=5,5,10,60
+VERIFY_DELAYS=5,5,10,10,10,60
 VERIFY_TIMEOUT_SECONDS=900
 RESULT_CALLBACK_URL=
 RESULT_CALLBACK_TOKEN=
@@ -317,7 +317,7 @@ EXCEPTION_RETRY_CODES=
 
 - 启用后台处理前核对刊登地址、数据库名和调用方。设置 `WORKFLOW_ENABLED=true` 后会执行该调用方已入队的到期任务，**可能正式改价**。须开启 MCP 读写权限并配置店铺、站点白名单。离线测试请使用上面的模拟命令。
 - 后台与 MCP 共用调价服务，MCP 正式改价也写入同一个队列。模拟任务通过 `PricingWorkflow.enqueue` 入队。关闭 MCP 时不注册 /mcp 路由，仍启动 ASGI 进程并使用 MCP_CLIENT_ID 和相同授权配置。两个入口不能同时关闭。Kafka 配置、依赖和验收要求见第 9 节。
-- 间隔单位均为秒。P1 首次失败后默认重试三次。P3 在受理后第 5、10、20 秒回查，之后按 `VERIFY_DELAYS` 的最后一个间隔重复，满 `VERIFY_TIMEOUT_SECONDS` 结束，到期前最后查一次，单次接口异常不结束任务。服务重启或数据库恢复时已到期的任务，先读一次价再下结论，多条同时到期时按读价限速依次错开。旧版本按较短窗口保存的任务，重启后补足到 `VERIFY_TIMEOUT_SECONDS`。`VERIFY_MAX_ATTEMPTS` 已停用，仍设置时拒绝启动。P1 耗尽后同编号重放只返回失败，重新执行需新编号。P2 结果不明时只回查。
+- 间隔单位均为秒。P1 首次失败后默认重试三次。P3 在受理后第 5、10、20、30、40 秒回查，之后按 `VERIFY_DELAYS` 的最后一个间隔重复，满 `VERIFY_TIMEOUT_SECONDS` 结束，到期前最后查一次，单次接口异常不结束任务。服务重启或数据库恢复时已到期的任务，先读一次价再下结论，多条同时到期时按读价限速依次错开。旧版本按较短窗口保存的任务，重启后补足到 `VERIFY_TIMEOUT_SECONDS`。`VERIFY_MAX_ATTEMPTS` 已停用，仍设置时拒绝启动。P1 耗尽后同编号重放只返回失败，重新执行需新编号。P2 结果不明时只回查。
 - 刊登服务以 HTTP 200 返回业务错误码时，按错误码处理。预查：10001、10002、70005 和店铺未启用（20001）直接失败，其他 20001、70001、10500 按 `PRECHECK_RETRY_DELAYS` 重试。提交：70001 且带 Amazon 明确拒绝信息时判拒绝，其余错误码一律进入回查，不重复提交。分类集中在 `pricing/upstream_codes.py`。
 - 刊登平台限制改价接口每秒最多 2 次，`SP_POST_RPS` 大于 2 时拒绝启动。MCP 与后台共用这一额度。
 - HTTP 回传要求启用工作流并设置 RESULT_CALLBACK_ENABLED=true 和 RESULT_CALLBACK_URL，可选独立 Bearer Token。关闭回传时新结果记为 DISABLED，不自动补发。已有 PENDING 记录暂停，重新启用时恢复。正式接收协议待确认。

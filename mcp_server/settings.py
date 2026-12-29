@@ -147,7 +147,7 @@ def _post_rps(env: Mapping[str, str]) -> int:
 def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
     defaults = WorkflowPolicy()
     if "VERIFY_MAX_ATTEMPTS" in env:
-        raise ValueError("VERIFY_MAX_ATTEMPTS 已停用，请删除，并核对 VERIFY_DELAYS（默认 5,5,10,60）"
+        raise ValueError("VERIFY_MAX_ATTEMPTS 已停用，请删除，并核对 VERIFY_DELAYS（默认 5,5,10,10,10,60）"
                          "和 VERIFY_TIMEOUT_SECONDS（默认 900）")
 
     def delays(name: str, default: tuple[float, ...]) -> tuple[float, ...]:

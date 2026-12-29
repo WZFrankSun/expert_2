@@ -76,7 +76,7 @@ class WindowTests(WorkflowCase):
         self.workflow.enqueue(self.task)
         self.run_step()
 
-    def test_polls_every_minute_then_once_before_deadline(self):
+    def test_polls_early_then_every_minute_then_once_before_deadline(self):
         starts = []
 
         def observe(*args, **kwargs):
@@ -88,7 +88,7 @@ class WindowTests(WorkflowCase):
         while (state := self.workflow.get(self.task.request_id)).outcome is None:
             self.now = state.next_attempt_at
             self.assertTrue(self.workflow.run_once())
-        self.assertEqual(starts, [5, 10, 20, *range(80, 861, 60), 890])
+        self.assertEqual(starts, [5, 10, 20, 30, 40, *range(100, 881, 60), 890])
         self.assertEqual((self.now, state.outcome["code"]), (900, "PRICE_VERIFICATION_TIMEOUT"))
         self.upstream.modify_price.assert_called_once()
 
@@ -98,7 +98,7 @@ class WindowTests(WorkflowCase):
         for due, error in zip((5, 10, 20), errors):
             self.now, self.upstream.get_item.side_effect = due, error
             self.assertIsNone(self.run_step().outcome)
-        self.now, self.upstream.get_item.side_effect = 80, None
+        self.now, self.upstream.get_item.side_effect = 30, None
         self.upstream.get_item.return_value = quote("42.99")
         self.assertEqual(self.run_step().outcome["status"], "CONFIRMED")
 
@@ -124,11 +124,11 @@ class WindowTests(WorkflowCase):
         self.assertEqual(self.workflow.get(self.task.request_id).verification_deadline, 900)
 
     def test_missed_minute_nodes_are_not_replayed_in_a_burst(self):
-        for due in (5, 10, 20):
+        for due in (5, 10, 20, 30, 40):
             self.now = due
             self.run_step()
-        self.now = 400
-        self.assertEqual(self.run_step().next_attempt_at, 440)
+        self.now = 420
+        self.assertEqual(self.run_step().next_attempt_at, 460)
 
     def test_slow_first_and_restart(self):
         def slow(*args, **kwargs):

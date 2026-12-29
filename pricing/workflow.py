@@ -51,7 +51,7 @@ class WorkflowPolicy:
     """后台调度策略配置，所有间隔单位为秒，默认值可由环境变量覆盖。"""
 
     # P3 回查节点间隔（最后一个间隔重复使用）和总窗口。
-    verification_delays: tuple[float, ...] = (5.0, 5.0, 10.0, 60.0)
+    verification_delays: tuple[float, ...] = (5.0, 5.0, 10.0, 10.0, 10.0, 60.0)
     verification_timeout: float = 900.0
     # 预查/提交可重试失败的退避间隔。
     submission_retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
