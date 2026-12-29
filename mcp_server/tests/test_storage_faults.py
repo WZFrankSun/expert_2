@@ -79,15 +79,58 @@ class RecoveryTests(WorkflowCase):
                 self.assertEqual(self.workflow.get(self.task.request_id).outcome["status"], "CONFIRMED")
                 self.upstream.modify_price.assert_called_once()
 
-    def test_permanent_errors_stay_isolated_for_review(self):
+    def test_permanent_errors_are_reported_without_retry(self):
         for error in PERMANENT:
             with self.subTest(error=repr(error)):
                 self.reset_data()
                 self.restart()
                 self.assertEqual(self.isolate(error), 1, "不可重试的异常不应反复执行")
                 self.finish()
-                self.assertIsNone(self.workflow.get(self.task.request_id).outcome)
+                outcome = self.workflow.get(self.task.request_id).outcome
+                self.assertEqual((outcome["status"], outcome["code"]), ("FAILED", "INTERNAL_ERROR"))
         self.upstream.modify_price.assert_not_called()
+
+    def test_recoverable_errors_are_reported_after_the_pause_limit(self):
+        """可恢复错误一直不好：首次隔离后 30 分钟内持续自动恢复，之后报失败并释放商品。"""
+        self.isolate(PoolTimeout("busy"))
+        first = self.now
+        with patch.object(self.workflow, "_submit", side_effect=PoolTimeout("busy")) as submit:
+            while self.now < first + 1799:
+                self.now = min(self.now + 10, first + 1799)
+                self.workflow.run_once()
+                self.assertIsNone(self.workflow.get(self.task.request_id).outcome)
+            self.assertGreater(submit.call_count, 100)
+            for _ in range(6):
+                self.now += 10
+                self.workflow.run_once()
+        outcome = self.workflow.get(self.task.request_id).outcome
+        self.assertEqual((outcome["status"], outcome["code"]), ("FAILED", "INTERNAL_ERROR"))
+        self.assertIsNone(self.pricing.store.listing_hold(self.task.normalized()[1], self.now, 60))
+        self.upstream.modify_price.assert_not_called()
+
+    def test_downtime_does_not_replace_recovery_with_a_failure(self):
+        """隔离后停机超过 30 分钟：重启后先恢复执行一次，不直接报失败。"""
+        self.isolate(PoolTimeout("busy"))
+        self.now += 7200
+        self.restart()
+        self.finish()
+        self.assertEqual(self.workflow.get(self.task.request_id).outcome["status"], "CONFIRMED")
+        self.upstream.modify_price.assert_called_once()
+
+    def test_confirmed_execution_wins_over_the_internal_error(self):
+        self.workflow.enqueue(self.task)
+        self.run_step()
+        self.now += 2
+        with patch.object(self.pricing, "observe", side_effect=ValueError("bug")):
+            self.workflow.run_once()
+        self.upstream.get_item.return_value = quote("42.99")
+        self.pricing.get_price(self.access, shop=self.task.shop, seller_sku=self.task.seller_sku,
+                               marketplace=self.task.marketplace, request_id=self.task.request_id)
+        self.now += 31
+        self.workflow.run_once()
+        outcome = self.workflow.get(self.task.request_id).outcome
+        self.assertEqual((outcome["status"], outcome["code"]), ("CONFIRMED", "PRICE_UPDATE_CONFIRMED"))
+        self.upstream.modify_price.assert_called_once()
 
     def test_contention_does_not_pause_the_whole_service(self):
         """锁等待、死锁和连接池排队只影响当前任务；真正的断连才触发数据库熔断。"""

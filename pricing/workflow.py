@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from threading import Lock
@@ -132,6 +133,7 @@ class PricingWorkflow:
         self._pending_fault: tuple[str, float, str, bool, int, str | None] | None = None
         self._recovery_due = 0.0
         self._overdue_extended = False
+        self._alerted: set[str] = set()
         self._pending_deliveries: dict[str, tuple[int, DeliveryAttempt]] = {}
         self._errors = 0
         self._progress: float | None = None
@@ -207,16 +209,53 @@ class PricingWorkflow:
         return worked
 
     def _maintain(self, now):
-        """每次领取任务前的维护：释放丢失的领取、补写暂存故障、定期恢复因存储异常隔离的任务。"""
+        """每次领取任务前的维护：释放丢失的领取、补写暂存故障、定期恢复或收尾被隔离的任务。"""
         self.store.release_lost_claims()
         if self._pending_fault is not None:
             self._flush_fault()
-        if not self._overdue_extended:
+        started = self._overdue_extended
+        if not started:
             self.store.extend_overdue(self.access.client_id, now, final_check_lead(self._policy.verification_timeout))
             self._overdue_extended = True
         if now >= self._recovery_due:
+            if started:  # 刚启动时先尝试恢复，停机时间不能直接算作恢复失败
+                self._conclude_isolated(now)
             self.store.resume_storage_faults(self.access.client_id, now, self._policy.verification_timeout)
             self._recovery_due = now + _RECOVERY_INTERVAL
+
+    def _conclude_isolated(self, now: float) -> None:
+        """不会再自动恢复的隔离任务直接给出结论并释放商品，单条失败不影响其他任务。"""
+        states, broken = self.store.isolated(self.access.client_id, now, self._policy.fault_max_pause)
+        for request_id in broken:
+            self._alert_once(request_id, "InvalidTask")
+        for state in states:
+            try:
+                if not self._conclude(state, *self._abandoned_result(state), abandoned=True):
+                    self._alert_once(state.task.request_id, "StateChanged")
+            except Exception as exc:
+                if is_outage(exc):
+                    raise
+                self._alert_once(state.task.request_id, fault_name(exc))
+
+    def _abandoned_result(self, state: TaskState) -> tuple[ToolResult, str]:
+        """隔离任务的结论：已有真实结论则采用，进入过提交阶段的按结果不明处理，其余为未提交。"""
+        client_id, request_id = self.access.client_id, state.task.request_id
+        with suppress(Exception):  # 尽量补存提交回执；数据库不可用时后面的读取会报错
+            self.service.flush_receipt(client_id, request_id)
+        record = self.service.store.get(client_id, request_id)
+        if record is not None and record.status in _FINAL:
+            return record.result, record.status
+        submitted = (state.submission_t0 is not None or state.verification_deadline is not None
+                     or record is not None and record.status != "PRECHECK")
+        # retryable 只用于让 save 在同一事务中关闭预查，不代表还会重试。
+        return {"ok": False, "code": "INTERNAL_ERROR", "message": "内部处理异常，请核对现价后再调价",
+                "retryable": not submitted, "data": record.result["data"] if record else {"request_id": request_id},
+                }, "UNKNOWN" if submitted else "FAILED"
+
+    def _alert_once(self, request_id: str, error: str) -> None:
+        if request_id not in self._alerted:
+            self._alerted.add(request_id)
+            _LOG.critical("isolated task needs manual review request=%r error=%s", request_id, error)
 
     def run_once(self) -> bool:
         """离线调用使用的同步单步执行；在线常驻循环走 Dispatcher。"""
@@ -460,7 +499,16 @@ class PricingWorkflow:
     def _finish(
         self, state: TaskState, result: ToolResult, status: str, trace: dict[str, object] | None = None,
     ) -> None:
-        """写入任务最终结论及待回传记录；结论、事件和释放占用在同一事务中完成。"""
+        """写入任务最终结论；没写成时稍后重新读取执行记录再决定。"""
+        if not self._conclude(state, result, status, trace):
+            # 执行记录已被抢先改变（并发领取或已有真实结论）；下一步读取它，而不是发布过期结论。
+            self.store.save(replace(state, next_attempt_at=self._clock() + _IDLE_INTERVAL))
+
+    def _conclude(
+        self, state: TaskState, result: ToolResult, status: str, trace: dict[str, object] | None = None,
+        *, abandoned: bool = False,
+    ) -> bool:
+        """生成并保存最终结论及待回传记录；结论、事件和释放占用在同一事务中完成。"""
         data = result["data"]
         task = state.task
         observation = state.observation
@@ -504,12 +552,11 @@ class PricingWorkflow:
             next_attempt_at=self._clock() if enabled else None,
         )
         exhausted = result if status == "FAILED" and result["retryable"] else None
-        if self.store.save(finished, exhausted=exhausted, event=(self._clock(), "OUTCOME", status, None),
-                           release=status == "UNKNOWN", trace=trace):
+        saved = self.store.save(finished, exhausted=exhausted, event=(self._clock(), "OUTCOME", status, None),
+                                release=status == "UNKNOWN", trace=trace, abandoned=abandoned)
+        if saved:
             log_outcome(outcome)
-        else:
-            # 执行记录已被抢先改变（并发领取或已有真实结论）；下一步读取它，而不是发布过期结论。
-            self.store.save(replace(state, next_attempt_at=self._clock() + _IDLE_INTERVAL))
+        return saved
 
     def _deliver(self, state: TaskState, outcome: dict[str, object], permit=None) -> None:
         """把已保存的最终结果回传给平台，仅重试回传，绝不再次改价。"""

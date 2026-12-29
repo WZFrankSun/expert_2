@@ -40,8 +40,9 @@ def write(logger: logging.Logger, level: int, **fields: object) -> None:
 def log_outcome(outcome: dict[str, object]) -> None:
     """调价最终结果。只能在结论已提交到数据库之后调用。"""
     done = outcome.get("status") in ("CONFIRMED", "NO_CHANGE")
+    internal = outcome.get("code") in ("INTERNAL_ERROR", "SYSTEM_PAUSE_LIMIT")  # 我方或接口故障，需要排查
     issues = ",".join(str(item["code"]) for item in outcome.get("rejection_reasons") or () if item.get("code"))
-    write(_OUTCOME, logging.INFO if done else logging.WARNING, request_id=outcome.get("request_id"),
+    write(_OUTCOME, logging.INFO if done else logging.ERROR if internal else logging.WARNING, request_id=outcome.get("request_id"),
           shop=outcome.get("shop"), sku=outcome.get("seller_sku"), site=outcome.get("marketplace"),
           target=outcome.get("target_price"), status=outcome.get("status"), code=outcome.get("code"),
           reason=outcome.get("message"), issues=issues or None)

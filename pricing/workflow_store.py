@@ -193,6 +193,32 @@ class WorkflowStore:
                 """, (now, state.verification_deadline, state.precheck_observed_at, client_id, state.task.request_id))
                 self.event(db, client_id, state.task.request_id, now, "FAULT", "RESUMED")
 
+    def isolated(self, client_id: str, now: float, limit: float) -> tuple[list[TaskState], list[str]]:
+        """列出不会再自动恢复、又没有结论的隔离任务：错误不可恢复，或首次隔离已满 limit 秒。
+
+        返回可收尾的任务，以及内容损坏、无法解码的请求编号。
+        """
+        with tx(self.pool) as db:
+            rows = db.execute(f"""
+                SELECT t.* FROM pricing_tasks t
+                JOIN workflow_events f ON f.id = (
+                    SELECT max(id) FROM workflow_events w WHERE w.client_id=t.client_id
+                    AND w.request_id=t.request_id AND w.kind='FAULT')
+                WHERE t.client_id=%s AND t.next_attempt_at IS NULL AND t.claim_token IS NULL
+                  AND t.delivery_status='NOT_READY' AND f.status='ISOLATED'
+                  AND (f.detail IS NULL OR f.detail NOT IN ({", ".join(["%s"] * len(TRANSIENT_NAMES))})
+                       OR (SELECT min(event_at) FROM workflow_events w WHERE w.client_id=t.client_id
+                           AND w.request_id=t.request_id AND w.kind='FAULT' AND w.status='ISOLATED') <= %s)
+                ORDER BY t.request_id
+            """, (client_id, *TRANSIENT_NAMES, now - limit)).fetchall()
+        states, broken = [], []
+        for row in rows:
+            try:
+                states.append(read_state(row))
+            except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+                broken.append(row["request_id"])
+        return states, broken
+
     def extend_overdue(self, client_id: str, now: float, lead: float) -> int:
         """服务启动后调用一次：停机期间到期或来不及再查的回查任务，顺延到还能读一次价。"""
         with tx(self.pool) as db:
@@ -517,11 +543,12 @@ class WorkflowStore:
     def save(
         self, state: TaskState, *, exhausted: ToolResult | None = None,
         event: tuple[float, str, str, str | None] | None = None, release: bool = False,
-        trace: dict[str, object] | None = None,
+        trace: dict[str, object] | None = None, abandoned: bool = False,
     ) -> bool:
         """带版本与 token 条件地保存任务状态；若 P1 重试耗尽则同事务关闭执行记录。
 
         release=True 时同事务释放未决提交占用的商品。trace 为本次刊登接口错误，写入任务事件。
+        abandoned=True 用于隔离任务收尾：已没有执行者，仍占用商品的预查也一并关闭。
         返回 False 表示须重新读取执行记录后再决定。
         """
         with tx(self.pool) as db:
@@ -533,6 +560,7 @@ class WorkflowStore:
                 task, target, fingerprint = state.task.normalized()
                 if not ExecutionStore.close_precheck(
                     db, state.client_id, task.request_id, fingerprint, target, exhausted, approval_id=task.approval_id,
+                    close_ready=abandoned,
                 ):
                     return False
             freed = release and self._release(db, state)
