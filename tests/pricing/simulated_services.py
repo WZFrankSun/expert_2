@@ -15,6 +15,7 @@ import requests
 
 from db import migrate
 from integrations.result_http import ResultHttpClient
+from mcp_server.tools import answer_tool
 from mysql_env import create_test_database, drop_test_database, load_config
 from pricing.db.pool import ConnectParams, make_pool
 from pricing.service import ClientAccess, PricingService
@@ -154,7 +155,8 @@ def run_batch(count: int, concurrency: int, *, mcp: int = 0, timeout: float | No
                     group.start_soon(mcp_update, task)
                 deadline = time.monotonic() + timeout
                 expected = {task.request_id for task in tasks + mcp_tasks}
-                while time.monotonic() < deadline and not expected <= receiver.delivered():
+                while time.monotonic() < deadline and not (
+                        expected <= receiver.delivered() and len(mcp_results) == 2 * len(mcp_tasks)):
                     await anyio.sleep(0.5)
                 group.cancel_scope.cancel()
 
@@ -162,8 +164,9 @@ def run_batch(count: int, concurrency: int, *, mcp: int = 0, timeout: float | No
             arguments = dict(request_id=task.request_id, shop=task.shop, seller_sku=task.seller_sku,
                              marketplace=task.marketplace, approval_id=task.approval_id,
                              operator_id=task.operator_id, new_price=task.new_price, dry_run=False)
-            for _ in range(2):  # The caller resends the same request, as it would after a timeout.
-                mcp_results.append(await anyio.to_thread.run_sync(workflow.accept, arguments))
+            for _ in range(2):  # The caller resends the same request after it was answered.
+                reply = await answer_tool(service, access, "update_amazon_listing_price", arguments, workflow)
+                mcp_results.append(reply.structuredContent)
 
         try:
             store.recover_on_start()
