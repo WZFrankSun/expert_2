@@ -11,7 +11,6 @@ from threading import Event
 from unittest.mock import AsyncMock, Mock, patch
 
 from integrations.sp_http import UpstreamError
-from mcp_server.tools import call_pricing_tool
 from mq.consumer import ConsumerLoop, KafkaRuntime
 from mq.contract import decode
 from mq.ingress import Ingress
@@ -182,8 +181,7 @@ class SharedExecutionTests(MySQLTestCase):
 
     def mcp(self, **changes):
         args = json.loads(record(**changes).value) | {"dry_run": False}
-        return call_pricing_tool(self.workflow.service, ACCESS, "update_amazon_listing_price",
-                                 args, self.workflow).structuredContent["code"]
+        return self.workflow.accept(args)
 
     def test_concurrent_mcp_and_kafka(self):
         entered, release = Event(), Event()
@@ -199,7 +197,7 @@ class SharedExecutionTests(MySQLTestCase):
         future = self.executor.submit(self.workflow.run_once)
         try:
             self.assertTrue(entered.wait(3))
-            self.assertEqual(self.mcp(request_id="other", approval_id="new"), "OK")
+            self.assertTrue(self.mcp(request_id="other", approval_id="new").newly_enqueued)
         finally:
             release.set()
         self.assertTrue(future.result(5))

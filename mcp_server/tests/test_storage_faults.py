@@ -62,7 +62,7 @@ class AcceptAvailabilityTests(WorkflowCase):
         self.assertEqual(self.accept(shop="unknown")["code"], "UNSUPPORTED_SHOP")  # 参数错误仍直接返回
 
     def test_accepts_before_the_background_starts(self):
-        self.assertEqual(self.accept()["code"], "OK")
+        self.assertTrue(self.accept().newly_enqueued)
 
     def test_refuses_after_the_background_stopped(self):
         with patch.object(self.workflow, "_poll", side_effect=pymysql.err.DataError(1406, "Data too long")), \
@@ -73,7 +73,7 @@ class AcceptAvailabilityTests(WorkflowCase):
     def test_refuses_while_the_fault_journal_is_unusable(self):
         dispatcher = Dispatcher(self.workflow)
         self.addCleanup(dispatcher.close)
-        self.assertEqual(self.accept(request_id="before", approval_id="approval-0")["code"], "OK")
+        self.assertTrue(self.accept(request_id="before", approval_id="approval-0").newly_enqueued)
         with self.assertLogs("pricing.fault_store", "CRITICAL"):
             dispatcher.faults.store.stop()
         self.assert_refused()

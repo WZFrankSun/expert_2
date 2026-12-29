@@ -8,6 +8,7 @@ from time import time
 
 from .control_store import ControlStore
 from .db.tx import Tx, tx
+from .outcomes import SYSTEM
 from .service import ClientAccess, PricingService
 from .workflow_store import TaskState, WorkflowStore, read_state
 
@@ -106,10 +107,11 @@ class TaskAdmin:
                         AND w.request_id=t.request_id AND w.kind='RESEND') AS resends
                 FROM pricing_tasks t
                 LEFT JOIN executions e USING(client_id, request_id)
-                LEFT JOIN workflow_events wstart ON wstart.client_id=t.client_id AND wstart.request_id=t.request_id
-                    AND wstart.kind='ENQUEUE'
-                LEFT JOIN workflow_events wfinal ON wfinal.client_id=t.client_id AND wfinal.request_id=t.request_id
-                    AND wfinal.kind='OUTCOME'
+                LEFT JOIN workflow_events wstart ON wstart.id=(SELECT max(id) FROM workflow_events w
+                    WHERE w.client_id=t.client_id AND w.request_id=t.request_id AND w.kind='ENQUEUE')
+                LEFT JOIN workflow_events wfinal ON wfinal.id=(SELECT max(id) FROM workflow_events w
+                    WHERE w.client_id=t.client_id AND w.request_id=t.request_id AND w.kind='OUTCOME'
+                      AND t.outcome<>'null')
                 LEFT JOIN workflow_events wlast ON wlast.id=(SELECT max(id) FROM workflow_events w
                     WHERE w.client_id=t.client_id AND w.request_id=t.request_id AND w.kind IN ('DELIVERY','RESEND'))
                 LEFT JOIN workflow_events wfault ON wfault.id=(SELECT max(id) FROM workflow_events w
@@ -166,6 +168,8 @@ class TaskAdmin:
 
     def cancel(self, request_ids: list[str], actor: str, reason: str) -> list[dict]:
         actor = _reference(actor)
+        if actor == SYSTEM:
+            raise ValueError("SYSTEM is reserved for automatic cancellation")
         if not reason.strip() or not reason.isprintable():
             raise ValueError("A printable cancellation reason is required")
         controls = ControlStore(

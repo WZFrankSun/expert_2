@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
@@ -113,7 +114,7 @@ class ServiceLogTests(MySQLTestCase):
             self.call("get_amazon_listing_price", seller_sku="MCP-SKU"),
             self.update("MCP-1", dry_run=True),
             self.update("MCP-1"),
-            self.update("MCP-2"),                                # 同商品已有在途调价，排队等待
+            self.update("MCP-2"),                                # 同商品上一条已生效
             self.update("MCP-1", new_price="41.99"),             # 编号冲突
             self.update("MCP-3", shop="H1-A1"),                  # 店铺未授权
             self.update("MCP-4", seller_sku="A\nB", extra=1),    # 参数错误
@@ -121,7 +122,7 @@ class ServiceLogTests(MySQLTestCase):
         self.delivered(2)
         results.append(self.call("get_amazon_listing_price", seller_sku="MCP-SKU", request_id="MCP-1"))
         self.assertEqual([r["code"] for r in results], [
-            "PRICE_QUERY_SUCCESS", "PRICE_UPDATE_VALIDATED", "OK", "OK",
+            "PRICE_QUERY_SUCCESS", "PRICE_UPDATE_VALIDATED", "PRICE_UPDATE_CONFIRMED", "PRICE_ALREADY_AT_TARGET",
             "REQUEST_ID_CONFLICT", results[5]["code"], "INVALID_ARGUMENT", "PRICE_UPDATE_CONFIRMED"])
         self.assertFalse(results[5]["ok"])
         self.assertEqual(self.post({}, token="WRONG-TOKEN-VALUE", query="?token=QUERY-SECRET-VALUE").status_code, 401)
@@ -160,10 +161,22 @@ class ServiceLogTests(MySQLTestCase):
         self.assertEqual(self.lines()[:len(lines)], lines)  # 重启后继续追加
         self.assertGreater(len(self.lines()), len(lines))
 
+    def test_waiting_request_is_answered_before_a_normal_stop(self):
+        self.world.effect_delay = 60  # 停止前一直读不到目标价
+        self.env["REPLY_TIMEOUT_SECONDS"] = "4"
+        service = self.start()
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(self.update, "MCP-1")
+            self.until(lambda: self.world.posts, "没有提交改价")
+            self.stop(service)
+            result = pending.result(10)
+        self.assertEqual((result["ok"], result["code"]), (False, "PRICE_VERIFICATION_TIMEOUT"))
+        self.assertEqual(len(self.world.posts), 1)
+
     def test_unusable_log_directory_does_not_stop_pricing(self):
         self.log_dir.write_text("occupied by a file", encoding="utf-8")
         service = self.start()
-        self.assertEqual(self.update("MCP-1")["code"], "OK")
+        self.assertEqual(self.update("MCP-1")["code"], "PRICE_UPDATE_CONFIRMED")
         self.delivered(1)
         self.assertEqual(self.call("get_amazon_listing_price", seller_sku="MCP-SKU", request_id="MCP-1")["code"],
                          "PRICE_UPDATE_CONFIRMED")

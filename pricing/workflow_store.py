@@ -210,7 +210,9 @@ class WorkflowStore:
                   AND t.delivery_status='NOT_READY' AND f.status='ISOLATED'
                   AND (f.detail IS NULL OR f.detail NOT IN ({", ".join(["%s"] * len(TRANSIENT_NAMES))})
                        OR (SELECT min(event_at) FROM workflow_events w WHERE w.client_id=t.client_id
-                           AND w.request_id=t.request_id AND w.kind='FAULT' AND w.status='ISOLATED') <= %s)
+                           AND w.request_id=t.request_id AND w.kind='FAULT' AND w.status='ISOLATED'
+                           AND w.id > COALESCE((SELECT max(id) FROM workflow_events q WHERE q.client_id=t.client_id
+                               AND q.request_id=t.request_id AND q.kind='ENQUEUE'), 0)) <= %s)
                 ORDER BY t.request_id
             """, (client_id, *TRANSIENT_NAMES, now - limit)).fetchall()
         states, broken = [], []
@@ -283,8 +285,11 @@ class WorkflowStore:
             row = self.find(db, client_id, request_id)
             return read_state(row) if row is not None else None
 
-    def enqueue(self, client_id: str, task: PricingTask, now: float) -> TaskState:
-        """幂等入队：同编号同参数不重复插入，参数冲突时由 check_request 拒绝。"""
+    def enqueue(self, client_id: str, task: PricingTask, now: float, *, source: str | None = None) -> TaskState:
+        """幂等入队：同编号同参数不重复插入，参数冲突时由 check_request 拒绝。source 为任务来源，MCP 任务有人在等结果。
+
+        MCP 再次发来确定没有提交过的任务（结论带 rerun 标记）时重新执行，与新任务一样处理。
+        """
         task, _, fingerprint = task.normalized()
         payload = json.dumps(asdict(task), ensure_ascii=False)
         # 同一请求编号的跨入口写入由命名锁串行化；任务行是否已存在在锁内判断，
@@ -298,11 +303,70 @@ class WorkflowStore:
                     INSERT INTO pricing_tasks (client_id, request_id, task, next_attempt_at, submission_t0)
                     VALUES (%s, %s, %s, %s, (SELECT submission_t0 FROM executions WHERE client_id=%s AND request_id=%s))
                 """, (client_id, task.request_id, payload, now, client_id, task.request_id))
-                self.event(db, client_id, task.request_id, now, "ENQUEUE", "QUEUED")
+                self.event(db, client_id, task.request_id, now, "ENQUEUE", "QUEUED", source)
+            elif source is not None and (read_state(existing).outcome or {}).get("rerun"):
+                self._reopen(db, client_id, task.request_id, existing["version"] + 1, now, source)
+                inserted = True
             row = self.find(db, client_id, task.request_id)
             if row is None:
                 raise RuntimeError("调价任务未写入持久存储")
             return replace(read_state(row), newly_enqueued=inserted)
+
+    def _reopen(self, db: Tx, client_id: str, request_id: str, version: int, now: float, source: str) -> None:
+        """清除上一次执行，把任务恢复为刚入队的状态。事件全部保留，最后一条 ENQUEUE 之后的属于这一次。"""
+        ExecutionStore.reopen(db, client_id, request_id, version)
+        db.execute("""
+            UPDATE pricing_tasks SET next_attempt_at=%s, submission_attempts=0, precheck_observed_at=NULL,
+                observation='null', outcome='null', delivery_status='NOT_READY', paused_at=NULL, total_paused=0,
+                paused_seconds=0, fault_version=0, fault_active=0, pause_cursor=%s, remaining_seconds=NULL,
+                resume_due=0, ready_at=NULL, post_epoch=NULL, version=%s, claim_token=NULL
+            WHERE client_id=%s AND request_id=%s
+        """, (now, now, version, client_id, request_id))
+        last = self._last_fault(db, client_id, request_id)
+        if last in {"RETRY", "ISOLATED"}:
+            self.event(db, client_id, request_id, now, "FAULT", "RESUMED")
+        self.event(db, client_id, request_id, now, "ENQUEUE", "REOPENED", source)
+
+    @staticmethod
+    def _last_fault(db: Tx, client_id: str, request_id: str) -> str | None:
+        row = db.execute("""
+            SELECT status FROM workflow_events
+            WHERE client_id=%s AND request_id=%s AND kind='FAULT' ORDER BY id DESC LIMIT 1
+        """, (client_id, request_id)).fetchone()
+        return row["status"] if row else None
+
+    def source(self, client_id: str, request_id: str) -> str | None:
+        """任务最近一次入队的来源；Kafka 任务和旧版本任务为 None。"""
+        with tx(self.pool) as db:
+            row = db.execute("""
+                SELECT detail FROM workflow_events
+                WHERE client_id=%s AND request_id=%s AND kind='ENQUEUE' ORDER BY id DESC LIMIT 1
+            """, (client_id, request_id)).fetchone()
+            return row["detail"] if row else None
+
+    def unanswered(self, client_id: str, before: float) -> list[str]:
+        """列出 before 之前收到、没有结论也没有给出答复的 MCP 请求编号。"""
+        with tx(self.pool) as db:
+            return [row[0] for row in db.execute("""
+                SELECT t.request_id FROM pricing_tasks t JOIN workflow_events q ON q.id = (
+                    SELECT max(id) FROM workflow_events w WHERE w.client_id=t.client_id
+                    AND w.request_id=t.request_id AND w.kind='ENQUEUE')
+                WHERE t.client_id=%s AND t.stage IN ('PRECHECK','VERIFY') AND q.detail='MCP' AND q.event_at<%s
+                  AND NOT EXISTS (SELECT 1 FROM workflow_events r WHERE r.client_id=t.client_id
+                                  AND r.request_id=t.request_id AND r.kind='REPLY' AND r.id>q.id)
+                ORDER BY t.request_id
+            """, (client_id, before))]
+
+    def reply_unconfirmed(self, client_id: str, request_id: str, now: float) -> TaskState | None:
+        """记下已向调用方返回失败。锁定任务后重读：刚好已有结论时不记，直接返回该结论。"""
+        with tx(self.pool) as db:
+            row = self.find(db, client_id, request_id, lock=True)
+            if row is None:
+                return None
+            state = read_state(row)
+            if state.outcome is None:
+                self.event(db, client_id, request_id, now, "REPLY", "FAILED")
+            return state
 
     @staticmethod
     def due_row(db: Tx, client_id: str, now: float, kind: str, paused: bool = False, *, claim: bool = False):
@@ -341,8 +405,8 @@ class WorkflowStore:
                 SELECT t.*, e.status AS execution, e.result AS receipt, e.submission_t0 AS receipt_at,
                     (SELECT min(event_at) FROM workflow_events w WHERE w.client_id=t.client_id
                       AND w.request_id=t.request_id AND w.kind='ENQUEUE') AS created,
-                    (SELECT min(event_at) FROM workflow_events w WHERE w.client_id=t.client_id
-                      AND w.request_id=t.request_id AND w.kind='OUTCOME') AS finished
+                    (SELECT max(event_at) FROM workflow_events w WHERE w.client_id=t.client_id
+                      AND w.request_id=t.request_id AND w.kind='OUTCOME' AND t.outcome<>'null') AS finished
                 FROM pricing_tasks t LEFT JOIN executions e USING(client_id, request_id)
                 WHERE t.client_id=%s AND t.claim_token IS NULL AND t.next_attempt_at IS NOT NULL
                   AND (t.fault_version<%s OR t.fault_active=1)
@@ -597,11 +661,7 @@ class WorkflowStore:
             ))
             if cursor.rowcount != 1:
                 raise RuntimeError("Missing pricing task during save")
-            last = db.execute("""
-                SELECT status FROM workflow_events
-                WHERE client_id=%s AND request_id=%s AND kind='FAULT' ORDER BY id DESC LIMIT 1
-            """, (state.client_id, state.task.request_id)).fetchone()
-            if last and last["status"] == "RETRY":
+            if self._last_fault(db, state.client_id, state.task.request_id) == "RETRY":
                 self.event(db, state.client_id, state.task.request_id, self._clock(), "FAULT", "RESUMED")
             if trace is not None:
                 self.event(db, state.client_id, state.task.request_id, self._clock(), "UPSTREAM",

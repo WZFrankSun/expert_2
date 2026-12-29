@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 import pymysql
 
 from . import approval
+from .approval import REOPENED
 from .control_store import SubmissionGuard
 from .contract import PricingTask, Target, ToolResult
 from .db.pool import Pool
@@ -255,8 +256,9 @@ class ExecutionStore:
         ledger = db.execute("SELECT * FROM approval_executions WHERE client_id=%s AND request_id=%s", owner).fetchone()
         history = db.execute("""
             SELECT count(*), COALESCE(SUM(status<>'PRECHECK'), 0)
-            FROM execution_events WHERE client_id=%s AND request_id=%s
-        """, owner).fetchone()
+            FROM execution_events WHERE client_id=%s AND request_id=%s AND id > COALESCE((
+                SELECT max(id) FROM execution_events WHERE client_id=%s AND request_id=%s AND status=%s), 0)
+        """, (*owner, *owner, REOPENED)).fetchone()
         if row is None:
             return "WAITING" if not ledger and not history[0] else "UNVERIFIED"
         if row["status"] != "PRECHECK":
@@ -305,6 +307,26 @@ class ExecutionStore:
                 raise RuntimeError("Precheck changed during cancellation")
             approval.record_evidence(db, *owner, "NOT_SENT", "PRECHECK_CANCELLED")
         ExecutionStore._audit(db, *owner, "CANCELLED", payload, when)
+
+    @staticmethod
+    def reopen(db: Tx, client_id: str, request_id: str, version: int) -> None:
+        """清除确定没有提交过的上一次执行，供原编号重新执行；经过保留在 execution_events 中。
+
+        version 为重新执行后的任务版本。记录与“没有提交”不符时抛出异常，由调用方整体回滚。
+        """
+        owner = client_id, request_id
+        removed = db.execute("""
+            DELETE FROM executions WHERE client_id=%s AND request_id=%s AND status IN ('CANCELLED','FAILED')
+              AND submission_t0 IS NULL AND occupied=0 AND retry_precheck=0
+        """, owner).rowcount
+        removed += db.execute("""
+            DELETE FROM approval_executions WHERE client_id=%s AND request_id=%s
+              AND stage='NOT_SENT' AND consumption='AVAILABLE' AND pending=0
+              AND evidence IN ('PRECHECK_CANCELLED','PRECHECK_EXHAUSTED','NEVER_CLAIMED')
+        """, owner).rowcount
+        if removed != 2:
+            raise InvalidStoredRequest("Previous execution cannot be reopened")
+        ExecutionStore._audit(db, *owner, REOPENED, json.dumps({"version": version}), datetime.now(UTC).isoformat())
 
     @staticmethod
     def close_precheck(
@@ -479,9 +501,9 @@ class ExecutionStore:
         with tx(self.pool) as db:
             if guard is not None and not guard.allows(db, client_id, request_id):
                 # 丢弃过期预查产生的任何结果（包括终态）：保留原审批，释放占用，
-                # 但不消耗重试次数。
-                row = self._find(db, client_id, request_id)
-                if row and row["status"] == "PRECHECK":
+                # 但不消耗重试次数。原编号已重新执行时，占用属于新的一次，不能释放。
+                row = self._find(db, client_id, request_id, lock=True)
+                if row and row["status"] == "PRECHECK" and not self._reopened_after(db, client_id, request_id, guard):
                     self._put(db, client_id, request_id, "PRECHECK", "PRECHECK", _record(row).result, True)
                 return False
             saved = self._put(db, client_id, request_id, expected_status, status, result, retry_precheck,
@@ -503,6 +525,14 @@ class ExecutionStore:
                               WHERE client_id=%s AND request_id=%s AND submission_t0 IS NULL""",
                            (event_at, client_id, request_id))
             return saved
+
+    @staticmethod
+    def _reopened_after(db: Tx, client_id: str, request_id: str, guard: SubmissionGuard) -> bool:
+        """调用方领取任务之后，原编号是否又重新执行过。"""
+        return db.execute("""
+            SELECT 1 FROM execution_events WHERE client_id=%s AND request_id=%s AND status=%s
+              AND CAST(result->>'$.version' AS SIGNED) > %s LIMIT 1
+        """, (client_id, request_id, REOPENED, guard.version)).fetchone() is not None
 
     def recover_on_start(self) -> None:
         """启动恢复：把中断的 SUBMITTING 转为 UNKNOWN 等待回查，并清理失效租约。

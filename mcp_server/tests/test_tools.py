@@ -3,7 +3,8 @@ import unittest
 from unittest.mock import Mock
 
 from pricing.service import ClientAccess, PricingService, tool_result
-from mcp_server.tools import call_pricing_tool, tool_definitions
+from dbcase import call_pricing_tool
+from mcp_server.tools import tool_definitions
 
 
 class ToolTests(unittest.TestCase):
