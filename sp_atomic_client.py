@@ -96,20 +96,45 @@ class AtomicClient:
         target=None 时单次读取; 指定 target 时按 tries/gap 有限次回查,
         新价生效即返回, 超限则返回最后一次读到的价格。
         """
+        # 初始化返回值
         body, price = {}, None
+
+        # 普通查询只查一次，回查按照指定次数查询
         tries = tries if target is not None else 1
+
+        # 最多执行 tries 次
         for attempt in range(tries):
+
+            # 第一次立即查询，后续查询之前等待 gap 秒
             if attempt:
                 time.sleep(gap)
+
+            # 请求刊登系统获取商品信息
             body = self.get_item(shop_code, sku, marketplace_id)['body']
+
+            # 从商品信息中提取报价数据
             blocks = (body.get('attributes') or {}).get('purchasable_offer') or []
+
+            # 选择 B2C 报价块
             offer = self._pick_b2c_block(blocks, marketplace_id) or {}
+
+            # 获取价格计划
             schedule = ((offer.get('our_price') or [{}])[0].get('schedule')
                         or [{}])[0]
+
+            # 获取当前含税价格
             price = schedule.get('value_with_tax')
+
+            # 如果是普通查询，直接结束循环
             if target is None:
                 break
-            print(f'  回查{attempt + 1} our_price =', price)
+
+            print(f'回查{attempt + 1} our_price =', price)
+
+            # 如果当前价格已经等于目标价格，提前结束循环
             if price == target:
                 break
+
+        # 返回最后一次查询的价格和响应数据
         return price, body
+
