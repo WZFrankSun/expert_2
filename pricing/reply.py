@@ -53,6 +53,8 @@ async def wait_reply(
 
 def reply_again(workflow: PricingWorkflow, state: TaskState) -> ToolResult:
     """再次收到同一个请求编号：不等待，也不改价。正在处理返回失败，已结束且现价等于目标价返回成功。"""
+    if state.outcome is None:
+        state = workflow.answer_resend(state)
     task, outcome = state.task, state.outcome
     if outcome is None:
         return tool_result("LISTING_BUSY", "该编号的改价仍在处理中，请稍后再试", retryable=True,

@@ -20,7 +20,7 @@ from .log_fields import log_delivery, log_late_success, log_outcome
 from .outcomes import READ_FAILURES, SUCCEEDED, SYSTEM, to_callback, to_reply
 from .service import ClientAccess, PricingService, authorized_target, is_price_rejection, tool_result
 from .store import InvalidStoredRequest, RequestConflict
-from .db.errors import DB_ERRORS, CommitUncertain, DatabaseUnavailable, fault_name, is_outage, is_transient
+from .db.errors import DB_ERRORS, CommitUncertain, fault_name, is_outage, is_transient
 from .verification import (
     catch_up_step, effective_deadline, final_check_lead, next_check, verification_due, verification_guard,
 )
@@ -253,12 +253,30 @@ class PricingWorkflow:
         for request_id in list(self._unsettled):
             try:
                 if self.store.source(self.access.client_id, request_id) == MCP:  # Kafka 任务没有调用方，照常执行
-                    self.settle_reply(request_id)
+                    reply = self.settle_reply(request_id)
+                    if reply is not None and reply["ok"]:
+                        self._report_lost_success(request_id)
             except Exception as exc:
                 if is_transient(exc):
                     raise  # 数据库恢复后先处理这些请求，再领取任务
                 self._alert_once(request_id, fault_name(exc))
             self._unsettled.discard(request_id)
+
+    def _report_lost_success(self, request_id: str) -> None:
+        """调用方没有收到已保存的成功结论，会当作失败：同样记录提醒，每次执行只记一次。"""
+        client_id = self.access.client_id
+        if self.store.reply_lost(client_id, request_id, self._clock()):
+            log_late_success(self.store.get(client_id, request_id).outcome)
+
+    def answer_resend(self, state: TaskState) -> TaskState:
+        """原编号仍在处理时再次收到请求，将答复失败：记下来以便之后生效时提醒。返回最新的任务。
+
+        第一次请求多半已断线。Kafka 任务的结果另有回传，不记。
+        """
+        client_id, request_id = state.client_id, state.task.request_id
+        if self.store.source(client_id, request_id) != MCP:
+            return state
+        return self.store.reply_unconfirmed(client_id, request_id, self._clock()) or state
 
     def conclusion(self, request_id: str, *, shop: str, seller_sku: str, marketplace: str) -> ToolResult | None:
         """按原请求编号读取已保存的最终结论，内容与回传报文一致，不访问刊登接口；没有该任务时返回 None。"""
@@ -278,7 +296,7 @@ class PricingWorkflow:
     def cancel_unsent(self, request_id: str) -> TaskState | None:
         """取消还没提交的任务并返回带结论的任务；已进入提交阶段或无法证明没有提交时返回 None。
 
-        取消和提交在数据库中互斥，返回取消结论后绝不会再改价。取消结果没有存下时抛出 DatabaseUnavailable。
+        取消和提交在数据库中互斥，返回取消结论后绝不会再改价。取消结果没有存下时抛出数据库异常。
         """
         client_id, message = self.access.client_id, UNSENT
         state = self.get(request_id)
@@ -291,8 +309,6 @@ class PricingWorkflow:
                 message = LISTING_IN_USE
         control = ControlStore(self.store.pool, clock=self._clock)
         result = control.cancel_one(client_id, request_id, SYSTEM, "reply timeout", message)
-        if result["code"] == "STORAGE_ERROR":
-            raise DatabaseUnavailable("取消结果未能保存")
         return self.get(request_id) if result["code"] in {"CANCELLED", "ALREADY_CANCELLED", "ALREADY_FINISHED"} else None
 
     def get(self, request_id: str) -> TaskState | None:

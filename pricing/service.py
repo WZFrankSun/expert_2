@@ -150,8 +150,8 @@ class PricingService:
         self._release_lock = Lock()
         self._pending_releases: dict[tuple[str, str], ToolResult] = {}
         self._pending_receipts: dict[tuple[str, str], SubmissionReceipt] = {}
-        # SUBMITTING 落库结果不确定、且本进程确定没有发出 POST 的请求。
-        self._unsent: set[tuple[str, str]] = set()
+        # SUBMITTING 落库结果不确定、且本进程确定没有发出 POST 的请求；带上领取凭据以区分是第几次执行。
+        self._unsent: set[tuple[str, str, SubmissionGuard | None]] = set()
 
     def _release_interrupted(self, client_id: str, request_id: str, result: ToolResult,
                              guard: SubmissionGuard | None = None) -> None:
@@ -169,10 +169,10 @@ class PricingService:
         # 条件更新。若进程丢失，由启动恢复把中断的 SUBMITTING 转为 UNKNOWN 后回查。
         key = (client_id, request_id)
         with self._receipt_lock:
-            if key in self._unsent:
+            for mark in [mark for mark in self._unsent if mark[:2] == key]:
                 # 持锁处理，保证同编号的新提交只能在旧的不确定状态了结之后开始。
-                self.store.close_unsent(client_id, request_id)
-                self._unsent.discard(key)
+                self.store.close_unsent(*mark)
+                self._unsent.discard(mark)
             pending = self._pending_receipts.get(key)
         if pending is not None:
             self.store.save_receipt(client_id, request_id, pending)
@@ -343,7 +343,7 @@ class PricingService:
             if not dry_run:
                 with self._release_lock:
                     if status == "SUBMITTING" and isinstance(exc, CommitUncertain):
-                        self._mark_unsent(access.client_id, request_id)
+                        self._mark_unsent(access.client_id, request_id, guard)
                     self._release_interrupted(access.client_id, request_id, interrupted, guard)
             raise
         if not saved:
@@ -365,15 +365,15 @@ class PricingService:
             preview = self.store.start_ready(access.client_id, task, guard)
         except CommitUncertain:
             # 未确认 SUBMITTING 已落库就绝不提交；先登记“确定未发送”，下次处理时据实了结。
-            self._mark_unsent(access.client_id, task.request_id)
+            self._mark_unsent(access.client_id, task.request_id, guard)
             raise
         if preview is None:
             return tool_result("SUBMISSION_DEFERRED", "等待重新预查")
         return self._send(access, task.request_id, target, price, preview, permit)
 
-    def _mark_unsent(self, client_id: str, request_id: str) -> None:
+    def _mark_unsent(self, client_id: str, request_id: str, guard: SubmissionGuard | None) -> None:
         with self._receipt_lock:
-            self._unsent.add((client_id, request_id))
+            self._unsent.add((client_id, request_id, guard))
 
     def _send(self, access, request_id, target, price, preview, permit):
         """执行一次 P2 提交，并把受理回执（含异常时的 UNKNOWN）持久化后返回。"""

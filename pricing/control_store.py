@@ -43,7 +43,10 @@ class ControlStore:
 
     def cancel_one(self, client_id: str, request_id: str, actor: str, reason: str,
                    message: str = "提交前已取消") -> dict:
-        """取消一条确定没有提交过的任务。actor 为 SYSTEM 时，暂时隔离的任务也取消，防止恢复后在没人等待时改价。"""
+        """取消一条确定没有提交过的任务。
+
+        actor 为 SYSTEM 时，暂时隔离的任务也取消，防止恢复后在没人等待时改价；出错时抛出原始异常，由调用方决定是否重试。
+        """
         from .workflow_store import WorkflowStore
 
         owner = client_id, request_id
@@ -72,6 +75,8 @@ class ControlStore:
                 self._audit_cancel(db, owner, now, actor, reason, attempt)
                 return attempt
         except (pymysql.MySQLError, RuntimeError, OSError):
+            if actor == SYSTEM:
+                raise
             # 整个事务已回滚（提交结果不确定时同样按失败处理，不自动重试）；可写时只记录失败的尝试。
             try:
                 with tx(self.pool) as db:
