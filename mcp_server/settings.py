@@ -135,6 +135,9 @@ def _number(env: Mapping[str, str], key: str, default: int) -> int:
 
 def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
     defaults = WorkflowPolicy()
+    if "VERIFY_MAX_ATTEMPTS" in env:
+        raise ValueError("VERIFY_MAX_ATTEMPTS 已停用，请删除，并核对 VERIFY_DELAYS（默认 5,5,10,60）"
+                         "和 VERIFY_TIMEOUT_SECONDS（默认 900）")
 
     def delays(name: str, default: tuple[float, ...]) -> tuple[float, ...]:
         if name not in env:
@@ -145,10 +148,9 @@ def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
             raise ValueError(f"{name} must contain comma-separated seconds") from None
 
     try:
-        attempts = int(env.get("VERIFY_MAX_ATTEMPTS", str(defaults.verification_attempts)))
         timeout = float(env.get("VERIFY_TIMEOUT_SECONDS", str(defaults.verification_timeout)))
     except ValueError:
-        raise ValueError("Invalid VERIFY_MAX_ATTEMPTS or VERIFY_TIMEOUT_SECONDS") from None
+        raise ValueError("Invalid VERIFY_TIMEOUT_SECONDS") from None
     root = env.get("WORKFLOW_STATE_DIR", "").strip()
     volume = env.get("NOTICE_VOLUME_ID", "").strip()
     if root and (not Path(root).is_absolute() or not volume):
@@ -166,7 +168,7 @@ def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
         post_rps=_number(env, "SP_POST_RPS", defaults.post_rps),
         result_rps=_number(env, "RESULT_RPS", defaults.result_rps),
         verification_delays=delays("VERIFY_DELAYS", defaults.verification_delays),
-        verification_attempts=attempts, verification_timeout=timeout,
+        verification_timeout=timeout,
         submission_retry_delays=delays("PRECHECK_RETRY_DELAYS", defaults.submission_retry_delays),
         delivery_retry_delays=delays("RESULT_RETRY_DELAYS", defaults.delivery_retry_delays),
     )

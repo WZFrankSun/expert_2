@@ -279,9 +279,8 @@ WORKFLOW_ENABLED=false
 KAFKA_ENABLED=false
 RESULT_CALLBACK_ENABLED=false
 PRECHECK_RETRY_DELAYS=2,5,10
-VERIFY_DELAYS=5,5,10
-VERIFY_MAX_ATTEMPTS=3
-VERIFY_TIMEOUT_SECONDS=60
+VERIFY_DELAYS=5,5,10,60
+VERIFY_TIMEOUT_SECONDS=900
 RESULT_CALLBACK_URL=
 RESULT_CALLBACK_TOKEN=
 RESULT_RETRY_DELAYS=2,5,10
@@ -308,7 +307,7 @@ EXCEPTION_RETRY_CODES=
 
 - 启用后台处理前核对刊登地址、数据库名和调用方。设置 `WORKFLOW_ENABLED=true` 后会执行该调用方已入队的到期任务，**可能正式改价**。须开启 MCP 读写权限并配置店铺、站点白名单。离线测试请使用上面的模拟命令。
 - 后台与 MCP 共用调价服务。普通 MCP 提交仍按原请求编号主动回查。模拟任务通过 `PricingWorkflow.enqueue` 入队。关闭 MCP 时不注册 /mcp 路由，仍启动 ASGI 进程并使用 MCP_CLIENT_ID 和相同授权配置。两个入口不能同时关闭。Kafka 配置、依赖和验收要求见第 9 节。
-- 间隔单位均为秒。P1 首次失败后默认重试三次，P3 默认最多查三次，受 60 秒调度窗口限制。P1 耗尽后同编号重放只返回失败，重新执行需新编号。P2 结果不明时只回查。
+- 间隔单位均为秒。P1 首次失败后默认重试三次。P3 在受理后第 5、10、20 秒回查，之后按 `VERIFY_DELAYS` 的最后一个间隔重复，满 `VERIFY_TIMEOUT_SECONDS` 结束，到期前最后查一次，单次接口异常不结束任务。`VERIFY_MAX_ATTEMPTS` 已停用，仍设置时拒绝启动。P1 耗尽后同编号重放只返回失败，重新执行需新编号。P2 结果不明时只回查。
 - HTTP 回传要求启用工作流并设置 RESULT_CALLBACK_ENABLED=true 和 RESULT_CALLBACK_URL，可选独立 Bearer Token。关闭回传时新结果记为 DISABLED，不自动补发。已有 PENDING 记录暂停，重新启用时恢复。正式接收协议待确认。
 - 模拟协议默认按 HTTP 2xx 确认。若接收端约定返回整数业务码，设置 `RESULT_SUCCESS_CODE` 后须同时满足 2xx 和 JSON 顶层整数 `code` 与配置相等。此模式下空响应（含 204）、非法 JSON、超过 64 KiB 或缺失整数码均记为 `INVALID_ACK`。仅 `RESULT_RETRY_CODES` 指定的逗号分隔业务失败码参与重试。超时、连接异常、HTTP 408、429 和 5xx 沿用有限退避。正式成功码、可重试码和去重方式待平台确认。
 
@@ -328,7 +327,7 @@ EXCEPTION_RETRY_CODES=
 | `cancel <请求号...>` | 写 | 取消尚未提交的任务 |
 | `recheck <请求号>` | 读（发一次 GET） | 对已提交未确认的任务回读一次价格 |
 | `review <请求号>` | 写（只记事件） | 记录与证据一致的人工核实结论，不解锁商品 |
-| `release <请求号>` | 写 | 人工核实后释放商品占用，原审批不能复用 |
+| `release <请求号>` | 写 | 释放旧版本留下的未决占用，原审批不能复用 |
 | `resend <请求号>` | 写 | 补发一次失败的结果回传 |
 | `exception-status/history/failed/resend` | 读/写 | 异常通知查询与补发，需设置 `NOTICE_SOURCE_ID` 或 `KAFKA_SOURCE_ID` |
 
@@ -367,12 +366,14 @@ uv run --no-sync python -m mcp_server.admin release REQ-001 --operator ops01 --e
 
 `recheck` 只对原执行发起 Listing GET，更新本地执行证据。只有金额与币种匹配，或存在可明确归因于本次提交的报价错误，才结束未决执行并释放占用。原始回传保留在 `original_status`，最新结论见 `execution_status`。`review` 记录与证据相符的 CONFIRMED、REJECTED 或 UNKNOWN，无法强制解锁。尚未约定更正协议，不自动向平台更正历史结论。
 
-`release` 用于人工核实后仍无法自动确认的任务。它只接受回传结论为 UNKNOWN、执行仍为 SUBMITTED 或 UNKNOWN 并占用商品的任务，必须提供操作人和工单号，需要写权限。执行后释放该商品，后续调价可以继续提交。执行状态保持不变，原审批记为已消耗、不能复用，事件里记录 `RELEASE`，任务出现在 `list resolved` 中。
+回查超时或接口故障累计超过上限时，系统报结果后自动释放商品，不需要人工操作，事件记录为 `RELEASE`、`RELEASED`、`AUTO`。执行状态保持未核实，原审批记为已消耗，系统不会自动重新改价。
+
+`release` 只用于旧版本留下、仍占用商品的未决任务。它只接受回传结论为 UNKNOWN、执行仍为 SUBMITTED 或 UNKNOWN 并占用商品的任务，必须提供操作人和工单号，需要写权限。执行后释放该商品，后续调价可以继续提交。执行状态保持不变，原审批记为已消耗、不能复用，事件里记录 `RELEASE`，任务出现在 `list resolved` 中。
 
 ### 同一商品排队与限流上限
 
 - 同一店铺、SKU、站点已有调价在途时，后到的队列任务每 2 秒重新检查一次，不消耗提交重试次数。前一条确认或拒绝后，后一条正常提交。
-- 前一条已以 UNKNOWN 转人工，或者 MCP 直接调用的提交超过回查窗口仍未确认时，排队任务以 `FAILED`、`LISTING_LOCKED` 结束并回传。重放同一请求号只返回这一结论，不会提交。人工 `release` 后由平台重新下发。MCP 直接调用遇到在途调价时仍立即返回 `LISTING_BUSY`。
+- 前一条是旧版本留下的 UNKNOWN 占用，或者 MCP 直接调用的提交超过回查窗口仍未确认时，排队任务以 `FAILED`、`LISTING_LOCKED` 结束并回传。重放同一请求号只返回这一结论，不会提交。人工 `release` 后由平台重新下发。MCP 直接调用遇到在途调价时仍立即返回 `LISTING_BUSY`。
 - 服务端的 `Retry-After` 在刊登 GET 和 POST 上最多采纳 60 秒，在结果回传和异常通知上最多 300 秒，超出部分截断并记录告警。MCP 和运维命令等待共享请求额度最多 10 秒，超时返回可重试的 `UPSTREAM_RATE_LIMITED`。正式改价没有拿到 POST 额度时保留可重试的预查，不写入 SUBMITTING。
 
 ### 补发失败回传

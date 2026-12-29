@@ -11,6 +11,7 @@ from .notices import NoticeIngress, SystemEvents, SystemNoticePublisher
 from .faults import FaultController
 from .rate_limit import RateLimits
 from .result_delivery import ResultDispatcher, run_leased
+from .verification import FINAL_CHECK_LEAD
 from .workflow_store import InvalidTask
 
 
@@ -84,7 +85,7 @@ class Dispatcher:
 
         def priority(kind):
             due, deadline = heads[kind]
-            if kind == "VERIFY" and deadline <= now + 1:
+            if kind == "VERIFY" and deadline <= now + FINAL_CHECK_LEAD:
                 return -1, deadline
             # Rotate aged queues so a continuous backlog of verifies cannot starve prechecks.
             since = self.waiting[kind]

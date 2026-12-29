@@ -18,7 +18,7 @@ from .control_store import SubmissionGuard
 from .log_fields import log_delivery, log_outcome
 from .service import ClientAccess, PricingService, is_price_rejection
 from .db.errors import DB_ERRORS, fault_name, is_outage, is_transient
-from .verification import effective_deadline, verification_due, verification_guard
+from .verification import effective_deadline, final_check_lead, next_check, verification_due, verification_guard
 from .workflow_store import WorkLease, InvalidTask, PricingTask, TaskState, WorkflowStore
 
 # 后台调价工作流：常驻循环，负责把已入队任务推进到最终结果并回传。
@@ -43,10 +43,9 @@ _LOG = logging.getLogger(__name__)
 class WorkflowPolicy:
     """后台调度策略配置，所有间隔单位为秒，默认值可由环境变量覆盖。"""
 
-    # P3 回查节点间隔、最大次数和总窗口。
-    verification_delays: tuple[float, ...] = (5.0, 5.0, 10.0)
-    verification_attempts: int = 3
-    verification_timeout: float = 60.0
+    # P3 回查节点间隔（最后一个间隔重复使用）和总窗口。
+    verification_delays: tuple[float, ...] = (5.0, 5.0, 10.0, 60.0)
+    verification_timeout: float = 900.0
     # 预查/提交可重试失败的退避间隔。
     submission_retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
     # 结果回传失败的重试间隔。
@@ -80,13 +79,13 @@ class WorkflowPolicy:
             raise ValueError("WORKFLOW_CONCURRENCY must be an integer from 1 to 20")
         if any(type(n) is not int or n < 1 for n in (self.get_rps, self.post_rps, self.result_rps)):
             raise ValueError("Request rates must be positive integers")
-        if type(self.verification_attempts) is not int or self.verification_attempts < 1:
-            raise ValueError("verification_attempts must be a positive integer")
         if not isfinite(self.verification_timeout) or self.verification_timeout <= 0:
             raise ValueError("verification_timeout must be positive and finite")
         delays = self.verification_delays + self.submission_retry_delays + self.delivery_retry_delays
         if not self.verification_delays or any(not isfinite(delay) or delay < 0 for delay in delays):
             raise ValueError("Retry delays must be finite and non-negative, with at least one verification delay")
+        if self.verification_delays[-1] <= 0:
+            raise ValueError("The last verification delay repeats until the deadline and must be positive")
 
     def verification_delay(self, attempts: int) -> float:
         """取第 attempts 次回查对应的等待间隔，超出配置长度时沿用最后一个间隔。"""
@@ -132,6 +131,7 @@ class PricingWorkflow:
         self._worker_lock = Lock()
         self._pending_fault: tuple[str, float, str, bool, int, str | None] | None = None
         self._recovery_due = 0.0
+        self._overdue_extended = False
         self._pending_deliveries: dict[str, tuple[int, DeliveryAttempt]] = {}
         self._errors = 0
         self._progress: float | None = None
@@ -211,6 +211,9 @@ class PricingWorkflow:
         self.store.release_lost_claims()
         if self._pending_fault is not None:
             self._flush_fault()
+        if not self._overdue_extended:
+            self.store.extend_overdue(self.access.client_id, now, final_check_lead(self._policy.verification_timeout))
+            self._overdue_extended = True
         if now >= self._recovery_due:
             self.store.resume_storage_faults(self.access.client_id, now, self._policy.verification_timeout)
             self._recovery_due = now + _RECOVERY_INTERVAL
@@ -304,21 +307,17 @@ class PricingWorkflow:
             return
         if status in _AWAITING_VERIFICATION:
             record = self.service.store.get(state.client_id, state.task.request_id)
-            t0 = record.submission_t0 if record is not None else None
-            if t0 is None:
-                self._finish(state, {
-                    **result, "code": "SUBMISSION_TIME_UNKNOWN", "message": "提交时间无法核实，需人工确认",
-                }, "UNKNOWN")
-                return
-            deadline = effective_deadline(t0, state.paused_seconds, self._policy.verification_timeout)
-            if self._clock() >= deadline:
-                self._verification_timeout(state, result)
-                return
+            now, timeout = self._clock(), self._policy.verification_timeout
+            # 重启丢失提交时刻时从现在起算，只影响回查时长，不会再次提交。
+            t0 = record.submission_t0 if record is not None and record.submission_t0 is not None else now
+            # 停机期间已到期的任务仍留出一次回查。
+            deadline = max(effective_deadline(t0, state.paused_seconds, timeout), now + final_check_lead(timeout))
+            first = max(t0 + self._policy.verification_delay(0), now)
             observed_at = result["data"].get("observed_at")
             self.store.save(replace(
                 state, verification_deadline=deadline,
                 precheck_observed_at=observed_at if isinstance(observed_at, str) else None,
-                next_attempt_at=min(t0 + self._policy.verification_delay(0), deadline),
+                next_attempt_at=min(first, deadline - final_check_lead(timeout)),
             ))
             return
         if status in _FINAL:
@@ -382,16 +381,17 @@ class PricingWorkflow:
         if record.status in _FINAL:
             self._finish(state, record.result, record.status)
             return
-        if self._verification_exhausted(state, deadline):
+        if self._clock() >= deadline:
             self._verification_timeout(state, record.result)
             return
         t0 = state.submission_t0
         if t0 is None:
             # 旧数据只沿用已有截止时间，绝不因此重新开始一个新的回查窗口。
             t0 = deadline - self._policy.verification_timeout - state.paused_seconds
-        planned = verification_due(t0, state.verification_attempts, state.paused_seconds, self._policy)
-        if not state.resume_due and planned is not None and planned > self._clock():
-            self.store.save(replace(state, next_attempt_at=min(planned, deadline)))
+        last = deadline - final_check_lead(self._policy.verification_timeout)
+        planned = min(verification_due(t0, state.verification_attempts, state.paused_seconds, self._policy), last)
+        if not state.resume_due and planned > self._clock():
+            self.store.save(replace(state, next_attempt_at=planned))
             return
         if guard is None or record.status == "SUBMITTING":
             self.store.save(replace(state, next_attempt_at=min(self._clock() + _IDLE_INTERVAL, deadline)))
@@ -429,23 +429,16 @@ class PricingWorkflow:
         status = _status(result)
         if status in _FINAL:
             self._finish(state, result, status)
-        elif not result["ok"] and not result["retryable"]:
-            self._finish(state, result, "UNKNOWN", fallback_data=record.result["data"])
-        elif self._verification_exhausted(state, deadline):
-            self._verification_timeout(state, result)
         else:
-            due = verification_due(t0, state.verification_attempts, state.paused_seconds, self._policy)
-            due = max(due, result["data"].get("retry_at", self._clock()))
-            self.store.save(replace(state, next_attempt_at=min(max(self._clock(), due), deadline)))
-
-    def _verification_exhausted(self, state: TaskState, deadline: float) -> bool:
-        """判断是否已达到回查次数上限或超出截止时间。"""
-        return state.verification_attempts >= self._policy.verification_attempts or self._clock() >= deadline
+            # 读价出错也继续排期，窗口内的单次异常不结束任务。
+            now = self._clock()
+            due = next_check(t0, state.verification_attempts, state.paused_seconds, self._policy, now, deadline)
+            self.store.save(replace(state, next_attempt_at=min(max(due, result["data"].get("retry_at", now)), deadline)))
 
     def _verification_timeout(self, state: TaskState, result: ToolResult) -> None:
-        """回查耗尽仍无法确认时，以 UNKNOWN 结束并保留占用等待人工核对。"""
+        """到截止时间仍无法确认时，以 UNKNOWN 结束并释放商品，不自动重新提交。"""
         self._finish(state, {
-            **result, "code": "PRICE_VERIFICATION_TIMEOUT", "message": "达到回查上限，调价结果待核实",
+            **result, "code": "PRICE_VERIFICATION_TIMEOUT", "message": "规定时间内未确认目标价生效，请核对现价后再调价",
         }, "UNKNOWN")
 
     @staticmethod
@@ -459,10 +452,10 @@ class PricingWorkflow:
         return state
 
     def _finish(
-        self, state: TaskState, result: ToolResult, status: str, *, fallback_data: dict[str, object] | None = None,
+        self, state: TaskState, result: ToolResult, status: str,
     ) -> None:
         """写入任务最终结论及待回传记录；结论、事件和释放占用在同一事务中完成。"""
-        data = {**(fallback_data or {}), **result["data"]}
+        data = result["data"]
         task = state.task
         observation = state.observation
         if status in {"CONFIRMED", "NO_CHANGE"} or (status == "REJECTED" and data.get("amazon_submission_id")):
@@ -505,10 +498,11 @@ class PricingWorkflow:
             next_attempt_at=self._clock() if enabled else None,
         )
         exhausted = result if status == "FAILED" and result["retryable"] else None
-        if self.store.save(finished, exhausted=exhausted, event=(self._clock(), "OUTCOME", status, None)):
+        if self.store.save(finished, exhausted=exhausted, event=(self._clock(), "OUTCOME", status, None),
+                           release=status == "UNKNOWN"):
             log_outcome(outcome)
         else:
-            # 并发 MCP 领取已抢先改变状态；下一步读取对方回执，而不是发布过期失败结论。
+            # 执行记录已被抢先改变（并发领取或已有真实结论）；下一步读取它，而不是发布过期结论。
             self.store.save(replace(state, next_attempt_at=self._clock() + _IDLE_INTERVAL))
 
     def _deliver(self, state: TaskState, outcome: dict[str, object], permit=None) -> None:

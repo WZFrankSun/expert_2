@@ -18,22 +18,51 @@ class WindowTests(WorkflowCase):
         self.workflow.enqueue(self.task)
         self.run_step()
 
-    def test_absolute_nodes(self):
+    def test_polls_every_minute_then_once_before_deadline(self):
         starts = []
 
         def observe(*args, **kwargs):
             starts.append(self.now)
-            self.now += 1
+            self.now += 1  # 读价耗时不推迟后续节点
             return quote("49.99")
 
         self.upstream.get_item.side_effect = observe
+        while (state := self.workflow.get(self.task.request_id)).outcome is None:
+            self.now = state.next_attempt_at
+            self.assertTrue(self.workflow.run_once())
+        self.assertEqual(starts, [5, 10, 20, *range(80, 861, 60), 890])
+        self.assertEqual((self.now, state.outcome["code"]), (900, "PRICE_VERIFICATION_TIMEOUT"))
+        self.upstream.modify_price.assert_called_once()
+
+    def test_read_errors_never_end_the_task(self):
+        errors = [UpstreamError("x", http_status=200, server_code=20001),
+                  UpstreamError("x", http_status=404), UpstreamError("x", http_status=503)]
+        for due, error in zip((5, 10, 20), errors):
+            self.now, self.upstream.get_item.side_effect = due, error
+            self.assertIsNone(self.run_step().outcome)
+        self.now, self.upstream.get_item.side_effect = 80, None
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertEqual(self.run_step().outcome["status"], "CONFIRMED")
+
+    def test_overdue_after_downtime_reads_once_before_concluding(self):
+        self.now = 5000
+        self.restart()
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertEqual(self.run_step().outcome["status"], "CONFIRMED")
+
+    def test_overdue_after_downtime_still_concludes_when_unchanged(self):
+        self.now = 5000
+        self.restart()
+        self.assertIsNone(self.run_step().outcome)
+        self.assertEqual(self.run_step(10).outcome["code"], "PRICE_VERIFICATION_TIMEOUT")
+        self.assertEqual(self.upstream.get_item.call_count, 2)
+
+    def test_missed_minute_nodes_are_not_replayed_in_a_burst(self):
         for due in (5, 10, 20):
-            self.assertEqual(self.workflow.get(self.task.request_id).next_attempt_at, due)
             self.now = due
-            state = self.run_step()
-        self.assertEqual(starts, [5, 10, 20])
-        self.assertEqual(state.outcome["status"], "UNKNOWN")
-        self.assertEqual(state.verification_attempts, 3)
+            self.run_step()
+        self.now = 400
+        self.assertEqual(self.run_step().next_attempt_at, 440)
 
     def test_slow_first_and_restart(self):
         def slow(*args, **kwargs):
@@ -61,7 +90,7 @@ class WindowTests(WorkflowCase):
         self.upstream.get_item.side_effect = slow
         start = monotonic()
         try:
-            state = self.run_step(59.8)
+            state = self.run_step(899.8)
             self.assertLess(monotonic() - start, 1.5)
             self.assertEqual(state.outcome["status"], "UNKNOWN")
             self.assertLessEqual(self.upstream.get_item.call_args.kwargs["timeout"], 0.201)
@@ -98,7 +127,7 @@ class WindowTests(WorkflowCase):
 
     def test_late_answer_discarded(self):
         def late(*args, **kwargs):
-            self.now = 60
+            self.now = 900
             return quote("42.99")
 
         self.upstream.get_item.side_effect = late
@@ -106,7 +135,7 @@ class WindowTests(WorkflowCase):
         self.assertEqual(self.pricing.store.get(self.access.client_id, self.task.request_id).status, "SUBMITTED")
 
     def test_no_read_at_deadline(self):
-        state = self.run_step(60)
+        state = self.run_step(900)
         self.assertEqual(state.outcome["status"], "UNKNOWN")
         self.assertEqual(state.verification_attempts, 0)
         self.upstream.get_item.assert_called_once()
@@ -126,7 +155,7 @@ class WindowTests(WorkflowCase):
         reserve = self.workflow.store.begin_verify
 
         def delayed(lease, now):
-            self.now = 60
+            self.now = 900
             return reserve(lease, now)
 
         with patch.object(self.workflow.store, "begin_verify", delayed):

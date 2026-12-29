@@ -49,6 +49,7 @@ class ReceiptTests(WorkflowCase):
     def test_timeout_clock_and_final_unknown(self):
         self.simulate(8, timeout=True)
         self.restart()
+        self.workflow._maintain(self.now)
         result = self.run_step(57)
         self.assertEqual(result.outcome["status"], "UNKNOWN")
         self.assertEqual(result.verification_attempts, 0)
@@ -81,8 +82,11 @@ class ReceiptTests(WorkflowCase):
         self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
         self.restart()
         self.now = 61
-        self.assertEqual(self.run_step().outcome["status"], "UNKNOWN")
-        self.upstream.get_item.assert_called_once()
+        state = self.run_step()
+        # 提交时刻不变；停机已跨过截止时间，只多留一次回查。
+        self.assertEqual((state.outcome, state.submission_t0, state.verification_deadline), (None, 0, 71))
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertEqual(self.run_step().outcome["status"], "CONFIRMED")
         self.upstream.modify_price.assert_called_once()
 
     def test_transport_event_precedes_decoder_and_cleanup(self):

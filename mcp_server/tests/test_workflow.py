@@ -12,6 +12,7 @@ from dbcase import MySQLTestCase
 from integrations.result_http import ResultHttpClient
 from integrations.sp_http import SpHttpClient, UpstreamError
 from pricing.service import ClientAccess, PricingService
+from pricing.store import ExecutionStore
 from pricing.workflow import PricingWorkflow, WorkflowPolicy
 from pricing.workflow_store import PricingTask
 from pricing.db.tx import tx
@@ -35,7 +36,7 @@ class WorkflowCase(MySQLTestCase):
         self.receiver = Mock(spec=requests.Session)
         self.receiver.post.return_value = response(204)
         # Keep legacy recovery fixtures on an explicit custom schedule.
-        self.policy = WorkflowPolicy(verification_delays=(2, 5, 10))
+        self.policy = WorkflowPolicy(verification_delays=(2, 5, 10), verification_timeout=60.0)
         self.access = ClientAccess("offline-platform", True, True, frozenset({"H4-A1"}), frozenset({"FR"}))
         self.task = PricingTask(
             request_id="test-request", shop="H4-A1", seller_sku="DEMO-SKU", marketplace="FR",
@@ -53,6 +54,11 @@ class WorkflowCase(MySQLTestCase):
         self.now += after
         self.assertTrue(self.workflow.run_once())
         return self.workflow.get(self.task.request_id)
+
+    @staticmethod
+    def legacy_unresolved():
+        """旧版本留下的未决任务：结论为 UNKNOWN，商品仍被占用，只能人工释放。"""
+        return patch.object(ExecutionStore, "release_unresolved", lambda *args, **kwargs: "FREE")
 
 
 class WorkflowTests(WorkflowCase):
@@ -240,10 +246,8 @@ class WorkflowTests(WorkflowCase):
         self._isolate_receipt()
         self.upstream.get_item.return_value = quote("42.99")
         state = self.run_step(60)
-        self.assertEqual(state.outcome["status"], "UNKNOWN")
-        self.assertEqual(state.submission_t0, 100)
-        self.assertEqual(state.verification_attempts, 0)
-        self.upstream.get_item.assert_called_once()
+        self.assertEqual((state.outcome, state.submission_t0), (None, 100))
+        self.assertEqual(self.run_step().outcome["status"], "CONFIRMED")
         self.assertEqual(self.run_step().delivery_status, "DELIVERED")
         self.upstream.modify_price.assert_called_once()
 
@@ -254,8 +258,19 @@ class WorkflowTests(WorkflowCase):
             for delay, expected in ((0, 2), (2, 5), (5, 10)):
                 self.assertEqual(self.run_step(delay).next_attempt_at, self.now + expected)
         self.upstream.get_item.return_value = quote("42.99")
-        self.assertEqual(self.run_step(10).outcome["status"], "UNKNOWN")
-        self.upstream.get_item.assert_called_once()
+        self.assertIsNone(self.run_step(10).outcome)
+        self.assertEqual(self.run_step(2).outcome["status"], "CONFIRMED")
+        self.upstream.modify_price.assert_called_once()
+
+    def test_storage_recovery_after_deadline_reads_once_before_concluding(self):
+        self.workflow.enqueue(self.task)
+        self.run_step()
+        with patch.object(self.workflow.store, "begin_verify", side_effect=pymysql.err.OperationalError()):
+            for delay in (2, 2, 5, 10):
+                state = self.run_step(delay)
+        self.assertIsNone(state.next_attempt_at)
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertEqual(self.run_step(120).outcome["status"], "CONFIRMED")
         self.upstream.modify_price.assert_called_once()
 
     def test_successful_step_resets_consecutive_storage_errors(self):
@@ -294,7 +309,7 @@ class WorkflowTests(WorkflowCase):
 
         return patch.object(self.pricing.store, "put_result", fail)
 
-    def _assert_restart_requires_manual_check(self):
+    def _assert_restart_continues_readback(self):
         self.now += 120
         self.restart()
         self.upstream.get_item.return_value = quote("42.99")
@@ -302,15 +317,8 @@ class WorkflowTests(WorkflowCase):
             state = self.run_step(delay)
             if state.outcome:
                 break
-        self.assertEqual(state.outcome["status"], "UNKNOWN")
-        self.assertEqual(state.outcome["code"], "SUBMISSION_TIME_UNKNOWN")
-        self.assertEqual(state.verification_attempts, 0)
-        self.upstream.get_item.assert_called_once()
+        self.assertEqual((state.outcome["status"], state.verification_attempts), ("CONFIRMED", 1))
         self.assertEqual(self.run_step().delivery_status, "DELIVERED")
-        evidence = self.pricing.get_price(self.access, shop=self.task.shop, seller_sku=self.task.seller_sku,
-                                          marketplace=self.task.marketplace, request_id=self.task.request_id)
-        self.assertEqual(evidence["data"]["execution_status"], "CONFIRMED")
-        self.assertEqual(self.workflow.get(self.task.request_id).outcome, state.outcome)
         self.restart()
         self.workflow.enqueue(self.task)
         self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
@@ -327,9 +335,9 @@ class WorkflowTests(WorkflowCase):
         self.assertIsNone(state.next_attempt_at)
         self.assertIsNone(state.outcome)
 
-    def test_isolated_receipt_restart_retains_manual_readback(self):
+    def test_isolated_receipt_restart_continues_readback(self):
         self._isolate_receipt()
-        self._assert_restart_requires_manual_check()
+        self._assert_restart_continues_readback()
 
     def test_corrupt_isolated_receipt_stays_isolated(self):
         self._isolate_receipt()
@@ -345,9 +353,9 @@ class WorkflowTests(WorkflowCase):
         with self._fail_transition("SUBMITTED"):
             self.run_step()
         self.direct("UPDATE pricing_tasks SET verification_deadline=%s", (self.now + 60,))
-        self._assert_restart_requires_manual_check()
+        self._assert_restart_continues_readback()
 
-    def test_pending_submission_restart_cannot_reset_window(self):
+    def test_pending_submission_restart_continues_readback(self):
         self.workflow.enqueue(self.task)
 
         def accepted(*args, **kwargs):
@@ -357,7 +365,7 @@ class WorkflowTests(WorkflowCase):
         self.upstream.modify_price.side_effect = accepted
         with self._fail_transition("SUBMITTED"), self.assertRaises(pymysql.err.OperationalError):
             self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
-        self._assert_restart_requires_manual_check()
+        self._assert_restart_continues_readback()
 
     def test_orphan_precheck_retries_without_restart(self):
         self.workflow.enqueue(self.task)
@@ -475,10 +483,11 @@ class WorkflowTests(WorkflowCase):
         self.assertEqual(self.pricing.store.get(self.access.client_id, self.task.request_id).status, "SUBMITTING")
         self.restart()
         state = self.run_step()
-        self.assertEqual(state.outcome["status"], "UNKNOWN")
-        self.assertIsNone(state.verification_deadline)
+        # 提交时刻随进程丢失：从现在起回查，不再次提交。
+        self.assertEqual((state.outcome, state.verification_deadline), (None, 160))
         self.assertEqual(self.direct("SELECT occupied FROM executions")[0][0], 1)
-        self.upstream.get_item.assert_called_once()
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertEqual(self.run_step(2).outcome["status"], "CONFIRMED")
         self.upstream.modify_price.assert_called_once()
 
     def test_existing_mcp_execution_is_reused_and_confirmed_receipt_survives_restart(self):
@@ -533,6 +542,7 @@ class WorkflowTests(WorkflowCase):
         self.workflow.enqueue(self.task)
         self.run_step()
         self.restart()
+        self.assertFalse(self.workflow.run_once())  # 未到期时重启不延长窗口
         outcome = self.run_step(after=1).outcome
         self.assertEqual(outcome["status"], "UNKNOWN")
         self.assertEqual(outcome["code"], "PRICE_VERIFICATION_TIMEOUT")
@@ -541,14 +551,15 @@ class WorkflowTests(WorkflowCase):
         self.upstream.get_item.assert_called_once()
         self.assertEqual(self.run_step().delivery_status, "DELIVERED")
 
-    def test_attempt_limit_uses_last_actual_quote_and_retains_unresolved_execution(self):
-        self.policy = replace(self.policy, verification_attempts=2)
+    def test_timeout_uses_last_actual_quote_and_retains_unresolved_execution(self):
+        self.policy = replace(self.policy, verification_timeout=8.0)
         self.restart()
         self.upstream.get_item.side_effect = [quote("49.99"), quote("41.99", "GBP"), UpstreamError("read timeout")]
         self.workflow.enqueue(self.task)
         self.run_step()
         self.assertIsNone(self.run_step(after=2).outcome)
-        outcome = self.run_step(after=5).outcome
+        self.assertIsNone(self.run_step(after=2).outcome)
+        outcome = self.run_step(after=4).outcome
         self.assertEqual(outcome["status"], "UNKNOWN")
         self.assertEqual(outcome["actual_price"], "41.99")
         self.assertEqual(outcome["actual_currency"], "GBP")
