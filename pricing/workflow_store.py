@@ -347,21 +347,38 @@ class WorkflowStore:
     def answered_failed(self, client_id: str, request_id: str) -> bool:
         """本次执行是否已向调用方返回过失败。"""
         with tx(self.pool) as db:
-            return db.execute("""
-                SELECT 1 FROM workflow_events WHERE client_id=%s AND request_id=%s AND kind='REPLY' AND id > COALESCE((
-                    SELECT max(id) FROM workflow_events WHERE client_id=%s AND request_id=%s AND kind='ENQUEUE'), 0) LIMIT 1
-            """, (client_id, request_id, client_id, request_id)).fetchone() is not None
+            return self._answered(db, client_id, request_id)
+
+    @staticmethod
+    def _answered(db: Tx, client_id: str, request_id: str) -> bool:
+        return db.execute("""
+            SELECT 1 FROM workflow_events WHERE client_id=%s AND request_id=%s AND kind='REPLY' AND id > COALESCE((
+                SELECT max(id) FROM workflow_events WHERE client_id=%s AND request_id=%s AND kind='ENQUEUE'), 0) LIMIT 1
+        """, (client_id, request_id, client_id, request_id)).fetchone() is not None
+
+    def reply_lost(self, client_id: str, request_id: str, now: float) -> bool:
+        """调用方没有收到已保存的结论：补记为已返回失败。本次执行已经记过时返回 False。"""
+        with tx(self.pool) as db:
+            self.find(db, client_id, request_id, lock=True)
+            if self._answered(db, client_id, request_id):
+                return False
+            self.event(db, client_id, request_id, now, "REPLY", "FAILED")
+            return True
 
     def unanswered(self, client_id: str, before: float) -> list[str]:
-        """列出 before 之前收到、没有结论也没有给出答复的 MCP 请求编号。"""
+        """列出 before 之前收到、没有结论也没有给出答复的 MCP 请求编号。
+
+        还没提交的总要列出：对重复请求答复过“仍在处理”，不代表第一次请求已得到答复。
+        """
         with tx(self.pool) as db:
             return [row[0] for row in db.execute("""
                 SELECT t.request_id FROM pricing_tasks t JOIN workflow_events q ON q.id = (
                     SELECT max(id) FROM workflow_events w WHERE w.client_id=t.client_id
                     AND w.request_id=t.request_id AND w.kind='ENQUEUE')
                 WHERE t.client_id=%s AND t.stage IN ('PRECHECK','VERIFY') AND q.detail='MCP' AND q.event_at<%s
-                  AND NOT EXISTS (SELECT 1 FROM workflow_events r WHERE r.client_id=t.client_id
-                                  AND r.request_id=t.request_id AND r.kind='REPLY' AND r.id>q.id)
+                  AND (t.stage='PRECHECK' OR NOT EXISTS (
+                      SELECT 1 FROM workflow_events r WHERE r.client_id=t.client_id
+                      AND r.request_id=t.request_id AND r.kind='REPLY' AND r.id>q.id))
                 ORDER BY t.request_id
             """, (client_id, before))]
 

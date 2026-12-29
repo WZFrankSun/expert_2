@@ -108,6 +108,14 @@ class CommitUncertainTests(FaultFlowCase):
         self.sweep(scenario, {"enqueue", "_claim_due", "_claim", "put_result", "start_ready", "begin_verify",
                               "save_observation", "save"})
 
+    def test_lost_reply_after_saving_precheck_still_updates_price(self):
+        """预查已存下、只是没收到确认：重新预查后照常改价，不能报内部错误。"""
+        self.flaky(CommitPlan("put_result", 1, applied=True))
+        self.enqueue()
+        state = self.drive()
+        self.check(state)
+        self.assertEqual((state.outcome["status"], len(self.posts)), ("CONFIRMED", 1))
+
     def test_direct_update_survives_any_lost_commit(self):
         """MCP 直接调用：调用方遇错用原请求编号重试，最多提交一次，并总能得到明确状态。"""
         def scenario():

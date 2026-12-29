@@ -99,7 +99,7 @@ class SystemCancelTests(WorkflowCase):
     def test_storage_failure_is_not_reported_as_cancelled(self):
         self.workflow.enqueue(self.task)
         with patch("pricing.control_store.build_cancelled", side_effect=pymysql.err.OperationalError(2013, "lost")), \
-                self.assertRaises(DatabaseUnavailable):
+                self.assertRaises(pymysql.err.OperationalError):
             self.cancel()
         self.assertIsNone(self.workflow.get(self.task.request_id).outcome)
 

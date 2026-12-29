@@ -456,15 +456,17 @@ class ExecutionStore:
                 raise RuntimeError("Precheck lost ownership")
             return preview
 
-    def close_unsent(self, client_id: str, request_id: str) -> None:
+    def close_unsent(self, client_id: str, request_id: str, guard: SubmissionGuard | None = None) -> None:
         """结束“SUBMITTING 落库结果不确定、但确定没有发出 POST”的请求。
 
         加锁读会等待原事务真正结束：若 SUBMITTING 已生效，据实记为未发送的失败并归还审批与占用；
-        若未生效则保持原状，由正常重试继续。
+        若未生效则保持原状，由正常重试继续。原编号已重新执行时，当前记录属于新的一次，不能改动。
         """
         with tx(self.pool) as db:
             row = self._find(db, client_id, request_id, lock=True)
             if row is None or row["status"] != "SUBMITTING":
+                return
+            if guard is not None and self._reopened_after(db, client_id, request_id, guard):
                 return
             result: ToolResult = {
                 "ok": False, "code": "PRICE_UPDATE_FAILED", "message": "提交前数据库异常，已确认未发送改价请求",
@@ -505,13 +507,12 @@ class ExecutionStore:
                 row = self._find(db, client_id, request_id, lock=True)
                 if row and row["status"] == "PRECHECK" and not self._reopened_after(db, client_id, request_id, guard):
                     self._put(db, client_id, request_id, "PRECHECK", "PRECHECK", _record(row).result, True)
+                    self._discard_staged(db, client_id, request_id)
                 return False
             saved = self._put(db, client_id, request_id, expected_status, status, result, retry_precheck,
                               known_not_submitted)
             if saved and retry_precheck:
-                # 释放占用即作废已暂存的预查，否则任务会带着旧标记进入提交并被判为证据不足。
-                db.execute("UPDATE pricing_tasks SET post_epoch=NULL "
-                           "WHERE client_id=%s AND request_id=%s AND post_epoch IS NOT NULL", (client_id, request_id))
+                self._discard_staged(db, client_id, request_id)
             if saved and ready_at is not None:
                 # 价格快照保存在 executions.result 中；这里只释放任务步骤，不释放商品占用。
                 db.execute("""UPDATE pricing_tasks SET post_epoch=%s, ready_at=%s, fault_version=0, claim_token=NULL,
@@ -525,6 +526,12 @@ class ExecutionStore:
                               WHERE client_id=%s AND request_id=%s AND submission_t0 IS NULL""",
                            (event_at, client_id, request_id))
             return saved
+
+    @staticmethod
+    def _discard_staged(db: Tx, client_id: str, request_id: str) -> None:
+        """释放占用时作废已暂存的预查，否则任务会带着旧标记进入提交并被判为证据不足。"""
+        db.execute("UPDATE pricing_tasks SET post_epoch=NULL "
+                   "WHERE client_id=%s AND request_id=%s AND post_epoch IS NOT NULL", (client_id, request_id))
 
     @staticmethod
     def _reopened_after(db: Tx, client_id: str, request_id: str, guard: SubmissionGuard) -> bool:

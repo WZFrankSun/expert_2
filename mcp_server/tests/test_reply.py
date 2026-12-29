@@ -11,12 +11,15 @@ from functools import partial
 from unittest.mock import DEFAULT, patch
 
 import anyio
+import pymysql
 
 from integrations.sp_http import UpstreamError
 from mcp_server.admin import main
 from mcp_server.tools import answer_tool
 from pricing.db.errors import CommitUncertain, DatabaseUnavailable
+from pricing.dispatch import Dispatcher
 from pricing.operations import TaskAdmin
+from pricing.store import ExecutionStore
 from pricing.workflow import MCP, PricingWorkflow, WorkflowPolicy, WorkflowStopped
 from test_workflow import WorkflowCase, quote
 
@@ -285,6 +288,50 @@ class LateSuccessTests(ReplyCase):
                 self.assertEqual(self.outcome(task.request_id)["status"], "CONFIRMED")
                 self.assertEqual(len(self.late()[0]) - before, 0 if ok else 1)
 
+    def test_success_after_protocol_error_is_reported(self):
+        """到期时数据库不可用，平台收到协议错误；正在执行的回查随后存下成功结论。"""
+        self.workflow.enqueue(self.task, source=MCP)
+        self.advance(1)
+        self.now += 5
+        lease = self.workflow.store.claim_due(self.access.client_id, self.now, "VERIFY")
+        with patch.object(self.workflow, "cancel_unsent", side_effect=DatabaseUnavailable("down")), \
+                self.assertRaises(DatabaseUnavailable), self.workflow.waiting("test-request"):
+            self.workflow.settle_reply("test-request")
+        self.effect = 0
+        self.workflow._execute(lease)
+        self.assertEqual(self.outcome()["status"], "CONFIRMED")
+        self.advance(30)
+        self.assertEqual(self.late()[1], ["test-request"])
+
+    def test_reply_saved_without_confirmation_is_reported_once(self):
+        """“已返回失败”已存下、只是没收到确认：之后生效只提醒一次。"""
+        self.workflow.enqueue(self.task, source=MCP)
+        self.advance(1)
+        self.now += 5
+        lease = self.workflow.store.claim_due(self.access.client_id, self.now, "VERIFY")
+        save = self.workflow.store.reply_unconfirmed
+
+        def lost(*args):
+            save(*args)
+            raise CommitUncertain("lost")
+
+        with patch.object(self.workflow.store, "reply_unconfirmed", side_effect=lost), \
+                self.assertRaises(CommitUncertain), self.workflow.waiting("test-request"):
+            self.workflow.settle_reply("test-request")
+        self.effect = 0
+        self.workflow._execute(lease)
+        self.advance(30)
+        self.assertEqual(self.late()[1], ["test-request"])
+
+    def test_effective_after_answering_a_resend_is_reported(self):
+        """第一次请求断线后用原编号再发，得到“仍在处理”的失败，之后改价生效。"""
+        self.effect = 8
+        self.workflow.enqueue(self.task, source=MCP)
+        self.advance(2)
+        self.assertEqual(self.call()["code"], "LISTING_BUSY")
+        self.advance(60)
+        self.assertEqual(self.late()[1], ["test-request"])
+
     def test_storage_error_while_checking_does_not_affect_the_task(self):
         self.effect = 290
         self.assertFalse(self.call()["ok"])
@@ -335,6 +382,21 @@ class SameIdTests(ReplyCase):
         self.effect = 0
         self.advance(10)
         self.assertEqual((self.outcome()["status"], self.posts), ("CONFIRMED", 1))
+        self.assertFalse(self.workflow.store.answered_failed(self.access.client_id, "test-request"))  # Kafka 任务另有回传
+
+    def test_conclusion_saved_while_answering_is_returned(self):
+        self.effect = 3
+        self.workflow.enqueue(self.task, source=MCP)
+        self.advance(1)
+        source = self.workflow.store.source
+
+        def confirm_first(*args):
+            self.advance(10)
+            return source(*args)
+
+        with patch.object(self.workflow.store, "source", side_effect=confirm_first):
+            result = self.answer().structuredContent
+        self.assertEqual((result["ok"], result["code"]), (True, "PRICE_UPDATE_CONFIRMED"))
 
     def test_after_success_returns_the_same_success(self):
         self.effect = 3
@@ -424,6 +486,22 @@ class AbandonedTests(ReplyCase):
         self.assertEqual((self.workflow._unsettled, self.posts), (set(), 0))
         self.assertEqual(self.outcome()["code"], "CANCELLED_BEFORE_SUBMISSION")
 
+    def test_lock_contention_does_not_pause_the_service(self):
+        """善后时遇到死锁只推迟这一轮，不能当作数据库故障暂停全部任务。"""
+        self.upstream.get_item.side_effect = self.current
+        self.workflow.enqueue(self.task, source=MCP)
+        self.workflow._unsettled.add("test-request")
+        dispatcher = Dispatcher(self.workflow)
+        self.addCleanup(dispatcher.close)
+        deadlock = pymysql.err.OperationalError(1213, "Deadlock found")
+        with patch.object(ExecutionStore, "cancel_precheck", side_effect=deadlock), \
+                self.assertRaises(pymysql.err.OperationalError):
+            dispatcher.tick(self.now)
+        self.assertTrue(dispatcher.faults.allow("DB", self.now))
+        dispatcher.tick(self.now)
+        dispatcher.drain()
+        self.assertEqual((self.outcome()["code"], self.posts), ("CANCELLED_BEFORE_SUBMISSION", 0))
+
     def test_uncertain_duplicate_never_cancels_a_kafka_task(self):
         self.workflow.enqueue(self.task)
         with patch.object(self.workflow.store, "enqueue", side_effect=CommitUncertain("lost")), \
@@ -462,6 +540,12 @@ class RestartTests(ReplyCase):
         self.receiver.post.assert_not_called()
         self.assertTrue(self.call()["ok"])
         self.assertEqual(self.posts, 1)
+
+    def test_queued_request_is_cancelled_after_answering_a_resend(self):
+        self.workflow.enqueue(self.task, source=MCP)
+        self.assertEqual(self.answer().structuredContent["code"], "LISTING_BUSY")
+        self.restarted()
+        self.assertEqual((self.outcome()["code"], self.posts), ("CANCELLED_BEFORE_SUBMISSION", 0))
 
     def test_submitted_request_keeps_verifying(self):
         self.workflow.enqueue(self.task, source=MCP)

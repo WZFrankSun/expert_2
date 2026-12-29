@@ -2,13 +2,15 @@
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import replace
 from threading import Event, Thread
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from integrations.sp_http import UpstreamError
 from pricing.approval import review_inventory
+from pricing.db.errors import CommitUncertain
 from pricing.db.tx import tx
 from pricing.operations import TaskAdmin
 from pricing.workflow import MCP
@@ -283,6 +285,44 @@ class ReopenedRecordTests(ReopenCase):
         self.workflow._execute(lease, permit)
         self.advance(20)
         self.assertEqual((self.outcome()["status"], self.posts), ("CONFIRMED", 1))
+
+    def test_late_unsent_mark_cannot_close_a_new_submission(self):
+        """上一次提交前断线的线程晚到，不能把新一次已发出的改价记成没有发送。"""
+        permit = Mock()
+        permit.bind.return_value = self.upstream
+        saving, finish = Event(), Event()
+
+        def step():
+            self.workflow._execute(self.workflow.store.claim_due(self.access.client_id, self.now, "PRECHECK"), permit)
+
+        def rolled_back(*args):
+            saving.set()
+            finish.wait(10)
+            raise CommitUncertain("rolled back")
+
+        def late_step():
+            with suppress(CommitUncertain):
+                step()
+
+        def post(target, *args, **kwargs):
+            finish.set()
+            old.join(10)
+            return self.accepted(target)
+
+        self.workflow.enqueue(self.task, source=MCP)
+        step()  # 查价完成，等待提交
+        old = Thread(target=late_step)
+        with patch.object(self.pricing.store, "start_ready", side_effect=rolled_back):
+            old.start()
+            self.assertTrue(saving.wait(10))
+            self.restart_execution()
+        self.read_recovers()
+        self.upstream.modify_price.side_effect = post
+        step()
+        step()
+        self.advance(20)
+        self.assertEqual((self.outcome()["status"], self.posts), ("CONFIRMED", 1))
+        self.assertEqual(self.direct("SELECT consumption FROM approval_executions"), (("CONSUMED",),))
 
     def test_late_worker_of_the_same_execution_still_releases(self):
         """没有重新执行时，失去任务的线程仍要释放商品占用。"""
