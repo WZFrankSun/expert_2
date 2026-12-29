@@ -344,6 +344,14 @@ class WorkflowStore:
             """, (client_id, request_id)).fetchone()
             return row["detail"] if row else None
 
+    def answered_failed(self, client_id: str, request_id: str) -> bool:
+        """本次执行是否已向调用方返回过失败。"""
+        with tx(self.pool) as db:
+            return db.execute("""
+                SELECT 1 FROM workflow_events WHERE client_id=%s AND request_id=%s AND kind='REPLY' AND id > COALESCE((
+                    SELECT max(id) FROM workflow_events WHERE client_id=%s AND request_id=%s AND kind='ENQUEUE'), 0) LIMIT 1
+            """, (client_id, request_id, client_id, request_id)).fetchone() is not None
+
     def unanswered(self, client_id: str, before: float) -> list[str]:
         """列出 before 之前收到、没有结论也没有给出答复的 MCP 请求编号。"""
         with tx(self.pool) as db:

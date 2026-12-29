@@ -16,8 +16,8 @@ from .approval import ApprovalReviewRequired
 from .contract import TargetError, ToolResult
 from .dispatch import Dispatcher
 from .control_store import ControlStore, SubmissionGuard
-from .log_fields import log_delivery, log_outcome
-from .outcomes import READ_FAILURES, SYSTEM, to_callback, to_reply
+from .log_fields import log_delivery, log_late_success, log_outcome
+from .outcomes import READ_FAILURES, SUCCEEDED, SYSTEM, to_callback, to_reply
 from .service import ClientAccess, PricingService, authorized_target, is_price_rejection, tool_result
 from .store import InvalidStoredRequest, RequestConflict
 from .db.errors import DB_ERRORS, CommitUncertain, DatabaseUnavailable, fault_name, is_outage, is_transient
@@ -700,7 +700,19 @@ class PricingWorkflow:
                                 release=status == "UNKNOWN", trace=trace, abandoned=abandoned)
         if saved:
             log_outcome(outcome)
+            if status in SUCCEEDED:
+                self._check_late(state, outcome)
         return saved
+
+    def _check_late(self, state: TaskState, outcome: dict[str, object]) -> None:
+        """改价成功但之前已返回失败时记录提醒；没查到只影响提醒，不影响任务。"""
+        try:
+            late = self.store.answered_failed(state.client_id, state.task.request_id)
+        except DB_ERRORS as exc:
+            _LOG.error("late success check failed request=%r error=%s", state.task.request_id, fault_name(exc))
+            return
+        if late:
+            log_late_success(outcome)
 
     def _deliver(self, state: TaskState, outcome: dict[str, object], permit=None) -> None:
         """把已保存的最终结果回传给平台，仅重试回传，绝不再次改价。"""
