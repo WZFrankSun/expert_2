@@ -15,7 +15,97 @@ from mcp_server.admin import main
 from pricing.approval import review_inventory
 from pricing.operations import TaskAdmin
 from pricing.db.tx import tx
+from pricing.db.errors import DatabaseUnavailable
 from test_workflow import WorkflowCase, quote, response
+
+
+class SystemCancelTests(WorkflowCase):
+    """等待到期时由系统取消还没提交的任务；取消之后绝不能再改价。"""
+
+    def advance(self, seconds=60):
+        for _ in range(int(seconds)):
+            self.now += 1
+            self.workflow.run_once()
+
+    def cancel(self, request_id="test-request"):
+        return self.workflow.cancel_unsent(request_id)
+
+    def test_queued_task_is_cancelled_without_price_change(self):
+        self.workflow.enqueue(self.task)
+        outcome = self.cancel().outcome
+        self.assertEqual((outcome["status"], outcome["code"], outcome["message"], outcome["cancelled_by"]),
+                         ("CANCELLED", "CANCELLED_BEFORE_SUBMISSION", "规定时间内未能提交，没有改价，请重新发起", "SYSTEM"))
+        self.advance()
+        self.upstream.get_item.assert_not_called()
+        self.upstream.modify_price.assert_not_called()
+
+    def test_task_waiting_for_same_listing_reports_previous_change(self):
+        self.workflow.enqueue(self.task)
+        self.run_step()
+        self.workflow.enqueue(replace(self.task, request_id="second", approval_id="approval-2"))
+        self.workflow.run_once()
+        self.assertEqual(self.cancel("second").outcome["message"], "同商品上一次改价仍在处理，本次没有改价，请稍后重新发起")
+        self.assertIsNone(self.workflow.get(self.task.request_id).outcome)
+        self.upstream.get_item.return_value = quote("42.99")
+        self.advance(5)
+        self.assertEqual(self.workflow.get(self.task.request_id).outcome["status"], "CONFIRMED")
+        self.upstream.modify_price.assert_called_once()
+
+    def test_claimed_precheck_cannot_submit_after_cancel(self):
+        def slow(*args, **kwargs):
+            self.assertEqual(self.cancel().outcome["message"], "规定时间内未能提交，没有改价，请重新发起")
+            return quote("49.99")
+
+        self.workflow.enqueue(self.task)
+        self.upstream.get_item.side_effect = slow
+        self.workflow.run_once()
+        self.upstream.get_item.side_effect = None
+        self.advance()
+        self.upstream.modify_price.assert_not_called()
+
+    def test_isolated_task_is_cancelled_and_never_resumed(self):
+        self.workflow.enqueue(self.task)
+        with patch.object(self.workflow, "_submit", side_effect=DatabaseUnavailable("down")):
+            self.advance(20)
+        self.assertIsNone(self.workflow.get(self.task.request_id).next_attempt_at)
+        self.assertEqual(self.cancel().outcome["status"], "CANCELLED")
+        self.advance()
+        self.upstream.modify_price.assert_not_called()
+
+    def test_submitted_task_is_not_cancelled(self):
+        def post(*args, **kwargs):
+            self.assertIsNone(self.cancel())  # 改价请求正在发出
+            return {"status": "ACCEPTED", "submissionId": "s1"}
+
+        self.workflow.enqueue(self.task)
+        self.upstream.modify_price.side_effect = post
+        self.run_step()
+        self.assertIsNone(self.cancel())
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertEqual(self.run_step(2).outcome["status"], "CONFIRMED")
+
+    def test_finished_task_returns_saved_outcome(self):
+        self.upstream.get_item.return_value = quote("42.99")
+        self.workflow.enqueue(self.task)
+        self.run_step()
+        self.assertEqual(self.cancel().outcome["code"], "PRICE_ALREADY_AT_TARGET")
+
+    def test_system_cancel_is_not_posted(self):
+        self.workflow.enqueue(self.task)
+        self.assertEqual(self.cancel().delivery_status, "DISABLED")
+        self.advance()
+        self.receiver.post.assert_not_called()
+
+    def test_storage_failure_is_not_reported_as_cancelled(self):
+        self.workflow.enqueue(self.task)
+        with patch("pricing.control_store.build_cancelled", side_effect=pymysql.err.OperationalError(2013, "lost")), \
+                self.assertRaises(DatabaseUnavailable):
+            self.cancel()
+        self.assertIsNone(self.workflow.get(self.task.request_id).outcome)
+
+    def test_operator_cannot_use_the_system_name(self):
+        with self.assertRaisesRegex(ValueError, "SYSTEM"):
+            TaskAdmin(self.pricing, self.access).cancel([self.task.request_id], "SYSTEM", "withdraw")
 
 
 class CancelTests(WorkflowCase):

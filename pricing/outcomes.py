@@ -7,13 +7,19 @@ if TYPE_CHECKING:
     from .workflow_store import TaskState
 
 
+# 等待到期或服务重启时，由系统自动取消的操作人。
+SYSTEM = "SYSTEM"
+
+
 def to_callback(outcome: dict[str, object]) -> dict[str, object]:
-    """回传平台的报文：status 只有 SUCCESS 和 FAILED，原因看 code 和 message，其他字段原样保留。"""
+    """对外报文：status 只有 SUCCESS 和 FAILED，原因看 code 和 message，其他字段原样保留。"""
     done = outcome["status"] in ("CONFIRMED", "NO_CHANGE")
-    return {**outcome, "status": "SUCCESS" if done else "FAILED"}
+    data = {**outcome, "status": "SUCCESS" if done else "FAILED"}
+    data.pop("rerun", None)  # 内部标记：确定没有提交过，允许 MCP 用原编号重新执行
+    return data
 
 
-def build_cancelled(state: "TaskState", actor: str, reason: str, at: float) -> dict:
+def build_cancelled(state: "TaskState", actor: str, reason: str, at: float, message: str = "提交前已取消") -> dict:
     task = state.task
     observation = state.observation or {}
     return {
@@ -22,6 +28,7 @@ def build_cancelled(state: "TaskState", actor: str, reason: str, at: float) -> d
         "old_price": None, "currency": None, "amazon_submission_id": None,
         "actual_price": observation.get("actual_price"), "actual_currency": observation.get("actual_currency"),
         "checked_at": observation.get("checked_at"),
-        "status": "CANCELLED", "code": "CANCELLED_BEFORE_SUBMISSION", "message": "提交前已取消",
+        "status": "CANCELLED", "code": "CANCELLED_BEFORE_SUBMISSION", "message": message,
         "cancel_reason": reason, "cancelled_by": actor, "cancelled_at": datetime.fromtimestamp(at, UTC).isoformat(),
+        **({"rerun": True} if actor == SYSTEM else {}),
     }

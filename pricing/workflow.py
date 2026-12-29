@@ -15,12 +15,12 @@ from integrations.result_http import DeliveryAttempt, ResultHttpClient
 from .approval import ApprovalReviewRequired
 from .contract import TargetError, ToolResult
 from .dispatch import Dispatcher
-from .control_store import SubmissionGuard
+from .control_store import ControlStore, SubmissionGuard
 from .log_fields import log_delivery, log_outcome
-from .outcomes import to_callback
+from .outcomes import SYSTEM, to_callback
 from .service import ClientAccess, PricingService, authorized_target, is_price_rejection, tool_result
 from .store import InvalidStoredRequest, RequestConflict
-from .db.errors import DB_ERRORS, fault_name, is_outage, is_transient
+from .db.errors import DB_ERRORS, DatabaseUnavailable, fault_name, is_outage, is_transient
 from .verification import (
     catch_up_step, effective_deadline, final_check_lead, next_check, verification_due, verification_guard,
 )
@@ -43,6 +43,8 @@ _RECOVERY_INTERVAL = 30.0
 _LISTING_WAIT = 2.0
 # 正式改价必须由后台完成并回传结果，两者缺一就不接收。
 NOT_READY = tool_result("SERVICE_NOT_READY", "调价服务未启用后台处理或结果回传，未接收该请求")
+UNSENT = "规定时间内未能提交，没有改价，请重新发起"
+LISTING_IN_USE = "同商品上一次改价仍在处理，本次没有改价，请稍后重新发起"
 _LOG = logging.getLogger(__name__)
 
 
@@ -190,6 +192,26 @@ class PricingWorkflow:
         if state.outcome is None:
             return tool_result("RESULT_NOT_READY", "尚无最终结论", ok=True, data={"request_id": request_id})
         return tool_result(state.outcome["code"], state.outcome["message"], ok=True, data=to_callback(state.outcome))
+
+    def cancel_unsent(self, request_id: str) -> TaskState | None:
+        """取消还没提交的任务并返回带结论的任务；已进入提交阶段或无法证明没有提交时返回 None。
+
+        取消和提交在数据库中互斥，返回取消结论后绝不会再改价。取消结果没有存下时抛出 DatabaseUnavailable。
+        """
+        client_id, message = self.access.client_id, UNSENT
+        state = self.get(request_id)
+        if state is None or state.outcome is not None:
+            return state
+        if self.service.store.get(client_id, request_id) is None:
+            hold = self.service.store.listing_hold(state.task.normalized()[1], self._clock(),
+                                                   self._policy.verification_timeout)
+            if hold == "ACTIVE":
+                message = LISTING_IN_USE
+        control = ControlStore(self.store.pool, clock=self._clock)
+        result = control.cancel_one(client_id, request_id, SYSTEM, "reply timeout", message)
+        if result["code"] == "STORAGE_ERROR":
+            raise DatabaseUnavailable("取消结果未能保存")
+        return self.get(request_id) if result["code"] in {"CANCELLED", "ALREADY_CANCELLED", "ALREADY_FINISHED"} else None
 
     def get(self, request_id: str) -> TaskState | None:
         """按当前调用方身份查询已入队任务状态。"""

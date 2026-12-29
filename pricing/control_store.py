@@ -5,7 +5,7 @@ from time import time
 import pymysql
 
 from .db.tx import Tx, tx
-from .outcomes import build_cancelled
+from .outcomes import SYSTEM, build_cancelled
 
 
 class ControlStore:
@@ -41,7 +41,9 @@ class ControlStore:
                        (int(paused), epoch, actor.strip(), at))
             return epoch
 
-    def cancel_one(self, client_id: str, request_id: str, actor: str, reason: str) -> dict:
+    def cancel_one(self, client_id: str, request_id: str, actor: str, reason: str,
+                   message: str = "提交前已取消") -> dict:
+        """取消一条确定没有提交过的任务。actor 为 SYSTEM 时，暂时隔离的任务也取消，防止恢复后在没人等待时改价。"""
         from .workflow_store import WorkflowStore
 
         owner = client_id, request_id
@@ -51,7 +53,7 @@ class ControlStore:
             with tx(self.pool) as db:
                 now = self.clock()
                 row = WorkflowStore.find(db, *owner, lock=True)
-                state, previous, code = self._candidate(db, row)
+                state, previous, code = self._candidate(db, row, actor == SYSTEM)
                 result = "REFUSED"
                 cancelled_at = None
                 if code == "ALREADY_CANCELLED":
@@ -60,7 +62,7 @@ class ControlStore:
                 elif code == "CANCELLED":
                     from .store import ExecutionStore
 
-                    outcome = build_cancelled(state, actor, reason, now)
+                    outcome = build_cancelled(state, actor, reason, now, message)
                     ExecutionStore.cancel_precheck(db, client_id, state.task, outcome)
                     WorkflowStore.save_cancelled(db, state, outcome, self.callback_enabled, now)
                     cancelled_at = outcome["cancelled_at"]
@@ -78,7 +80,7 @@ class ControlStore:
                 return {**error, "audit_saved": False}
             return error
 
-    def _candidate(self, db, row):
+    def _candidate(self, db, row, system=False):
         from .store import ExecutionStore
         from .workflow_store import read_state
 
@@ -95,7 +97,8 @@ class ControlStore:
             if previous not in {"WAITING", "PRECHECK", "PRECHECK_RETRY"}:
                 return state, previous, "UNVERIFIED" if previous == "UNVERIFIED" else "NOT_CANCELLABLE"
             if (state.stage != "PRECHECK" or state.submission_t0 is not None or state.verification_attempts
-                    or state.delivery_attempts or (state.next_attempt_at is None and row["paused_at"] is None)):
+                    or state.delivery_attempts
+                    or (state.next_attempt_at is None and row["paused_at"] is None and not system)):
                 return state, previous, "UNVERIFIED"
             if row["paused_at"] is not None:
                 previous = "SYSTEM_PAUSED"
