@@ -162,6 +162,10 @@ def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
         timeout = float(env.get("VERIFY_TIMEOUT_SECONDS", str(defaults.verification_timeout)))
     except ValueError:
         raise ValueError("Invalid VERIFY_TIMEOUT_SECONDS") from None
+    try:
+        reply_timeout = float(env.get("REPLY_TIMEOUT_SECONDS", str(defaults.reply_timeout)))
+    except ValueError:
+        raise ValueError("Invalid REPLY_TIMEOUT_SECONDS") from None
     root = env.get("WORKFLOW_STATE_DIR", "").strip()
     volume = env.get("NOTICE_VOLUME_ID", "").strip()
     if root and (not Path(root).is_absolute() or not volume):
@@ -180,6 +184,7 @@ def _policy(env: Mapping[str, str]) -> WorkflowPolicy:
         result_rps=_number(env, "RESULT_RPS", defaults.result_rps),
         verification_delays=delays("VERIFY_DELAYS", defaults.verification_delays),
         verification_timeout=timeout,
+        reply_timeout=reply_timeout,
         submission_retry_delays=delays("PRECHECK_RETRY_DELAYS", defaults.submission_retry_delays),
         delivery_retry_delays=delays("RESULT_RETRY_DELAYS", defaults.delivery_retry_delays),
     )

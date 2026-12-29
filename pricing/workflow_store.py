@@ -283,8 +283,8 @@ class WorkflowStore:
             row = self.find(db, client_id, request_id)
             return read_state(row) if row is not None else None
 
-    def enqueue(self, client_id: str, task: PricingTask, now: float) -> TaskState:
-        """幂等入队：同编号同参数不重复插入，参数冲突时由 check_request 拒绝。"""
+    def enqueue(self, client_id: str, task: PricingTask, now: float, *, source: str | None = None) -> TaskState:
+        """幂等入队：同编号同参数不重复插入，参数冲突时由 check_request 拒绝。source 为任务来源，MCP 任务有人在等结果。"""
         task, _, fingerprint = task.normalized()
         payload = json.dumps(asdict(task), ensure_ascii=False)
         # 同一请求编号的跨入口写入由命名锁串行化；任务行是否已存在在锁内判断，
@@ -298,11 +298,22 @@ class WorkflowStore:
                     INSERT INTO pricing_tasks (client_id, request_id, task, next_attempt_at, submission_t0)
                     VALUES (%s, %s, %s, %s, (SELECT submission_t0 FROM executions WHERE client_id=%s AND request_id=%s))
                 """, (client_id, task.request_id, payload, now, client_id, task.request_id))
-                self.event(db, client_id, task.request_id, now, "ENQUEUE", "QUEUED")
+                self.event(db, client_id, task.request_id, now, "ENQUEUE", "QUEUED", source)
             row = self.find(db, client_id, task.request_id)
             if row is None:
                 raise RuntimeError("调价任务未写入持久存储")
             return replace(read_state(row), newly_enqueued=inserted)
+
+    def reply_unconfirmed(self, client_id: str, request_id: str, now: float) -> TaskState | None:
+        """记下已向调用方返回失败。锁定任务后重读：刚好已有结论时不记，直接返回该结论。"""
+        with tx(self.pool) as db:
+            row = self.find(db, client_id, request_id, lock=True)
+            if row is None:
+                return None
+            state = read_state(row)
+            if state.outcome is None:
+                self.event(db, client_id, request_id, now, "REPLY", "FAILED")
+            return state
 
     @staticmethod
     def due_row(db: Tx, client_id: str, now: float, kind: str, paused: bool = False, *, claim: bool = False):

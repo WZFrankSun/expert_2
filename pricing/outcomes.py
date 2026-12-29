@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .contract import ToolResult
     from .workflow_store import TaskState
 
 
@@ -17,6 +18,13 @@ def to_callback(outcome: dict[str, object]) -> dict[str, object]:
     data = {**outcome, "status": "SUCCESS" if done else "FAILED"}
     data.pop("rerun", None)  # 内部标记：确定没有提交过，允许 MCP 用原编号重新执行
     return data
+
+
+def to_reply(outcome: dict[str, object]) -> "ToolResult":
+    """把已保存的结论转为当场返回的内容；data 与回传报文一致。retryable 表示可以用原编号重新执行。"""
+    data = to_callback(outcome)
+    return {"ok": data["status"] == "SUCCESS", "code": data["code"], "message": data["message"],
+            "retryable": bool(outcome.get("rerun")), "data": data}
 
 
 def build_cancelled(state: "TaskState", actor: str, reason: str, at: float, message: str = "提交前已取消") -> dict:

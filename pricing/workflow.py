@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from threading import Lock
@@ -17,10 +17,10 @@ from .contract import TargetError, ToolResult
 from .dispatch import Dispatcher
 from .control_store import ControlStore, SubmissionGuard
 from .log_fields import log_delivery, log_outcome
-from .outcomes import SYSTEM, to_callback
+from .outcomes import SYSTEM, to_callback, to_reply
 from .service import ClientAccess, PricingService, authorized_target, is_price_rejection, tool_result
 from .store import InvalidStoredRequest, RequestConflict
-from .db.errors import DB_ERRORS, DatabaseUnavailable, fault_name, is_outage, is_transient
+from .db.errors import DB_ERRORS, CommitUncertain, DatabaseUnavailable, fault_name, is_outage, is_transient
 from .verification import (
     catch_up_step, effective_deadline, final_check_lead, next_check, verification_due, verification_guard,
 )
@@ -41,8 +41,10 @@ _FAULT_DELAYS = (2.0, 5.0, 10.0)
 _RECOVERY_INTERVAL = 30.0
 # 同商品被其他任务占有时，排队任务再次检查占用的等待秒数。
 _LISTING_WAIT = 2.0
-# 正式改价必须由后台完成并回传结果，两者缺一就不接收。
-NOT_READY = tool_result("SERVICE_NOT_READY", "调价服务未启用后台处理或结果回传，未接收该请求")
+# 正式改价由后台完成，没有启用后台就不接收。
+NOT_READY = tool_result("SERVICE_NOT_READY", "调价服务未启用后台处理，未接收该请求")
+# 任务来源：MCP 任务有调用方在等结果，Kafka 任务没有。
+MCP = "MCP"
 UNSENT = "规定时间内未能提交，没有改价，请重新发起"
 LISTING_IN_USE = "同商品上一次改价仍在处理，本次没有改价，请稍后重新发起"
 _LOG = logging.getLogger(__name__)
@@ -55,6 +57,8 @@ class WorkflowPolicy:
     # P3 回查节点间隔（最后一个间隔重复使用）和总窗口。
     verification_delays: tuple[float, ...] = (5.0, 5.0, 10.0, 10.0, 10.0, 60.0)
     verification_timeout: float = 900.0
+    # MCP 正式改价从收到请求起最多等待多久，到期没有结论就返回失败。
+    reply_timeout: float = 50.0
     # 预查/提交可重试失败的退避间隔。
     submission_retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0)
     # 结果回传失败的重试间隔。
@@ -90,6 +94,8 @@ class WorkflowPolicy:
             raise ValueError("Request rates must be positive integers")
         if not isfinite(self.verification_timeout) or self.verification_timeout <= 0:
             raise ValueError("verification_timeout must be positive and finite")
+        if not isfinite(self.reply_timeout) or self.reply_timeout <= 0:
+            raise ValueError("reply_timeout must be positive and finite")
         delays = self.verification_delays + self.submission_retry_delays + self.delivery_retry_delays
         if not self.verification_delays or any(not isfinite(delay) or delay < 0 for delay in delays):
             raise ValueError("Retry delays must be finite and non-negative, with at least one verification delay")
@@ -115,6 +121,28 @@ def _observation(data: dict[str, object]) -> dict[str, object] | None:
         "actual_price": data["current_price"],
         "actual_currency": data.get("observed_currency", data.get("currency")),
         "checked_at": data["observed_at"],
+    }
+
+
+def _outcome(state: TaskState, result: ToolResult, status: str) -> dict[str, object]:
+    """按任务、执行结果和最近一次报价拼出结论内容。"""
+    task, data = state.task, result["data"]
+    return {
+        "request_id": task.request_id,
+        "shop": data.get("shop", task.shop),
+        "seller_sku": data.get("seller_sku", task.seller_sku),
+        "marketplace": data.get("marketplace", task.marketplace),
+        "old_price": data.get("old_price"),
+        "target_price": data.get("new_price", task.new_price),
+        "currency": data.get("currency"),
+        "actual_price": None,
+        "actual_currency": None,
+        "checked_at": None,
+        "amazon_submission_id": data.get("amazon_submission_id"),
+        "status": status,
+        "code": result["code"],
+        "message": result["message"],
+        **(state.observation or {}),
     }
 
 
@@ -147,36 +175,85 @@ class PricingWorkflow:
         self._overdue_extended = False
         self._stopped = False
         self._alerted: set[str] = set()
+        self._waiting: set[str] = set()  # 正有调用方等待结果的请求编号
+        self._unsettled: set[str] = set()  # 没能给出答复的请求编号，领取任务前先处理
         self._pending_deliveries: dict[str, tuple[int, DeliveryAttempt]] = {}
         self._errors = 0
         self._progress: float | None = None
         self._heartbeat_due = 0.0
 
-    def enqueue(self, task: PricingTask) -> TaskState:
+    def enqueue(self, task: PricingTask, *, source: str | None = None) -> TaskState:
         """按调用方身份把一条已确认任务幂等入队；同编号同参数重投复用已有任务。"""
         if not isinstance(task.request_id, str) or not task.request_id.strip() or len(task.request_id) > 128:
             raise ValueError("请求编号无效")
-        return self.store.enqueue(self.access.client_id, task, self._clock())
+        return self.store.enqueue(self.access.client_id, task, self._clock(), source=source)
 
     @property
-    def callback_enabled(self) -> bool:
-        return self._result_client is not None
+    def reply_timeout(self) -> float:
+        return self._policy.reply_timeout
 
-    def accept(self, arguments: dict[str, object]) -> ToolResult:
-        """接收一条正式改价：校验后写入后台任务，已持久化才返回 OK。写入结果不确定或后台已停止时抛出异常，由调用方沿用原编号重试。"""
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
+
+    def accept(self, arguments: dict[str, object]) -> ToolResult | TaskState:
+        """接收一条正式改价：校验后写入后台任务并返回该任务，不符合要求时返回错误结果。
+
+        写入结果不确定或后台已停止时抛出异常，调用方可沿用原编号重试。
+        """
         checked = self.service.check_update(self.access, **arguments)
         if isinstance(checked, dict):
             return checked
-        if not self.callback_enabled:
-            return NOT_READY
         faults = getattr(self.store, "faults", None)  # 后台启动后才有
         if self._stopped or faults is not None and faults.unsafe:
             raise WorkflowStopped("后台已停止，暂不接收新请求")
+        task = PricingTask(**{key: value for key, value in arguments.items() if key != "dry_run"})
         try:
-            self.enqueue(PricingTask(**{key: value for key, value in arguments.items() if key != "dry_run"}))
+            return self.enqueue(task, source=MCP)
         except (RequestConflict, InvalidStoredRequest):
             return tool_result("REQUEST_ID_CONFLICT", "请求编号已被占用或请求参数不一致")
-        return tool_result("OK", "OK", ok=True, data={"request_id": arguments["request_id"]})
+        except CommitUncertain:
+            if task.request_id not in self._waiting:
+                self._unsettled.add(task.request_id)  # 任务可能已写入，但调用方得不到结果
+            raise
+
+    @contextmanager
+    def waiting(self, request_id: str):
+        """标记正有调用方等待该任务。没能给出答复就退出的，交给后台在下一次领取任务前处理。"""
+        self._waiting.add(request_id)
+        try:
+            yield
+        except BaseException:
+            self._unsettled.add(request_id)
+            raise
+        finally:
+            self._waiting.discard(request_id)
+
+    def settle_reply(self, request_id: str) -> ToolResult | None:
+        """等待到期：没提交的取消，已提交的记为已返回失败并继续回查。返回应答内容，任务不存在时返回 None。"""
+        state = (self.cancel_unsent(request_id)
+                 or self.store.reply_unconfirmed(self.access.client_id, request_id, self._clock()))
+        if state is None:
+            return None
+        if state.outcome is not None:
+            return to_reply(state.outcome)
+        record = self.service.store.get(self.access.client_id, request_id)
+        return to_reply(_outcome(state, {
+            "code": "PRICE_VERIFICATION_TIMEOUT",
+            "message": f"已提交改价，{self.reply_timeout:g} 秒内未确认生效，请稍后重新发起",
+            "data": record.result["data"] if record is not None else {},
+        }, "UNKNOWN"))
+
+    def _settle_abandoned(self) -> None:
+        """处理没能给出答复的请求：调用方会当作失败，因此还没提交的不能再改价。"""
+        for request_id in list(self._unsettled):
+            try:
+                self.settle_reply(request_id)
+            except Exception as exc:
+                if is_transient(exc):
+                    raise  # 数据库恢复后先处理这些请求，再领取任务
+                self._alert_once(request_id, fault_name(exc))
+            self._unsettled.discard(request_id)
 
     def conclusion(self, request_id: str, *, shop: str, seller_sku: str, marketplace: str) -> ToolResult | None:
         """按原请求编号读取已保存的最终结论，内容与回传报文一致，不访问刊登接口；没有该任务时返回 None。"""
@@ -283,6 +360,7 @@ class PricingWorkflow:
         self.store.release_lost_claims()
         if self._pending_fault is not None:
             self._flush_fault()
+        self._settle_abandoned()
         started = self._overdue_extended
         timeout, step = self._policy.verification_timeout, catch_up_step(self._policy.get_rps)
         if not started:
@@ -581,27 +659,10 @@ class PricingWorkflow:
     ) -> bool:
         """生成并保存最终结论及待回传记录；结论、事件和释放占用在同一事务中完成。"""
         data = result["data"]
-        task = state.task
         observation = state.observation
         if status in {"CONFIRMED", "NO_CHANGE"} or (status == "REJECTED" and data.get("amazon_submission_id")):
             observation = _observation(data) or observation
-        outcome = {
-            "request_id": task.request_id,
-            "shop": data.get("shop", task.shop),
-            "seller_sku": data.get("seller_sku", task.seller_sku),
-            "marketplace": data.get("marketplace", task.marketplace),
-            "old_price": data.get("old_price"),
-            "target_price": data.get("new_price", task.new_price),
-            "currency": data.get("currency"),
-            "actual_price": None,
-            "actual_currency": None,
-            "checked_at": None,
-            "amazon_submission_id": data.get("amazon_submission_id"),
-            "status": status,
-            "code": result["code"],
-            "message": result["message"],
-            **(observation or {}),
-        }
+        outcome = _outcome(replace(state, observation=observation), result, status)
         if status == "REJECTED":
             submission = data.get("amazon_submission_id")
             reasons = []

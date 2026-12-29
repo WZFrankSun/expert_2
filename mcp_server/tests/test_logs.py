@@ -7,14 +7,15 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+from dbcase import call_pricing_tool
 from mcp_server import logs
 from mcp_server.settings import load_settings
-from mcp_server.tools import call_pricing_tool
 from pricing.log_fields import kv
 from pricing.service import ClientAccess, PricingService, tool_result
 from pricing.workflow import PricingWorkflow
+from pricing.workflow_store import TaskState
 
 _LINE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\+08:00 (DEBUG|INFO|WARNING|ERROR|CRITICAL) +[\w.]+ .+$")
 _QUERY, _UPDATE = "get_amazon_listing_price", "update_amazon_listing_price"
@@ -221,14 +222,18 @@ class CallTests(LogCase):
             r"sku=DEMO-SKU site=GB approval_id=APR-1 operator_id=OP-1 dry_run=true old=49\.99 new=42\.99 "
             r"code=PRICE_UPDATE_VALIDATED status=VALIDATED cost_ms=\d+$"))
 
-    def test_accepted_live_update(self):
+    def test_live_update_is_logged_once_with_its_final_result(self):
         workflow = Mock(spec=PricingWorkflow)
-        workflow.accept.return_value = tool_result("OK", "OK", ok=True, data={"request_id": "REQ-1"})
+        workflow.accept.return_value = Mock(spec=TaskState, newly_enqueued=True, task=Mock(request_id="REQ-1"))
+        final = tool_result("PRICE_UPDATE_CONFIRMED", "调价已生效", ok=True, data={
+            "status": "SUCCESS", "old_price": "49.99", "amazon_submission_id": "s1"})
         before = len(self.lines())
-        call_pricing_tool(self.service, self.access, _UPDATE, self.update | {"dry_run": False}, workflow)
+        with patch("mcp_server.tools.wait_reply", AsyncMock(return_value=final)):
+            call_pricing_tool(self.service, self.access, _UPDATE, self.update | {"dry_run": False}, workflow)
         lines = self.lines()[before:]
         self.assertEqual(len(lines), 1)
-        self.assertRegex(lines[0], r" INFO    mcp\.call .*request_id=REQ-1 .* dry_run=false new=42\.99 code=OK cost_ms=\d+$")
+        self.assertRegex(lines[0], r" INFO    mcp\.call .*request_id=REQ-1 .* dry_run=false old=49\.99 new=42\.99 "
+                         r"code=PRICE_UPDATE_CONFIRMED status=SUCCESS submission_id=s1 cost_ms=\d+$")
         self.service.update_price.assert_not_called()
 
     def test_query_without_request_id_uses_placeholder(self):

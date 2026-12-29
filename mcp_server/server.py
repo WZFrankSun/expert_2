@@ -35,7 +35,7 @@ from pricing.store import ExecutionStore
 from pricing.workflow import PricingWorkflow
 
 from .settings import Settings
-from .tools import call_pricing_tool, tool_definitions
+from .tools import answer_tool, tool_definitions
 
 
 _LOG = logging.getLogger(__name__)
@@ -180,10 +180,10 @@ def build_app(
 
     async def call_tool(request: types.CallToolRequest) -> types.ServerResult:
         try:
-            result = await run_in_threadpool(call_pricing_tool, service, settings.access, request.params.name,
-                                             request.params.arguments or {}, workflow)
+            result = await answer_tool(service, settings.access, request.params.name, request.params.arguments or {},
+                                       workflow)
         except Exception:
-            # 异常已在 call_pricing_tool 中记录。不能确定是否写入时不返回业务结果，由调用方沿用原编号重试。
+            # 异常已在 answer_tool 中记录。不能确定是否写入时不返回业务结果，由调用方沿用原编号重试。
             raise McpError(types.ErrorData(
                 code=types.INTERNAL_ERROR, message="处理结果不确定，请沿用原请求编号和原参数重试")) from None
         return types.ServerResult(result)

@@ -1,17 +1,20 @@
 import json
 import logging
 from pathlib import Path
-from time import perf_counter
+from time import monotonic, perf_counter
 from traceback import walk_tb
 
+from anyio import sleep as async_sleep, to_thread
 from jsonschema import Draft202012Validator
 from mcp import types
 
 from pricing.contract import ToolResult
 from pricing.db.errors import fault_name
 from pricing.log_fields import write
+from pricing.reply import reply_again, wait_reply
 from pricing.service import ClientAccess, PricingService, tool_result
 from pricing.workflow import NOT_READY, PricingWorkflow
+from pricing.workflow_store import TaskState
 
 
 _CALL = logging.getLogger("mcp.call")
@@ -58,7 +61,7 @@ def tool_definitions() -> list[types.Tool]:
             inputSchema=_SCHEMAS[_QUERY],
         ),
         types.Tool(
-            name=_UPDATE, description="运营确认后提交单条改价，默认只试运行。正式改价返回 OK 表示已接收，结果由后台回传一次",
+            name=_UPDATE, description="运营确认后提交单条改价，默认只试运行。正式改价最多等待约 50 秒，返回改价成功或失败",
             inputSchema=_SCHEMAS[_UPDATE],
         ),
     ]
@@ -92,13 +95,16 @@ def _log_call(access: ClientAccess, name: str, args: dict[str, object], started:
     )
 
 
-def call_pricing_tool(
+async def answer_tool(
     service: PricingService, access: ClientAccess, name: str, arguments: dict[str, object],
-    workflow: PricingWorkflow | None = None,
+    workflow: PricingWorkflow | None = None, *, clock=monotonic, sleep=async_sleep,
 ) -> types.CallToolResult:
-    started = perf_counter()
+    """处理一次工具调用。正式改价写入后台任务后等待结论，等待期间不占用线程。"""
+    started, received = perf_counter(), clock()
     try:
-        result = _run_tool(service, access, name, arguments, workflow)
+        result = await to_thread.run_sync(_run_tool, service, access, name, arguments, workflow)
+        if isinstance(result, TaskState):
+            result = await wait_reply(workflow, result.task.request_id, received, clock=clock, sleep=sleep)
     except Exception as exc:
         _log_call(access, name, arguments, started, error=exc)
         raise
@@ -116,7 +122,8 @@ def call_pricing_tool(
 def _run_tool(
     service: PricingService, access: ClientAccess, name: str, arguments: dict[str, object],
     workflow: PricingWorkflow | None,
-) -> ToolResult:
+) -> ToolResult | TaskState:
+    """执行一次工具调用；第一次收到的正式改价返回任务，由调用方等待结论。"""
     validator = _VALIDATORS.get(name)
     if validator is None:
         return tool_result("INVALID_ARGUMENT", "未知工具名称")
@@ -136,4 +143,7 @@ def _run_tool(
     if workflow is None:
         checked = service.check_update(access, **arguments)
         return checked if isinstance(checked, dict) else NOT_READY
-    return workflow.accept(arguments)
+    accepted = workflow.accept(arguments)
+    if isinstance(accepted, TaskState) and not accepted.newly_enqueued:
+        return reply_again(workflow, accepted)
+    return accepted
