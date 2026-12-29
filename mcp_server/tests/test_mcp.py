@@ -1,16 +1,22 @@
 import json
 import unittest
-from unittest.mock import Mock
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock, patch
 
+import anyio
 from starlette.testclient import TestClient
 
 from dbcase import MySQLTestCase
 from mcp_server.server import build_app
 from mcp_server.settings import load_settings
+from mcp_server.tools import call_pricing_tool
 from pricing.service import PricingService
+from pricing.db.errors import CommitUncertain, DatabaseUnavailable
 from pricing.db.instance_lock import InstanceLock, LockNotAcquired
 from pricing.db.pool import make_pool
+from pricing.workflow import PricingWorkflow
 from test_update import quote
+from test_workflow import WorkflowCase
 
 
 _HEADERS = {"Authorization": "Bearer fixture-token", "Accept": "application/json, text/event-stream"}
@@ -109,6 +115,179 @@ class ListenerSettingsTests(unittest.TestCase):
         self.assertIn("http://localhost:8020", settings.allowed_origins)
 
 
+class AcceptTests(WorkflowCase):
+    """正式改价经 /mcp 只写入后台任务；后台循环在用例中手动推进。"""
+
+    def setUp(self):
+        super().setUp()
+        settings = load_settings({
+            "SP_BASE_URL": "https://upstream.invalid", "SP_API_KEY": "fixture-only", **self.db_env(),
+            "MCP_CLIENT_ID": self.access.client_id, "MCP_CLIENT_TOKEN": "fixture-token",
+            "MCP_ALLOWED_HOSTS": "testserver", "MCP_ALLOWED_ORIGINS": "http://testserver",
+            "MCP_ALLOWED_SHOPS": "H4-A1", "MCP_ALLOWED_MARKETPLACES": "FR",
+            "MCP_READ_ENABLED": "true", "MCP_WRITE_ENABLED": "true",
+        })
+        self.enterContext(patch.object(self.workflow, "run", anyio.sleep_forever))
+        self.client = self.enterContext(TestClient(build_app(settings, workflow=self.workflow)))
+
+    def arguments(self, **changes):
+        return _TARGET | {"request_id": "req-1", "approval_id": "a", "operator_id": "o", "new_price": "42.99"} | changes
+
+    def post(self, tool="update_amazon_listing_price", **changes):
+        arguments = self.arguments(**changes) if tool.startswith("update") else _TARGET | changes
+        reply = self.client.post("/mcp", headers=_HEADERS, json=rpc("tools/call", {"name": tool, "arguments": arguments}))
+        self.assertEqual(reply.status_code, 200)
+        return reply.json()
+
+    def call(self, **changes):
+        return self.post(**changes)["result"]
+
+    def query(self, **changes):
+        return self.post("get_amazon_listing_price", **changes)["result"]
+
+    def drain(self):
+        """推进后台直到任务全部回传；提交后读到目标价。"""
+        accept = self.upstream.modify_price.return_value
+
+        def effective(*_):
+            self.upstream.get_item.return_value = quote("42.99")
+            return accept
+
+        self.upstream.modify_price.side_effect = effective
+        for _ in range(8):
+            self.workflow.run_once()
+            self.now += 2
+
+    def tasks(self):
+        return self.direct("SELECT COUNT(*) FROM pricing_tasks")[0][0]
+
+    def test_live_update_is_stored_and_not_submitted_in_the_call(self):
+        result = self.call(dry_run=False)
+        self.assertFalse(result["isError"])
+        self.assertEqual(result["structuredContent"], {
+            "ok": True, "code": "OK", "message": "OK", "retryable": False, "data": {"request_id": "req-1"}})
+        self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
+        self.upstream.get_item.assert_not_called()
+        self.upstream.modify_price.assert_not_called()
+        self.assertIsNotNone(self.workflow.get("req-1"))
+
+    def test_resend_is_idempotent_and_conflict_is_rejected(self):
+        with ThreadPoolExecutor(4) as pool:
+            replies = list(pool.map(lambda _: self.call(dry_run=False), range(4)))
+        self.assertEqual({reply["isError"] for reply in replies}, {False})
+        self.assertEqual(self.tasks(), 1)
+        conflict = self.call(dry_run=False, new_price="39.99")
+        self.assertEqual((conflict["isError"], conflict["structuredContent"]["code"]), (True, "REQUEST_ID_CONFLICT"))
+        self.drain()
+        self.assertFalse(self.call(dry_run=False)["isError"])  # 完成后重发仍按已接收处理，不再改价
+        self.drain()
+        self.upstream.modify_price.assert_called_once()
+        self.receiver.post.assert_called_once()
+
+    def test_live_update_requires_workflow_and_callback(self):
+        silent = PricingWorkflow(self.pricing, self.access, None, policy=self.policy, clock=lambda: self.now)
+        for workflow in (None, silent):
+            reply = call_pricing_tool(self.pricing, self.access, "update_amazon_listing_price",
+                                      self.arguments(dry_run=False), workflow)
+            self.assertEqual((reply.isError, reply.structuredContent["code"]), (True, "SERVICE_NOT_READY"))
+        self.assertEqual(self.tasks(), 0)
+        self.upstream.get_item.assert_not_called()
+
+    def test_dry_run_still_answers_immediately(self):
+        result = self.call()["structuredContent"]
+        self.assertEqual(result["code"], "PRICE_UPDATE_VALIDATED")
+        self.assertIsNone(self.workflow.get("req-1"))
+        self.upstream.modify_price.assert_not_called()
+
+    def test_query_reports_only_the_saved_conclusion(self):
+        self.call(dry_run=False)
+        for _ in range(2):
+            pending = self.query(request_id="req-1")
+            self.assertFalse(pending["isError"])
+            self.assertEqual(pending["structuredContent"], {
+                "ok": True, "code": "RESULT_NOT_READY", "message": "尚无最终结论", "retryable": False,
+                "data": {"request_id": "req-1"}})
+            self.upstream.get_item.assert_not_called()
+            self.workflow.run_once()  # 第二次查询时已提交、等待回查，同样不返回中间状态
+            self.upstream.get_item.reset_mock()
+        self.upstream.modify_price.assert_called_once()
+        self.upstream.get_item.return_value = quote("42.99")
+        self.drain()
+        self.upstream.get_item.reset_mock()
+        done = self.query(request_id="req-1")["structuredContent"]
+        self.assertEqual((done["ok"], done["code"]), (True, "PRICE_UPDATE_CONFIRMED"))
+        self.assertEqual(done["data"], self.receiver.post.call_args.kwargs["json"])
+        self.assertEqual(done["data"]["status"], "SUCCESS")
+        self.upstream.get_item.assert_not_called()
+
+    def test_query_of_a_failed_task_is_a_successful_call(self):
+        self.upstream.modify_price.return_value = {"status": "INVALID"}
+        self.call(dry_run=False)
+        for _ in range(3):
+            self.workflow.run_once()
+        result = self.query(request_id="req-1")
+        self.assertFalse(result["isError"])
+        self.assertEqual((result["structuredContent"]["code"], result["structuredContent"]["data"]["status"]),
+                         ("PRICE_UPDATE_REJECTED", "FAILED"))
+
+    def test_query_must_match_the_original_target_and_permissions(self):
+        self.call(dry_run=False)
+        for changes, code in (({"seller_sku": "other"}, "REQUEST_ID_CONFLICT"), ({"marketplace": "DE"}, "FORBIDDEN"),
+                              ({"shop": "H1-A1"}, "FORBIDDEN")):
+            with self.subTest(changes=changes):
+                result = self.query(**{"request_id": "req-1"} | changes)
+                self.assertEqual((result["isError"], result["structuredContent"]["code"]), (True, code))
+        self.assertEqual(self.query(request_id="unknown")["structuredContent"]["code"], "REQUEST_NOT_FOUND")
+        self.upstream.get_item.assert_not_called()
+
+    def test_legacy_direct_submission_can_still_be_checked(self):
+        self.pricing.update_price(self.access, **self.arguments(dry_run=False))
+        self.upstream.get_item.return_value = quote("42.99")
+        result = self.query(request_id="req-1")["structuredContent"]
+        self.assertEqual((result["code"], result["data"]["execution_status"]), ("PRICE_UPDATE_CONFIRMED", "CONFIRMED"))
+
+    def test_uncertain_storage_returns_protocol_error_then_resend_works(self):
+        for error in (CommitUncertain("secret-host"), DatabaseUnavailable("secret-host"), RuntimeError("secret-host")):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(self.workflow.store, "enqueue", side_effect=error):
+                body = self.post(dry_run=False)
+                self.assertNotIn("result", body)
+                self.assertEqual(body["error"]["code"], -32603)
+                self.assertIn("原请求编号", body["error"]["message"])
+                self.assertNotIn("secret-host", json.dumps(body))
+        self.assertFalse(self.call(dry_run=False)["isError"])
+        self.assertEqual(self.tasks(), 1)
+
+    def test_committed_but_unconfirmed_task_is_not_duplicated(self):
+        """任务其实已写入，只是没有收到数据库确认：先返回协议错误，重发后仍只有一个任务。"""
+        enqueue = self.workflow.store.enqueue
+
+        def lost_reply(*args):
+            enqueue(*args)
+            raise CommitUncertain("lost")
+
+        with patch.object(self.workflow.store, "enqueue", side_effect=lost_reply):
+            self.assertIn("error", self.post(dry_run=False))
+        self.assertEqual(self.call(dry_run=False)["structuredContent"]["code"], "OK")
+        self.drain()
+        self.assertEqual(self.tasks(), 1)
+        self.upstream.modify_price.assert_called_once()
+        self.receiver.post.assert_called_once()
+
+    def test_rejected_requests_are_not_stored(self):
+        for changes, code in (({"shop": "H1-A1"}, "FORBIDDEN"), ({"marketplace": "DE"}, "FORBIDDEN"),
+                              ({"shop": "unknown"}, "UNSUPPORTED_SHOP"), ({"approval_id": " "}, "APPROVAL_REQUIRED"),
+                              ({"approval_id": "a" * 129}, "INVALID_ARGUMENT"), ({"new_price": "4,2"}, "INVALID_ARGUMENT"),
+                              ({"new_price": "0"}, "INVALID_ARGUMENT"), ({"request_id": " "}, "INVALID_ARGUMENT"),
+                              ({"seller_sku": "s" * 256}, "INVALID_ARGUMENT"),
+                              ({"expected_current_price": "0"}, "INVALID_ARGUMENT")):
+            with self.subTest(changes=changes):
+                result = self.call(dry_run=False, **changes)
+                self.assertEqual((result["isError"], result["structuredContent"]["code"]), (True, code))
+        self.assertEqual(self.tasks(), 0)
+        self.upstream.get_item.assert_not_called()
+
+
 class McpTests(MySQLTestCase):
     def setUp(self):
         super().setUp()
@@ -151,7 +330,7 @@ class McpTests(MySQLTestCase):
         self.http.get_item.assert_not_called()
         self.http.modify_price.assert_not_called()
 
-    def test_mcp_exchange_confirms_one_update(self):
+    def test_protocol_handshake_and_live_query(self):
         started = self.send("initialize", {
             "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "tests", "version": "1"},
         })
@@ -160,18 +339,15 @@ class McpTests(MySQLTestCase):
         advertised = self.send("tools/list").json()["result"]["tools"]
         self.assertEqual({tool["name"] for tool in advertised},
                          {"get_amazon_listing_price", "update_amazon_listing_price"})
-        self.http.get_item.side_effect = [quote("49.99"), quote("49.99"), quote("42.99")]
-        self.http.modify_price.return_value = {"status": "ACCEPTED", "submissionId": "s1"}
+        self.http.get_item.return_value = quote("49.99")
         query = self.call("get_amazon_listing_price", _TARGET)
         self.assertEqual(query["data"]["current_price"], "49.99")
+
+    def test_live_update_without_workflow_is_refused(self):
         args = _TARGET | {"request_id": "r", "approval_id": "a", "operator_id": "o",
                           "new_price": "42.99", "dry_run": False}
-        submitted = self.call("update_amazon_listing_price", args)
-        self.assertEqual(submitted["data"]["execution_status"], "SUBMITTED")
-        self.assertEqual(self.call("update_amazon_listing_price", args), submitted)
-        confirmed = self.call("get_amazon_listing_price", _TARGET | {"request_id": "r"})
-        self.assertEqual(confirmed["data"]["execution_status"], "CONFIRMED")
-        self.http.modify_price.assert_called_once()
+        self.assertEqual(self.call("update_amazon_listing_price", args)["code"], "SERVICE_NOT_READY")
+        self.http.modify_price.assert_not_called()
 
     def test_same_database_cannot_have_two_serving_processes(self):
         # TestClient 已进入应用生命周期并持有实例锁；第二个实例必须被拒绝，不能恢复在途占用。

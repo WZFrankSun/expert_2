@@ -11,6 +11,7 @@ from pricing.contract import ToolResult
 from pricing.db.errors import fault_name
 from pricing.log_fields import write
 from pricing.service import ClientAccess, PricingService, tool_result
+from pricing.workflow import NOT_READY, PricingWorkflow
 
 
 _CALL = logging.getLogger("mcp.call")
@@ -53,11 +54,11 @@ _VALIDATORS = {name: Draft202012Validator(schema) for name, schema in _SCHEMAS.i
 def tool_definitions() -> list[types.Tool]:
     return [
         types.Tool(
-            name=_QUERY, description="读取当前 B2C 基础价，或用原请求编号回查改价",
+            name=_QUERY, description="读取当前 B2C 基础价，或用原请求编号查询改价的最终结论",
             inputSchema=_SCHEMAS[_QUERY],
         ),
         types.Tool(
-            name=_UPDATE, description="运营确认后提交单条改价，默认只试运行",
+            name=_UPDATE, description="运营确认后提交单条改价，默认只试运行。正式改价返回 OK 表示已接收，结果由后台回传一次",
             inputSchema=_SCHEMAS[_UPDATE],
         ),
     ]
@@ -84,7 +85,7 @@ def _log_call(access: ClientAccess, name: str, args: dict[str, object], started:
         dry_run=args.get("dry_run", True) if name == _UPDATE else None,
         old=data.get("old_price"), new=args.get("new_price"),
         price=data.get("current_price") if name == _QUERY else None,
-        code=result["code"] if result else None, status=data.get("execution_status"),
+        code=result["code"] if result else None, status=data.get("execution_status") or data.get("status"),
         submission_id=data.get("amazon_submission_id"), reason=result["message"] if result and not ok else None,
         error=fault_name(error) if error else None, at=_where(error) if error else None,
         cost_ms=round((perf_counter() - started) * 1000),
@@ -93,10 +94,11 @@ def _log_call(access: ClientAccess, name: str, args: dict[str, object], started:
 
 def call_pricing_tool(
     service: PricingService, access: ClientAccess, name: str, arguments: dict[str, object],
+    workflow: PricingWorkflow | None = None,
 ) -> types.CallToolResult:
     started = perf_counter()
     try:
-        result = _run_tool(service, access, name, arguments)
+        result = _run_tool(service, access, name, arguments, workflow)
     except Exception as exc:
         _log_call(access, name, arguments, started, error=exc)
         raise
@@ -113,6 +115,7 @@ def call_pricing_tool(
 
 def _run_tool(
     service: PricingService, access: ClientAccess, name: str, arguments: dict[str, object],
+    workflow: PricingWorkflow | None,
 ) -> ToolResult:
     validator = _VALIDATORS.get(name)
     if validator is None:
@@ -122,5 +125,15 @@ def _run_tool(
     if not validator.is_valid(arguments):
         return tool_result("INVALID_ARGUMENT", "请求字段或数据类型不符合工具契约")
     if name == _QUERY:
+        if workflow is not None and "request_id" in arguments:
+            saved = workflow.conclusion(**arguments)
+            if saved is not None:
+                return saved
         return service.get_price(access, **arguments)
-    return service.update_price(access, **({"dry_run": True} | arguments))
+    arguments = {"dry_run": True} | arguments
+    if arguments["dry_run"]:
+        return service.update_price(access, **arguments)
+    if workflow is None:
+        checked = service.check_update(access, **arguments)
+        return checked if isinstance(checked, dict) else NOT_READY
+    return workflow.accept(arguments)

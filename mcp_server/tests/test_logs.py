@@ -14,6 +14,7 @@ from mcp_server.settings import load_settings
 from mcp_server.tools import call_pricing_tool
 from pricing.log_fields import kv
 from pricing.service import ClientAccess, PricingService, tool_result
+from pricing.workflow import PricingWorkflow
 
 _LINE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\+08:00 (DEBUG|INFO|WARNING|ERROR|CRITICAL) +[\w.]+ .+$")
 _QUERY, _UPDATE = "get_amazon_listing_price", "update_amazon_listing_price"
@@ -211,14 +212,24 @@ class CallTests(LogCase):
         return result, self.lines()[before:]
 
     def test_success(self):
-        self.service.update_price.return_value = tool_result("PRICE_UPDATE_SUBMITTED", "已受理", ok=True, data={
-            "old_price": "49.99", "new_price": "42.99", "execution_status": "SUBMITTED", "amazon_submission_id": "sub-1"})
-        _, lines = self.call(_UPDATE, self.update | {"dry_run": False})
+        self.service.update_price.return_value = tool_result("PRICE_UPDATE_VALIDATED", "试运行校验通过", ok=True, data={
+            "old_price": "49.99", "new_price": "42.99", "execution_status": "VALIDATED", "amazon_submission_id": None})
+        _, lines = self.call(_UPDATE, self.update)
         self.assertEqual(len(lines), 1)
         self.assertRegex(lines[0], (
             r" INFO    mcp\.call tool=update_amazon_listing_price request_id=REQ-1 client=client-1 shop=H4-A1 "
-            r"sku=DEMO-SKU site=GB approval_id=APR-1 operator_id=OP-1 dry_run=false old=49\.99 new=42\.99 "
-            r"code=PRICE_UPDATE_SUBMITTED status=SUBMITTED submission_id=sub-1 cost_ms=\d+$"))
+            r"sku=DEMO-SKU site=GB approval_id=APR-1 operator_id=OP-1 dry_run=true old=49\.99 new=42\.99 "
+            r"code=PRICE_UPDATE_VALIDATED status=VALIDATED cost_ms=\d+$"))
+
+    def test_accepted_live_update(self):
+        workflow = Mock(spec=PricingWorkflow)
+        workflow.accept.return_value = tool_result("OK", "OK", ok=True, data={"request_id": "REQ-1"})
+        before = len(self.lines())
+        call_pricing_tool(self.service, self.access, _UPDATE, self.update | {"dry_run": False}, workflow)
+        lines = self.lines()[before:]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r" INFO    mcp\.call .*request_id=REQ-1 .* dry_run=false new=42\.99 code=OK cost_ms=\d+$")
+        self.service.update_price.assert_not_called()
 
     def test_query_without_request_id_uses_placeholder(self):
         self.service.get_price.return_value = tool_result(

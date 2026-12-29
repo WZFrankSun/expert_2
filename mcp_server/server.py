@@ -8,6 +8,7 @@ from mcp import types
 from mcp.server import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.exceptions import McpError
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
@@ -177,9 +178,18 @@ def build_app(
     async def list_tools() -> list[types.Tool]:
         return tool_definitions()
 
-    @mcp.call_tool(validate_input=False)
-    async def call_tool(name: str, arguments: dict[str, object]) -> types.CallToolResult:
-        return await run_in_threadpool(call_pricing_tool, service, settings.access, name, arguments)
+    async def call_tool(request: types.CallToolRequest) -> types.ServerResult:
+        try:
+            result = await run_in_threadpool(call_pricing_tool, service, settings.access, request.params.name,
+                                             request.params.arguments or {}, workflow)
+        except Exception:
+            # 异常已在 call_pricing_tool 中记录。不能确定是否写入时不返回业务结果，由调用方沿用原编号重试。
+            raise McpError(types.ErrorData(
+                code=types.INTERNAL_ERROR, message="处理结果不确定，请沿用原请求编号和原参数重试")) from None
+        return types.ServerResult(result)
+
+    # 不用 SDK 的 call_tool 装饰器：它会把未处理异常变成 isError=true，调用方会误认为请求已被明确拒绝。
+    mcp.request_handlers[types.CallToolRequest] = call_tool
 
     sessions = StreamableHTTPSessionManager(
         app=mcp,
