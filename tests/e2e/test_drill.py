@@ -17,17 +17,6 @@ class DrillTests(unittest.TestCase):
         self.assertEqual(report["problems"], [])
         return report
 
-    def resolve_unknown(self, drill: Drill, limit: int) -> None:
-        """中断时正在提交的任务以 UNKNOWN 转人工；价格其实已生效，人工回查一次即可确认并释放商品。"""
-        unknown = [rid for rid, saved in drill.world.saved.items() if saved["body"]["status"] == "UNKNOWN"]
-        self.assertLessEqual(len(unknown), limit)
-        posts = len(drill.world.posts)
-        for request_id in unknown:
-            code, output = drill.admin("recheck", request_id, "--operator", "drill-ops")
-            self.assertEqual((code, json.loads(output)["status"]), (0, "CONFIRMED"), output)
-        self.assertEqual(drill.query("SELECT COUNT(*) FROM executions WHERE occupied=1")[0][0], 0)
-        self.assertEqual(len(drill.world.posts), posts, "人工回查不得改价")
-
     def test_mixed_batch(self):
         """各种结论、边界、重复与坏消息同批到达，逐条核对结论、提交次数、回传、死信和异常通知。"""
         items = special() + normal(12)
@@ -38,7 +27,8 @@ class DrillTests(unittest.TestCase):
             drill.wait(drill.settled, 150, "all results")
             self.check(drill)
             self.assertEqual(drill.admin("health")[0], 0)
-            self.assertIn("STUCK-1", drill.admin("list", "unknown")[1])
+            self.assertIn("STUCK-1", drill.admin("list", "resolved")[1], "超时未确认的商品应自动释放")
+            self.assertNotIn("STUCK-1", drill.admin("list", "unknown")[1])
             self.assertEqual(drill.service.exits, [])
 
     def test_crash_and_restart(self):
@@ -54,7 +44,6 @@ class DrillTests(unittest.TestCase):
             drill.wait(drill.settled, 240, "all results after restarts")
             report = self.check(drill, restarts=True)
             self.assertEqual(len(report["exits"]), 3)
-            self.resolve_unknown(drill, 10)
 
     def test_database_outage(self):
         """数据库断开 15 秒：服务失去实例锁后退出，恢复后由守护拉起并接着处理，不重复改价。"""
@@ -73,7 +62,6 @@ class DrillTests(unittest.TestCase):
             report = self.check(drill, restarts=True)
             self.assertEqual(report["exits"][0], 75)
             self.assertLessEqual(set(report["exits"][1:]), {3})
-            self.resolve_unknown(drill, 10)
 
     def test_broker_outage(self):
         """Kafka 停顿 25 秒：已入队任务照常处理，恢复后继续消费，不漏不重。会暂停整个 Broker，单独运行。"""
@@ -106,7 +94,7 @@ class DrillTests(unittest.TestCase):
             drill.publish()
             drill.wait(drill.settled, 60 + count * 1.2, "all results")
             report = self.check(drill)
-            self.assertEqual(report["statuses"], {"CONFIRMED": count})
+            self.assertEqual(report["statuses"], {"SUCCESS": count})
             self.assertLessEqual(report["submitted_by"], 300 * max(1, count / 500))
 
     def test_receiver_outage_and_manual_resend(self):
@@ -132,7 +120,7 @@ class DrillTests(unittest.TestCase):
             print("manually resent:", len(failed))
 
     def test_pause_cancel_and_resume(self):
-        """人工暂停后不再改价，取消的任务回传 CANCELLED，恢复后其余任务继续。"""
+        """人工暂停后不再改价，取消的任务回传失败和取消原因，恢复后其余任务继续。"""
         items = normal(10, "PAUSE")
         for item in items[:3]:
             item.status, item.code, item.posts = "CANCELLED", "CANCELLED_BEFORE_SUBMISSION", 0

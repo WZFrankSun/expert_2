@@ -82,6 +82,17 @@ class ListingQueueTests(ListingCase):
         self.assertEqual(self.outcome("req-c"), ("REJECTED", "APPROVAL_CONSUMED"))
         self.assertEqual(self.upstream.modify_price.call_count, 2)
 
+    def test_recheck_after_automatic_release_shows_the_latest_price(self):
+        self.applies = False
+        self.workflow.enqueue(self.first)
+        self.drive(62)
+        self.price = "42.99"
+        checked = self.admin().recheck("req-a", "ops")
+        self.assertEqual((checked["status"], checked["code"], checked["current_price"]),
+                         ("SUBMITTED", "PRICE_UPDATE_SUBMITTED", "42.99"))
+        self.assertEqual(self.outcome("req-a"), ("UNKNOWN", "PRICE_VERIFICATION_TIMEOUT"))
+        self.assertEqual(self.pricing.store.get(self.access.client_id, "req-a").status, "SUBMITTED")
+
     def test_timeout_reports_the_real_result_when_already_confirmed(self):
         self.applies = False
         self.workflow.enqueue(self.first)
@@ -112,6 +123,21 @@ class ListingQueueTests(ListingCase):
         replay = self.pricing.update_price(self.access, **asdict(self.second), dry_run=False)
         self.assertEqual(replay["code"], "LISTING_LOCKED")
         self.assertEqual(self.upstream.modify_price.call_count, 1)
+
+    def test_waiter_fails_locked_behind_an_unreadable_owner(self):
+        """占用者的任务内容或执行记录损坏后不会再推进，排队任务要有结论，不能一直等。"""
+        for damage in ("UPDATE pricing_tasks SET task='{}' WHERE request_id='req-a'",
+                       "UPDATE executions SET result='{}' WHERE request_id='req-a'"):
+            with self.subTest(damage=damage):
+                self.reset_data()
+                self.restart()
+                self.price = "49.99"
+                self.workflow.enqueue(self.first)
+                self.workflow.run_once()
+                self.workflow.enqueue(self.second)
+                self.direct(damage)
+                self.drive(5)
+                self.assertEqual(self.outcome("req-b"), ("FAILED", "LISTING_LOCKED"))
 
     def test_mcp_owner_blocks_only_within_its_verification_window(self):
         self.applies = False

@@ -1,12 +1,70 @@
+import json
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 from unittest.mock import patch
 from time import monotonic
 
 from integrations.sp_http import SpHttpClient, UpstreamError, _verification_tls
+from pricing.db.errors import PoolTimeout
+from pricing.dispatch import Dispatcher
 from pricing.workflow import WorkflowPolicy
 from test_workflow import WorkflowCase, quote
+
+
+class BacklogTests(WorkflowCase):
+    """停机或故障后同时到期的任务很多时，按生产限速（读价每秒 5 次）每条都要先读一次价再下结论。"""
+    count = 60
+
+    def setUp(self):
+        super().setUp()
+        self.boot(WorkflowPolicy(get_rps=1000, post_rps=1000))
+        for index in range(self.count):
+            self.workflow.enqueue(replace(self.task, request_id=f"r{index:03}", seller_sku=f"SKU-{index:03}",
+                                          approval_id=f"a{index}"))
+        while self.upstream.modify_price.call_count < self.count:
+            self.tick()
+        self.tick()
+
+    def boot(self, policy):
+        self.policy = policy
+        self.restart()
+        self.dispatcher = Dispatcher(self.workflow)
+        self.dispatcher.limits.clock = lambda: self.now
+        self.addCleanup(self.dispatcher.close)
+
+    def tick(self, seconds=0.2):
+        self.dispatcher.tick(self.now)
+        self.dispatcher.drain()
+        self.now += seconds
+
+    def finish(self, seconds):
+        """推进到全部有结论，最多 seconds 秒；返回各结论的数量。"""
+        end = self.now + seconds
+        while True:
+            rows = self.direct("SELECT outcome FROM pricing_tasks")
+            codes = Counter((json.loads(row[0]) or {}).get("code") for row in rows)
+            if None not in codes or self.now >= end:
+                return codes
+            self.tick()
+
+    def test_every_overdue_task_is_read_after_downtime(self):
+        self.now += 3600
+        self.upstream.get_item.return_value = quote("42.99")
+        self.boot(WorkflowPolicy())
+        self.assertEqual(self.finish(30), {"PRICE_UPDATE_CONFIRMED": self.count})
+
+    def test_every_overdue_task_is_read_after_storage_recovery(self):
+        self.boot(WorkflowPolicy())
+        self.now += 3
+        with patch.object(self.workflow, "_verify", side_effect=PoolTimeout("busy")):
+            while self.direct("SELECT count(*) FROM pricing_tasks WHERE next_attempt_at IS NOT NULL")[0][0]:
+                self.tick(1)
+        self.direct("UPDATE pricing_tasks SET verification_deadline=%s", (self.now,))
+        self.upstream.get_item.return_value = quote("42.99")
+        self.assertEqual(self.finish(61), {"PRICE_UPDATE_CONFIRMED": self.count})
 
 
 class WindowTests(WorkflowCase):
@@ -56,6 +114,14 @@ class WindowTests(WorkflowCase):
         self.assertIsNone(self.run_step().outcome)
         self.assertEqual(self.run_step(10).outcome["code"], "PRICE_VERIFICATION_TIMEOUT")
         self.assertEqual(self.upstream.get_item.call_count, 2)
+
+    def test_tasks_from_an_older_shorter_window_get_the_full_window(self):
+        """升级前按 60 秒窗口保存的任务，重启后按受理时间加 15 分钟计算，不提前释放商品。"""
+        self.direct("UPDATE pricing_tasks SET verification_deadline=60")
+        self.now = 120
+        self.restart()
+        self.assertIsNone(self.run_step().outcome)
+        self.assertEqual(self.workflow.get(self.task.request_id).verification_deadline, 900)
 
     def test_missed_minute_nodes_are_not_replayed_in_a_burst(self):
         for due in (5, 10, 20):

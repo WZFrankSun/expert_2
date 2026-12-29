@@ -3,6 +3,7 @@ from dataclasses import asdict, replace
 from threading import Event, Thread
 from unittest.mock import patch
 
+import anyio
 import pymysql
 
 from test_workflow import WorkflowCase, quote
@@ -11,6 +12,7 @@ from pricing.db.errors import CommitUncertain, DatabaseUnavailable, PoolTimeout
 from pricing.db.pool import AdvisoryLockTimeout
 from pricing.db.tx import tx
 from pricing.dispatch import Dispatcher
+from pricing.workflow import WorkflowStopped
 
 OUTAGES = (
     pymysql.err.OperationalError(2013, "Lost connection"), pymysql.err.InterfaceError(0, ""),
@@ -45,6 +47,36 @@ class RequestIdLengthTests(WorkflowCase):
         with tx(self.pool, request_lock=first):
             with patch("pricing.db.pool.ADVISORY_TIMEOUT", 0), tx(self.pool, request_lock=second):
                 pass
+
+
+class AcceptAvailabilityTests(WorkflowCase):
+    """后台已停止时不能回复“已接收”，否则请求没人处理，平台也等不到结果。"""
+
+    def accept(self, **changes):
+        return self.workflow.accept(asdict(self.task) | changes)
+
+    def assert_refused(self):
+        with self.assertRaises(WorkflowStopped):
+            self.accept()
+        self.assertIsNone(self.workflow.get(self.task.request_id))
+        self.assertEqual(self.accept(shop="unknown")["code"], "UNSUPPORTED_SHOP")  # 参数错误仍直接返回
+
+    def test_accepts_before_the_background_starts(self):
+        self.assertEqual(self.accept()["code"], "OK")
+
+    def test_refuses_after_the_background_stopped(self):
+        with patch.object(self.workflow, "_poll", side_effect=pymysql.err.DataError(1406, "Data too long")), \
+                self.assertLogs("pricing.workflow", "CRITICAL"):
+            anyio.run(self.workflow.run)
+        self.assert_refused()
+
+    def test_refuses_while_the_fault_journal_is_unusable(self):
+        dispatcher = Dispatcher(self.workflow)
+        self.addCleanup(dispatcher.close)
+        self.assertEqual(self.accept(request_id="before", approval_id="approval-0")["code"], "OK")
+        with self.assertLogs("pricing.fault_store", "CRITICAL"):
+            dispatcher.faults.store.stop()
+        self.assert_refused()
 
 
 class RecoveryTests(WorkflowCase):
@@ -89,6 +121,27 @@ class RecoveryTests(WorkflowCase):
                 outcome = self.workflow.get(self.task.request_id).outcome
                 self.assertEqual((outcome["status"], outcome["code"]), ("FAILED", "INTERNAL_ERROR"))
         self.upstream.modify_price.assert_not_called()
+
+    def test_permanent_error_while_concluding_does_not_stop_other_tasks(self):
+        """某条隔离任务的结论写不进数据库时，只告警一次，后台继续处理其他任务。"""
+        self.isolate(ValueError("bug"))
+        self.workflow.enqueue(replace(self.task, request_id="good", seller_sku="OTHER", approval_id="approval-2"))
+        self.now += 31
+        with patch.object(self.workflow, "_conclude", side_effect=pymysql.err.DataError(1406, "Data too long")), \
+                self.assertLogs("pricing.workflow", "CRITICAL") as logs:
+            for _ in range(3):
+                self.workflow.run_once()
+                self.now += 31
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(self.task.request_id, logs.output[0])
+        self.assertIsNotNone(self.workflow.get("good").submission_t0)
+
+    def test_outage_while_concluding_is_left_to_the_database_recovery(self):
+        self.isolate(ValueError("bug"))
+        self.now += 31
+        with patch.object(self.workflow, "_conclude", side_effect=DatabaseUnavailable("refused")), \
+                self.assertRaises(DatabaseUnavailable):
+            self.workflow.run_once()
 
     def test_recoverable_errors_are_reported_after_the_pause_limit(self):
         """可恢复错误一直不好：首次隔离后 30 分钟内持续自动恢复，之后报失败并释放商品。"""

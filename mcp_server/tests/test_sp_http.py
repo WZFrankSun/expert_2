@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import requests
 
 from integrations.sp_http import SpHttpClient, UpstreamError
-from pricing.contract import resolve_target
+from pricing.contract import resolve_target, safe_text
 
 
 def response(status, content):
@@ -73,6 +73,18 @@ class HttpTests(unittest.TestCase):
         with self.assertRaises(UpstreamError) as caught:
             self.http.modify_price(self.target, Decimal("42.99"))
         self.assertNotIn("test-token", json.dumps(caught.exception.data))
+
+    def test_credentials_in_common_formats_are_removed(self):
+        for text in (
+            "refresh_token=SECRET", 'body {"access_token":"SECRET"} end', '{"token": "SECRET"}', "client_secret=SECRET&x=1",
+            "Authorization: Basic SECRET", "authorization: bearer SECRET", "Bearer SECRET", "x-api-key: SECRET",
+            '{\\"refresh_token\\":\\"SECRET\\"}', "password = 'SECRET'", "api_key=SECRET", "x-amz-access-token: SECRET",
+        ):
+            with self.subTest(text=text):
+                self.assertNotIn("SECRET", safe_text(text))
+                self.assertIn("[redacted]", safe_text(text))
+        for text in ("The access token has expired", "Basic information is missing", "账号未授权，seller=ABC, code=20001"):
+            self.assertEqual(safe_text(text), text)
 
     def test_error_message_is_kept_without_the_service_key(self):
         self.session.get.return_value = response(200, json.dumps(

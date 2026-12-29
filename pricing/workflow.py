@@ -21,7 +21,9 @@ from .outcomes import to_callback
 from .service import ClientAccess, PricingService, authorized_target, is_price_rejection, tool_result
 from .store import InvalidStoredRequest, RequestConflict
 from .db.errors import DB_ERRORS, fault_name, is_outage, is_transient
-from .verification import effective_deadline, final_check_lead, next_check, verification_due, verification_guard
+from .verification import (
+    catch_up_step, effective_deadline, final_check_lead, next_check, verification_due, verification_guard,
+)
 from .workflow_store import WorkLease, InvalidTask, PricingTask, TaskState, WorkflowStore
 
 # 后台调价工作流：常驻循环，负责把已入队任务推进到最终结果并回传。
@@ -114,6 +116,10 @@ def _observation(data: dict[str, object]) -> dict[str, object] | None:
     }
 
 
+class WorkflowStopped(RuntimeError):
+    """后台已停止处理任务，暂不接收新请求；服务恢复后沿用原请求编号重试即可。"""
+
+
 class PricingWorkflow:
     """已入队调价任务的调度状态机：负责提交、P3 回查、结果落库与 HTTP 回传。"""
 
@@ -137,6 +143,7 @@ class PricingWorkflow:
         self._pending_fault: tuple[str, float, str, bool, int, str | None] | None = None
         self._recovery_due = 0.0
         self._overdue_extended = False
+        self._stopped = False
         self._alerted: set[str] = set()
         self._pending_deliveries: dict[str, tuple[int, DeliveryAttempt]] = {}
         self._errors = 0
@@ -154,12 +161,15 @@ class PricingWorkflow:
         return self._result_client is not None
 
     def accept(self, arguments: dict[str, object]) -> ToolResult:
-        """接收一条正式改价：校验后写入后台任务，已持久化才返回 OK。写入结果不确定时抛出异常，由调用方沿用原编号重试。"""
+        """接收一条正式改价：校验后写入后台任务，已持久化才返回 OK。写入结果不确定或后台已停止时抛出异常，由调用方沿用原编号重试。"""
         checked = self.service.check_update(self.access, **arguments)
         if isinstance(checked, dict):
             return checked
         if not self.callback_enabled:
             return NOT_READY
+        faults = getattr(self.store, "faults", None)  # 后台启动后才有
+        if self._stopped or faults is not None and faults.unsafe:
+            raise WorkflowStopped("后台已停止，暂不接收新请求")
         try:
             self.enqueue(PricingTask(**{key: value for key, value in arguments.items() if key != "dry_run"}))
         except (RequestConflict, InvalidStoredRequest):
@@ -188,6 +198,7 @@ class PricingWorkflow:
     async def run(self) -> None:
         """常驻运行入口：调用方必须已持有数据库服务锁，内部用 Dispatcher 有界调度。"""
         dispatcher = Dispatcher(self)
+        self._stopped = False
         failures = 0
         try:
             while True:
@@ -218,6 +229,7 @@ class PricingWorkflow:
                     due = dispatcher.faults.store.snapshot()["DB"]["next_probe"]
                     await sleep(max(_IDLE_INTERVAL, due - self._clock()) if due is not None else _IDLE_INTERVAL)
         finally:
+            self._stopped = True
             with CancelScope(shield=True):
                 try:
                     await to_thread.run_sync(dispatcher.close)
@@ -250,13 +262,14 @@ class PricingWorkflow:
         if self._pending_fault is not None:
             self._flush_fault()
         started = self._overdue_extended
+        timeout, step = self._policy.verification_timeout, catch_up_step(self._policy.get_rps)
         if not started:
-            self.store.extend_overdue(self.access.client_id, now, final_check_lead(self._policy.verification_timeout))
+            self.store.extend_overdue(self.access.client_id, now, timeout, step)
             self._overdue_extended = True
         if now >= self._recovery_due:
             if started:  # 刚启动时先尝试恢复，停机时间不能直接算作恢复失败
                 self._conclude_isolated(now)
-            self.store.resume_storage_faults(self.access.client_id, now, self._policy.verification_timeout)
+            self.store.resume_storage_faults(self.access.client_id, now, timeout, step)
             self._recovery_due = now + _RECOVERY_INTERVAL
 
     def _conclude_isolated(self, now: float) -> None:
@@ -269,8 +282,8 @@ class PricingWorkflow:
                 if not self._conclude(state, *self._abandoned_result(state), abandoned=True):
                     self._alert_once(state.task.request_id, "StateChanged")
             except Exception as exc:
-                if is_outage(exc):
-                    raise
+                if is_outage(exc) and is_transient(exc):
+                    raise  # 数据库暂时不可用，恢复后再处理
                 self._alert_once(state.task.request_id, fault_name(exc))
 
     def _abandoned_result(self, state: TaskState) -> tuple[ToolResult, str]:

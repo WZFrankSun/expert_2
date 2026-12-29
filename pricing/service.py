@@ -483,7 +483,10 @@ class PricingService:
             return result
         status = result["data"]["execution_status"]
         if not self.store.put_result(client_id, request_id, record.status, status, result):
-            return {**self._receipt(client_id, request_id), "ok": True}
+            saved = self._receipt(client_id, request_id)
+            if saved["data"].get("execution_status") == record.status:  # 商品已释放：结论不变，只带回本次读到的现价
+                saved = _execution(record.status, result["data"])
+            return {**saved, "ok": True}
         return result
 
     def observe(self, record: ExecutionRecord, timeout: float | None = None, *, permit=None) -> ToolResult:

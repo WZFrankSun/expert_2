@@ -50,16 +50,20 @@ def resolve_target(shop: str, seller_sku: str, marketplace: str) -> Target:
     return Target(shop, shop_code, seller_sku, marketplace, marketplace_id)
 
 
+# 键名以 token、secret、password、api key 结尾的赋值，以及 Authorization 头；兼容 JSON 和转义后的 JSON。
+_CREDENTIAL = re.compile(
+    r"""(?ix)\b(?:
+        bearer\s+
+        | (?:[a-z0-9_-]{0,40}(?:token|secret|password|api[_-]?key)|authorization)
+          [\\"']*\s*[:=]\s*[\\"']*(?:(?:bearer|basic)\s+)?
+    )[^\s,;&"'\\}]+""")
+
+
 def safe_text(text: str, secret: str | None = None) -> str:
     """去掉文本中的凭证并限制长度，供保存和写日志使用。"""
     if secret:
         text = text.replace(secret, "[redacted]")
-    text = re.sub(
-        r"(?i)\b(?:bearer\s+|(?:x-api-key|token|password)\s*[:=]\s*)[^\s,;]+",
-        "[redacted]",
-        text,
-    )
-    return text[:360]
+    return _CREDENTIAL.sub("[redacted]", text)[:360]
 
 
 def normalize_issues(value: object, secret: str | None = None) -> tuple[dict[str, object], ...]:

@@ -121,7 +121,7 @@ def max_in_window(starts: list[float], width: float = 1.0) -> int:
 
 
 def run_batch(count: int, concurrency: int, *, mcp: int = 0, timeout: float | None = None) -> dict:
-    """Run `count` distinct queued tasks (plus `mcp` direct MCP updates) through the real workflow."""
+    """Run `count` distinct queued tasks (plus `mcp` updates accepted over MCP) through the real workflow."""
     listing, receiver = SimulatedListing(), SimulatedReceiver()
     errors = _ErrorCounter()
     logging.getLogger().addHandler(errors)
@@ -140,6 +140,9 @@ def run_batch(count: int, concurrency: int, *, mcp: int = 0, timeout: float | No
         tasks = [PricingTask(request_id=f"LOAD-{i:04}", shop=SHOP, seller_sku=f"SKU-{i:04}", marketplace=MARKET,
                              approval_id=f"APR-{i:04}", operator_id="load-operator", new_price=TARGET_PRICE)
                  for i in range(count)]
+        mcp_tasks = [PricingTask(request_id=f"MCP-{i:04}", shop=SHOP, seller_sku=f"MCP-{i:04}", marketplace=MARKET,
+                                 approval_id=f"MCP-APR-{i:04}", operator_id="mcp-operator", new_price=TARGET_PRICE)
+                     for i in range(mcp)]
         mcp_results = []
 
         async def main():
@@ -147,31 +150,31 @@ def run_batch(count: int, concurrency: int, *, mcp: int = 0, timeout: float | No
                 group.start_soon(workflow.run)
                 for task in tasks:
                     await anyio.to_thread.run_sync(workflow.enqueue, task)
-                for i in range(mcp):  # Direct MCP updates share the same service and request limits.
-                    group.start_soon(mcp_update, i)
+                for task in mcp_tasks:  # Accepted while the batch is running, processed by the same workflow.
+                    group.start_soon(mcp_update, task)
                 deadline = time.monotonic() + timeout
-                expected = {task.request_id for task in tasks}
-                while time.monotonic() < deadline and not (
-                        expected <= receiver.delivered() and len(mcp_results) == mcp):
+                expected = {task.request_id for task in tasks + mcp_tasks}
+                while time.monotonic() < deadline and not expected <= receiver.delivered():
                     await anyio.sleep(0.5)
                 group.cancel_scope.cancel()
 
-        async def mcp_update(i):
-            result = await anyio.to_thread.run_sync(lambda: service.update_price(
-                access, shop=SHOP, seller_sku=f"MCP-{i:04}", marketplace=MARKET, request_id=f"MCP-{i:04}",
-                approval_id=f"MCP-APR-{i:04}", operator_id="mcp-operator", new_price=TARGET_PRICE, dry_run=False))
-            mcp_results.append(result["data"].get("execution_status"))
+        async def mcp_update(task):
+            arguments = dict(request_id=task.request_id, shop=task.shop, seller_sku=task.seller_sku,
+                             marketplace=task.marketplace, approval_id=task.approval_id,
+                             operator_id=task.operator_id, new_price=task.new_price, dry_run=False)
+            for _ in range(2):  # The caller resends the same request, as it would after a timeout.
+                mcp_results.append(await anyio.to_thread.run_sync(workflow.accept, arguments))
 
         try:
             store.recover_on_start()
             started = time.monotonic()
             anyio.run(main)
-            states = {task.request_id: workflow.get(task.request_id) for task in tasks}
+            states = {task.request_id: workflow.get(task.request_id) for task in tasks + mcp_tasks}
         finally:
             logging.getLogger().removeHandler(errors)
             pool.close()
             drop_test_database(database)
-    return build_report(count, concurrency, started, tasks, states, listing, receiver, mcp_results, errors.count)
+    return build_report(count, concurrency, started, tasks + mcp_tasks, states, listing, receiver, mcp_results, errors.count)
 
 
 def build_report(count, concurrency, started, tasks, states, listing, receiver, mcp_results, errors) -> dict:
@@ -200,7 +203,6 @@ def build_report(count, concurrency, started, tasks, states, listing, receiver, 
             deliveries=len(delivered),
             delivered_at=round(delivered[0]["end"] - started, 3) if delivered else None,
         ))
-    mcp_posts = sum(1 for c in calls if c["kind"] == "POST" and c["sku"].startswith("MCP-"))
     starts = {kind: [c["start"] for c in calls if c["kind"] == kind] for kind in ("GET", "POST")}
     starts["RESULT"] = [c["start"] for c in receiver.calls]
     submitted = [r["submit_end"] for r in records if r["submit_end"] is not None]
@@ -210,7 +212,7 @@ def build_report(count, concurrency, started, tasks, states, listing, receiver, 
         submitted_by=max(submitted) if submitted else None,
         delivered_by=max(delivered) if delivered else None,
         confirmed=sum(r["status"] == "CONFIRMED" for r in records),
-        price_posts=sum(r["posts"] for r in records), mcp_posts=mcp_posts, mcp_results=mcp_results,
+        price_posts=sum(r["posts"] for r in records), mcp_results=mcp_results,
         lost=sum(r["deliveries"] == 0 for r in records),
         duplicates=sum(max(0, r["deliveries"] - 1) for r in records),
         peak_concurrency=listing.peak,

@@ -59,6 +59,15 @@ def _record(row) -> ExecutionRecord:
     )
 
 
+def _readable(row, task: str) -> bool:
+    """执行记录和任务内容都能解码，工作流才可能继续推进这条任务。"""
+    try:
+        _record(row).result["data"]
+        return PricingTask(**json.loads(task)).request_id == row["request_id"]
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+
+
 class RequestConflict(ValueError):
     """一个已存在且有效的请求标识属于其他调用方或请求参数。"""
 
@@ -213,17 +222,18 @@ class ExecutionStore:
         """
         with tx(self.pool) as db:
             rows = db.execute("""
-                SELECT client_id, request_id, status, occupied, submission_t0 FROM executions
+                SELECT * FROM executions
                 WHERE shop_code=%s AND seller_sku=%s AND marketplace_id=%s AND (occupied=1 OR retry_precheck=1)
             """, (target.shop_code, target.seller_sku, target.marketplace_id)).fetchall()
             hold = None
             for row in rows:
                 owner = row["client_id"], row["request_id"]
                 task = db.execute(
-                    "SELECT outcome FROM pricing_tasks WHERE client_id=%s AND request_id=%s", owner,
+                    "SELECT task, outcome FROM pricing_tasks WHERE client_id=%s AND request_id=%s", owner,
                 ).fetchone()
                 if task is not None:
-                    active = task["outcome"] == "null"  # 任务尚无结论，工作流仍会推进该占用者。
+                    # 任务尚无结论，工作流仍会推进该占用者；内容损坏的不会再推进，只能人工处理。
+                    active = task["outcome"] == "null" and _readable(row, task["task"])
                 else:
                     # 直接 MCP 调用没有后台驱动，只能依赖在途请求本身和调用方的回查窗口。
                     t0 = row["submission_t0"]

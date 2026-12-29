@@ -145,6 +145,7 @@ class Drill:
                 KAFKA_BOOTSTRAP_SERVERS=BROKER, KAFKA_TOPIC=self.topic, KAFKA_DLQ_TOPIC=self.dlq,
                 KAFKA_GROUP_ID=self.group, KAFKA_SOURCE_ID="drill", KAFKA_TOPIC_INSTANCE_ID="v1",
                 KAFKA_REGISTRATION_FILE=str(registration), MONITORING_ENABLED="true", MONITORING_TOKEN=MONITOR_TOKEN,
+                VERIFY_DELAYS="5,5,10,20", VERIFY_TIMEOUT_SECONDS="60",  # 默认窗口 15 分钟，演练缩短到 1 分钟
                 PYTHONUTF8="1", **self.extra_env)
             assert self.env["SP_BASE_URL"].startswith("http://127.0.0.1:")
             self.migrate = subprocess.run([sys.executable, "-B", "-m", "db.migrate", "apply"], cwd=ROOT, env=self.env,
@@ -281,7 +282,7 @@ class Drill:
         posts = Counter((p["sku"], p["price"]) for p in world.posts)
         deliveries = Counter(r["request_id"] for r in world.results if not r["refused"])
         rows = {r[0]: r[1:] for r in self.query("""
-            SELECT t.request_id, e.status, e.occupied, a.stage, a.consumption, a.pending, t.delivery_status, t.delivery_attempts
+            SELECT t.request_id, e.status, e.occupied, a.consumption, t.delivery_status, t.outcome
             FROM pricing_tasks t LEFT JOIN executions e USING (client_id, request_id)
             LEFT JOIN approval_executions a USING (client_id, request_id)""")}
         if set(rows) != {i.request_id for i in self.items}:
@@ -292,30 +293,39 @@ class Drill:
             if result is None:
                 problems.append(f"{rid} ({item.name}): no result delivered")
                 continue
+            if item.request_id not in rows:
+                continue  # 上面已报告任务清单不一致
             body = result["body"]
-            allowed = {item.status} | ({"UNKNOWN"} if restarts and item.posts else set())
-            if body["status"] not in allowed or (item.code and body["status"] == item.status and body["code"] != item.code):
-                problems.append(f"{rid} ({item.name}): {body['status']}/{body['code']}, expected {item.status}/{item.code}")
-            if count > 1 or (count != item.posts and not (restarts and body["status"] == "UNKNOWN")):
+            status, occupied, consumption, delivery, saved = rows[item.request_id]
+            outcome = json.loads(saved)  # 我方保存的结论，回传报文只把 status 换成两种对外取值
+            if outcome is None:
+                problems.append(f"{rid} ({item.name}): delivered without a stored outcome")
+                continue
+            final = outcome["status"]
+            external = "SUCCESS" if final in ("CONFIRMED", "NO_CHANGE") else "FAILED"
+            if body != {**outcome, "status": external}:
+                problems.append(f"{rid} ({item.name}): delivered {body['status']}/{body['code']}, stored {final}/{outcome['code']}")
+            # 进程中断时，只有改价请求没有到达刊登系统的任务才允许查不到结果，已到达的必须自动查到生效。
+            lost = restarts and item.posts and not count and final == "UNKNOWN"
+            if not lost and (final != item.status or (item.code and outcome["code"] != item.code)):
+                problems.append(f"{rid} ({item.name}): {final}/{outcome['code']}, expected {item.status}/{item.code}")
+            if count != item.posts and not lost:
                 problems.append(f"{rid} ({item.name}): {count} price posts, expected {item.posts}")
-            if body["status"] == "CONFIRMED" and (float(body["actual_price"]) != float(item.target)
-                                                  or body["actual_currency"] != body["currency"]):
+            if final == "CONFIRMED" and (float(body["actual_price"]) != float(item.target)
+                                         or body["actual_currency"] != body["currency"]):
                 problems.append(f"{rid} ({item.name}): confirmed without a matching price")
             expected_deliveries = 2 if item.behavior.startswith("ack_") else 1
             if not restarts and deliveries[item.request_id] != expected_deliveries:
                 problems.append(f"{rid} ({item.name}): delivered {deliveries[item.request_id]} times")
-            if item.request_id in rows:
-                status, occupied, stage, consumption, pending, delivery, _ = rows[item.request_id]
-                if delivery != "DELIVERED":
-                    problems.append(f"{rid} ({item.name}): delivery_status {delivery}")
-                # 回传 UNKNOWN 后执行记录保持 SUBMITTED 或 UNKNOWN 并继续占用商品，等待人工核实。
-                open_states = {"SUBMITTED", "UNKNOWN"} if body["status"] == "UNKNOWN" else {body["status"]}
-                if status not in open_states:
-                    problems.append(f"{rid} ({item.name}): stored {status}, reported {body['status']}")
-                if bool(occupied) != (body["status"] == "UNKNOWN"):
-                    problems.append(f"{rid} ({item.name}): occupied={occupied}, reported {body['status']}")
-                if count and consumption == "AVAILABLE":
-                    problems.append(f"{rid} ({item.name}): approval reusable after a price post")
+            if delivery != "DELIVERED":
+                problems.append(f"{rid} ({item.name}): delivery_status {delivery}")
+            # 超时未确认的任务自动释放商品，执行记录保留 SUBMITTED 或 UNKNOWN 供核对。
+            if status not in ({"SUBMITTED", "UNKNOWN"} if final == "UNKNOWN" else {final}):
+                problems.append(f"{rid} ({item.name}): execution {status}, outcome {final}")
+            if occupied:
+                problems.append(f"{rid} ({item.name}): product still occupied after {final}")
+            if count and consumption == "AVAILABLE":
+                problems.append(f"{rid} ({item.name}): approval reusable after a price post")
         extra = set(posts) - {(i.sku, i.target) for i in self.items}
         if extra:
             problems.append(f"unexpected price posts: {sorted(extra)[:5]}")
@@ -335,7 +345,7 @@ class Drill:
         return dict(
             items=len(self.items), published=self.published, problems=problems, exits=list(self.service.exits),
             statuses=dict(Counter(r["body"]["status"] for r in world.saved.values())), posts=len(world.posts),
-            unknown_codes=dict(Counter(r["body"]["code"] for r in world.saved.values() if r["body"]["status"] == "UNKNOWN")),
+            failed_codes=dict(Counter(r["body"]["code"] for r in world.saved.values() if r["body"]["status"] == "FAILED")),
             repeated_deliveries=sum(n - 1 for n in deliveries.values() if n > 1),
             refused_deliveries=sum(r["refused"] for r in world.results), dead_letters=dict(letters),
             notices=len(world.notices), system_notices=sum(not n.get("request_id") for n in world.notices),
