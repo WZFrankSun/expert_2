@@ -8,7 +8,7 @@ from time import time
 
 from .control_store import ControlStore
 from .db.tx import Tx, tx
-from .outcomes import SYSTEM
+from .outcomes import SUCCEEDED, SYSTEM
 from .service import ClientAccess, PricingService
 from .workflow_store import TaskState, WorkflowStore, read_state
 
@@ -89,7 +89,7 @@ class TaskAdmin:
         return {"fault_domains": domains, "notice_backlog": backlog}
 
     def tasks(self, kind: str, *, older_than: float = 0) -> list[dict]:
-        if kind not in {"unknown", "unfinished", "failed", "isolated", "resolved", "cancelled"}:
+        if kind not in {"unknown", "unfinished", "failed", "isolated", "resolved", "cancelled", "late"}:
             raise ValueError("Invalid task filter")
         if not isfinite(older_than) or older_than < 0:
             raise ValueError("Age must be a non-negative number of seconds")
@@ -104,7 +104,9 @@ class TaskAdmin:
                     wlast.event_at AS delivered_at, wlast.detail AS delivery_error,
                     wfault.status AS fault_status, wfault.detail AS error_type, wfault.event_at AS fault_at,
                     (SELECT count(*) FROM workflow_events w WHERE w.client_id=t.client_id
-                        AND w.request_id=t.request_id AND w.kind='RESEND') AS resends
+                        AND w.request_id=t.request_id AND w.kind='RESEND') AS resends,
+                    EXISTS (SELECT 1 FROM workflow_events w WHERE w.client_id=t.client_id AND w.request_id=t.request_id
+                        AND w.kind='REPLY' AND w.id>COALESCE(wstart.id, 0)) AS answered_failed
                 FROM pricing_tasks t
                 LEFT JOIN executions e USING(client_id, request_id)
                 LEFT JOIN workflow_events wstart ON wstart.id=(SELECT max(id) FROM workflow_events w
@@ -146,6 +148,8 @@ class TaskAdmin:
                     "isolated": isolated,
                     "resolved": resolved,
                     "cancelled": reported == "CANCELLED",
+                    # 已向平台返回失败，之后又生效，需要核对平台记录。
+                    "late": reported in SUCCEEDED and row["answered_failed"],
                 }[kind]:
                     continue
                 since = row["created"]
@@ -153,7 +157,7 @@ class TaskAdmin:
                     since = row["fault_at"]
                 elif kind == "failed" and row["delivered_at"] is not None:
                     since = row["delivered_at"]
-                elif kind == "unknown" and row["finished"] is not None:
+                elif kind in {"unknown", "late"} and row["finished"] is not None:
                     since = row["finished"]
                 if older_than and (since is None or now - since < older_than):
                     continue

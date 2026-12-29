@@ -48,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("health", help="Check the background worker heartbeat")
     commands.add_parser("kafka-status", help="Read the last sanitized Kafka health snapshot")
     listing = commands.add_parser("list", help="List tasks for the configured client")
-    listing.add_argument("kind", choices=("unknown", "unfinished", "failed", "isolated", "resolved", "cancelled"))
+    listing.add_argument("kind", choices=("unknown", "unfinished", "failed", "isolated", "resolved", "cancelled", "late"))
     listing.add_argument("--older-than", type=float, default=0, metavar="SECONDS")
     commands.add_parser("history", help="Show task events").add_argument("request_id")
     cancel = commands.add_parser("cancel", help="Cancel unsubmitted tasks")

@@ -1,6 +1,11 @@
 """一次正式改价当场返回成功或失败。时间由用例推进，等待期间后台照常运行。"""
+import io
+import json
+import logging
+import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from dataclasses import asdict, replace
 from functools import partial
 from unittest.mock import DEFAULT, patch
@@ -8,8 +13,10 @@ from unittest.mock import DEFAULT, patch
 import anyio
 
 from integrations.sp_http import UpstreamError
+from mcp_server.admin import main
 from mcp_server.tools import answer_tool
 from pricing.db.errors import CommitUncertain, DatabaseUnavailable
+from pricing.operations import TaskAdmin
 from pricing.workflow import MCP, PricingWorkflow, WorkflowPolicy, WorkflowStopped
 from test_workflow import WorkflowCase, quote
 
@@ -200,6 +207,95 @@ class ReplyTests(ReplyCase):
                           wraps=cancel):
             result = self.call()
         self.assertEqual((result["code"], self.waited, self.posts), ("CANCELLED_BEFORE_SUBMISSION", 51, 0))
+
+
+class LateSuccessTests(ReplyCase):
+    """已返回失败、之后又生效：平台不会收到更正，由内部日志和运维清单提醒。"""
+
+    def setUp(self):
+        super().setUp()
+        self.logs = self.enterContext(patch("pricing.log_fields._LATE"))
+        self.admin = TaskAdmin(self.pricing, self.access, clock=lambda: self.now)
+
+    def late(self):
+        lines = [call.args[2] for call in self.logs.log.call_args_list if call.args[0] == logging.ERROR]
+        self.assertEqual(len(lines), self.logs.log.call_count)
+        listed = [row["request_id"] for row in self.admin.tasks("late")]
+        self.assertEqual(len(lines), len(listed))
+        return lines, listed
+
+    def test_effective_after_failed_reply_is_reported_once(self):
+        self.effect = 290
+        self.assertFalse(self.call()["ok"])
+        self.assertEqual(self.late(), ([], []))
+        self.advance(400)
+        self.assertEqual(self.late(), (
+            ["request_id=test-request shop=H4-A1 sku=DEMO-SKU site=FR target=42.99 code=PRICE_UPDATE_CONFIRMED"],
+            ["test-request"]))
+        finished = self.direct("SELECT event_at FROM workflow_events WHERE kind='OUTCOME'")[0][0]
+        self.assertEqual(self.admin.tasks("late")[0]["since"], finished)
+
+    def test_command_line_lists_late_success(self):
+        self.effect = 290
+        self.assertFalse(self.call()["ok"])
+        self.advance(400)
+        env = {
+            "MCP_ENABLED": "false", "WORKFLOW_ENABLED": "true", **self.db_env(),
+            "SP_BASE_URL": "http://example.invalid", "SP_API_KEY": "test-key", "MCP_CLIENT_ID": self.access.client_id,
+            "MCP_READ_ENABLED": "true", "MCP_WRITE_ENABLED": "true", "MCP_ALLOWED_SHOPS": "H4-A1",
+            "MCP_ALLOWED_MARKETPLACES": "FR",
+        }
+        with patch.dict(os.environ, env, clear=True), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["list", "late"]), 0)
+        self.assertEqual([row["request_id"] for row in json.loads(output.getvalue())], ["test-request"])
+
+    def test_nothing_is_reported_when_reply_was_right(self):
+        self.effect = 3
+        self.assertTrue(self.call()["ok"])
+        self.effect = None
+        self.assertFalse(self.call(request_id="never", approval_id="n", seller_sku="N")["ok"])
+        self.advance(900)
+        self.assertEqual(self.outcome("never")["code"], "PRICE_VERIFICATION_TIMEOUT")
+        self.assertEqual(self.late(), ([], []))
+
+    def test_failure_before_reopen_is_not_reported(self):
+        """取消后重新执行并当场返回成功，不算返回失败后又生效。"""
+        self.workflow.enqueue(self.task, source=MCP)
+        self.workflow.store.reply_unconfirmed(self.access.client_id, "test-request", self.now)
+        self.workflow.settle_reply("test-request")
+        self.effect = 3
+        self.assertTrue(self.call()["ok"])
+        self.assertEqual(self.late(), ([], []))
+
+    def test_reply_and_conclusion_saved_together_never_miss(self):
+        """到期答复与保存结论同时发生：要么返回成功，要么有提醒。"""
+        for index in range(12):
+            with self.subTest(index):
+                before = len(self.late()[0])
+                task = replace(self.task, request_id=f"r{index}", approval_id=f"a{index}", seller_sku=f"S{index}")
+                self.effect = None
+                self.workflow.enqueue(task, source=MCP)
+                self.workflow.run_once()
+                self.effect, self.now = 0, self.now + 5
+                with ThreadPoolExecutor(2) as pool:
+                    reply = pool.submit(self.workflow.settle_reply, task.request_id)
+                    pool.submit(self.workflow.run_once).result()
+                    ok = reply.result()["ok"]
+                self.advance(30)
+                self.assertEqual(self.outcome(task.request_id)["status"], "CONFIRMED")
+                self.assertEqual(len(self.late()[0]) - before, 0 if ok else 1)
+
+    def test_storage_error_while_checking_does_not_affect_the_task(self):
+        self.effect = 290
+        self.assertFalse(self.call()["ok"])
+        with patch.object(self.workflow.store, "answered_failed", side_effect=DatabaseUnavailable("down")), \
+                self.assertLogs("pricing.workflow", "ERROR") as logs:
+            self.advance(400)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("test-request", logs.output[0])
+        self.receiver.post.assert_called_once()
+        self.assertEqual(self.outcome()["status"], "CONFIRMED")
+        self.assertEqual(len(self.admin.tasks("late")), 1)
 
 
 class SameIdTests(ReplyCase):

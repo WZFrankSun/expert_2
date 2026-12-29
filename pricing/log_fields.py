@@ -8,6 +8,7 @@ _PLAIN = re.compile(r'[^\s"=\\]+')
 _OUTCOME = logging.getLogger("pricing.outcome")
 _DELIVERY = logging.getLogger("pricing.delivery")
 _UPSTREAM = logging.getLogger("pricing.upstream")
+_LATE = logging.getLogger("pricing.late")
 
 
 def _text(value: object) -> str:
@@ -46,6 +47,13 @@ def log_outcome(outcome: dict[str, object]) -> None:
           shop=outcome.get("shop"), sku=outcome.get("seller_sku"), site=outcome.get("marketplace"),
           target=outcome.get("target_price"), status=outcome.get("status"), code=outcome.get("code"),
           reason=outcome.get("message"), issues=issues or None)
+
+
+def log_late_success(outcome: dict[str, object]) -> None:
+    """已向调用方返回失败的改价后来生效。平台不会收到更正，需要内部核对。只能在结论已提交到数据库之后调用。"""
+    write(_LATE, logging.ERROR, request_id=outcome.get("request_id"), shop=outcome.get("shop"),
+          sku=outcome.get("seller_sku"), site=outcome.get("marketplace"), target=outcome.get("target_price"),
+          code=outcome.get("code"))
 
 
 def log_upstream(request_id: str | None, trace: dict[str, object]) -> None:

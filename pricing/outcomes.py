@@ -10,13 +10,15 @@ if TYPE_CHECKING:
 
 # 等待到期或服务重启时，由系统自动取消的操作人。
 SYSTEM = "SYSTEM"
+# 对外算作成功的内部状态。
+SUCCEEDED = frozenset({"CONFIRMED", "NO_CHANGE"})
 # 查价连续失败的原因码：没有提交过，之后可以用原编号重新执行。
 READ_FAILURES = frozenset({"UPSTREAM_READ_FAILED", "UPSTREAM_RATE_LIMITED", "UPSTREAM_AUTH_FAILED"})
 
 
 def to_callback(outcome: dict[str, object]) -> dict[str, object]:
     """对外报文：status 只有 SUCCESS 和 FAILED，原因看 code 和 message，其他字段原样保留。"""
-    done = outcome["status"] in ("CONFIRMED", "NO_CHANGE")
+    done = outcome["status"] in SUCCEEDED
     data = {**outcome, "status": "SUCCESS" if done else "FAILED"}
     data.pop("rerun", None)  # 内部标记：确定没有提交过，允许 MCP 用原编号重新执行
     return data
