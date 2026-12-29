@@ -17,6 +17,7 @@ from .contract import ToolResult
 from .dispatch import Dispatcher
 from .control_store import SubmissionGuard
 from .log_fields import log_delivery, log_outcome
+from .outcomes import to_callback
 from .service import ClientAccess, PricingService, is_price_rejection
 from .db.errors import DB_ERRORS, fault_name, is_outage, is_transient
 from .verification import effective_deadline, final_check_lead, next_check, verification_due, verification_guard
@@ -571,7 +572,7 @@ class PricingWorkflow:
             attempt = pending[1]
         else:
             client = permit.bind(self._result_client) if permit else self._result_client
-            attempt = client.send(outcome)
+            attempt = client.send(to_callback(outcome))
             self._pending_deliveries[key] = (state.delivery_attempts, attempt)
             if permit:
                 self.service.report("RESULT", "SUCCESS" if attempt.delivered else

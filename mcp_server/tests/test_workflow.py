@@ -11,6 +11,7 @@ import requests
 from dbcase import MySQLTestCase
 from integrations.result_http import ResultHttpClient
 from integrations.sp_http import SpHttpClient, UpstreamError
+from pricing.operations import TaskAdmin
 from pricing.service import ClientAccess, PricingService
 from pricing.store import ExecutionStore
 from pricing.workflow import PricingWorkflow, WorkflowPolicy
@@ -105,7 +106,7 @@ class WorkflowTests(WorkflowCase):
         self.upstream.modify_price.assert_called_once()
         self.assertEqual(str(self.upstream.modify_price.call_args.args[1]), "42.99")
         self.receiver.post.assert_called_once()
-        self.assertEqual(self.receiver.post.call_args.kwargs["json"]["status"], "CONFIRMED")
+        self.assertEqual(self.receiver.post.call_args.kwargs["json"]["status"], "SUCCESS")
 
     def test_mcp_rejects_conflicting_enqueue_before_callback(self):
         self.pricing.update_price(self.access, **asdict(self.task), dry_run=False)
@@ -295,7 +296,8 @@ class WorkflowTests(WorkflowCase):
         self.restart()
         self._concurrent_replay()
         self.assertEqual(self.run_step().delivery_status, "DELIVERED")
-        self.assertEqual([c.kwargs["json"] for c in self.receiver.post.call_args_list], [original, original])
+        self.assertEqual([c.kwargs["json"] for c in self.receiver.post.call_args_list],
+                         [{**original, "status": "SUCCESS"}] * 2)
         self.assertEqual(self.upstream.get_item.call_count, 2)
         self.upstream.modify_price.assert_called_once()
 
@@ -606,7 +608,7 @@ class WorkflowTests(WorkflowCase):
         self.run_step(after=2)
         self.run_step()
         body = self.receiver.post.call_args.kwargs["json"]
-        self.assertEqual(body["status"], "REJECTED")
+        self.assertEqual(body["status"], "FAILED")
         self.assertEqual(body["rejection_reasons"], [{"code": "LIMIT", "message": "price limit"}])
 
     def test_known_rejection_and_failure_finish_without_verification(self):
@@ -642,7 +644,7 @@ class WorkflowTests(WorkflowCase):
         self.assertEqual(end.delivery_status, "DELIVERED")
         self.assertEqual(end.delivery_attempts, 3)
         for call in self.receiver.post.call_args_list:
-            self.assertEqual(call.kwargs["json"], confirmed)
+            self.assertEqual(call.kwargs["json"], {**confirmed, "status": "SUCCESS"})
             self.assertFalse(call.kwargs["allow_redirects"])
         self.upstream.modify_price.assert_called_once()
 
@@ -703,6 +705,23 @@ class WorkflowTests(WorkflowCase):
         self.assertFalse(offline.run_once())
         self.assertEqual(offline.get(self.task.request_id).delivery_status, "PENDING")
         self.assertEqual(self.run_step().delivery_status, "DELIVERED")
+
+    def test_timeout_is_reported_as_failed_and_resent_unchanged(self):
+        self.workflow.enqueue(self.task)
+        for wait in (0, 2, 5, 10, 43):
+            state = self.run_step(wait)
+        self.assertEqual(state.outcome["status"], "UNKNOWN")
+        self.receiver.post.return_value = response(400)
+        self.assertEqual(self.run_step().delivery_status, "FAILED")
+        TaskAdmin(self.pricing, self.access, can_resend=True, clock=lambda: self.now).resend(self.task.request_id, "ops")
+        self.receiver.post.return_value = response(204)
+        state = self.run_step()
+        self.assertEqual((state.delivery_status, state.outcome["status"]), ("DELIVERED", "UNKNOWN"))
+        first, resent = [call.kwargs["json"] for call in self.receiver.post.call_args_list]
+        self.assertEqual((first["status"], first["code"]), ("FAILED", "PRICE_VERIFICATION_TIMEOUT"))
+        self.assertEqual(first, {**state.outcome, "status": "FAILED"})
+        self.assertEqual(resent, first)
+        self.upstream.modify_price.assert_called_once()
 
     def isolate(self, method, error=ValueError("bug")):
         with patch.object(self.pricing, method, side_effect=error):

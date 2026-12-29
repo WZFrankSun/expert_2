@@ -132,7 +132,7 @@ class WorkflowHttpTest(MySQLTestCase):
         self.assertEqual(len(submissions), 1)
         self.assertEqual(submissions[0]["new_price"], 42.99)
         self.assertIs(submissions[0]["confirm"], True)
-        self.assertEqual(callbacks, [(state.outcome, "Bearer mock-callback-token")] * 2)
+        self.assertEqual(callbacks, [({**state.outcome, "status": "SUCCESS"}, "Bearer mock-callback-token")] * 2)
         self.assertEqual(state.outcome["request_id"], "simulated-task-1")
         self.assertEqual(state.outcome["status"], "CONFIRMED")
         self.assertEqual(state.outcome["actual_price"], "42.99")

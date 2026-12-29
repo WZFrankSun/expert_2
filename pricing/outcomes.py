@@ -1,10 +1,16 @@
-"""Persisted cancellation payload for the original result channel."""
+"""最终结论的回传报文：取消结论的内容，以及内部状态到平台状态的转换。"""
 
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .workflow_store import TaskState
+
+
+def to_callback(outcome: dict[str, object]) -> dict[str, object]:
+    """回传平台的报文：status 只有 SUCCESS 和 FAILED，原因看 code 和 message，其他字段原样保留。"""
+    done = outcome["status"] in ("CONFIRMED", "NO_CHANGE")
+    return {**outcome, "status": "SUCCESS" if done else "FAILED"}
 
 
 def build_cancelled(state: "TaskState", actor: str, reason: str, at: float) -> dict:

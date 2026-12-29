@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from pricing.dispatch import Dispatcher
 from pricing.operations import TaskAdmin
+from pricing.outcomes import to_callback
 from pricing.result_delivery import ResultDispatcher
 from pricing.db.tx import tx
 from test_workflow import WorkflowCase, quote, response
@@ -33,6 +34,14 @@ class ResultDispatchTests(WorkflowCase):
             results.drain()
         results.drain()
         return count
+
+    def test_callback_status_mapping_keeps_other_fields(self):
+        for status, expected in {"CONFIRMED": "SUCCESS", "NO_CHANGE": "SUCCESS", "REJECTED": "FAILED",
+                                 "FAILED": "FAILED", "UNKNOWN": "FAILED", "CANCELLED": "FAILED"}.items():
+            outcome = {"request_id": "r", "status": status, "code": "C", "message": "m", "actual_price": None}
+            with self.subTest(status=status):
+                self.assertEqual(to_callback(outcome), {**outcome, "status": expected})
+                self.assertEqual(outcome["status"], status)
 
     def saved_outcome(self, task, status):
         outcome = {
@@ -80,8 +89,10 @@ class ResultDispatchTests(WorkflowCase):
         self.now = 109
         self.assertEqual(self.deliver(self.dispatch.results), 1)
 
-        self.assertTrue(all(body == saved[body["request_id"]] for body in sends))
-        self.assertEqual([body["status"] for body in sends if body["request_id"] == "r5"], ["CANCELLED"] * 2)
+        reported = {rid: {**outcome, "status": "SUCCESS" if outcome["status"] in ("CONFIRMED", "NO_CHANGE") else "FAILED"}
+                    for rid, outcome in saved.items()}
+        self.assertTrue(all(body == reported[body["request_id"]] for body in sends))
+        self.assertEqual([body["code"] for body in sends if body["request_id"] == "r5"], ["CANCELLED_BEFORE_SUBMISSION"] * 2)
         self.assertEqual({t.request_id: self.workflow.get(t.request_id).delivery_status for t in tasks},
                          {t.request_id: "DELIVERED" for t in tasks})
         self.assertEqual({t.request_id: self.workflow.get(t.request_id).outcome for t in tasks}, saved)

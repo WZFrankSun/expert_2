@@ -127,7 +127,7 @@ class PerfCase(MySQLTestCase):
         results = Counter(rid for rid, _ in self.receiver.results)
         found += [f"lost {rid}" for rid in ids if rid not in results][:5]
         found += [f"delivered {n} times {rid}" for rid, n in results.items() if n > 1][:5]
-        found += [f"status {status} {rid}" for rid, status in self.receiver.results if status != "CONFIRMED"][:5]
+        found += [f"status {status} {rid}" for rid, status in self.receiver.results if status != "SUCCESS"][:5]
         expected = Counter((t.seller_sku, t.new_price) for t in tasks)
         if Counter(self.listing.posts) != expected:
             found.append(f"posts {len(self.listing.posts)} != {count}")
