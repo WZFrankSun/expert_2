@@ -96,7 +96,7 @@ class ListenerSettingsTests(unittest.TestCase):
         env = self.environ | {"WORKFLOW_ENABLED": "true", "MCP_READ_ENABLED": "true", "MCP_WRITE_ENABLED": "true",
                               "MCP_ALLOWED_SHOPS": "H4-A1", "MCP_ALLOWED_MARKETPLACES": "FR"}
         policy = load_settings(env).workflow_policy
-        self.assertEqual((policy.verification_delays, policy.verification_timeout), ((5, 5, 10, 60), 900))
+        self.assertEqual((policy.verification_delays, policy.verification_timeout), ((5, 5, 10, 10, 10, 60), 900))
         for value in ("3", ""):
             with self.subTest(value=value), self.assertRaisesRegex(
                     ValueError, "VERIFY_MAX_ATTEMPTS.*VERIFY_DELAYS.*VERIFY_TIMEOUT_SECONDS"):
