@@ -6,12 +6,9 @@
 
 import os
 
-# ---- 服务地址 ----
-BASE_URL = os.environ.get("SP_BASE_URL", "http://124.220.46.195:8504")
-HTTP_TIMEOUT = 60
 
-# ---- 服务凭证(X-API-Key, 管理员签发, 可撤销/轮换) ----
-# 从环境变量 SP_API_KEY 读取; 本地可写在 .env(已 gitignore) 里
+# ---- 本地 .env(已 gitignore) ----
+# 必须先于下面的配置项执行, 否则读不到 .env 里的值; 已有的进程环境变量优先
 def _load_local_env() -> None:
     env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
     if not os.path.isfile(env_path):
@@ -26,6 +23,12 @@ def _load_local_env() -> None:
 
 
 _load_local_env()
+
+# ---- 服务地址(环境变量 SP_BASE_URL, 不设默认值, 避免请求发到非预期的环境) ----
+BASE_URL = os.environ.get("SP_BASE_URL", "")
+HTTP_TIMEOUT = 60
+
+# ---- 服务凭证(X-API-Key, 环境变量 SP_API_KEY, 管理员签发, 可撤销/轮换) ----
 API_KEY = os.environ.get("SP_API_KEY", "")
 
 # ---- 店铺映射: 店铺名 -> shop_code 

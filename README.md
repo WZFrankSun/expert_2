@@ -103,7 +103,7 @@ uv run --offline --no-sync python -B -m unittest discover -s tests/pricing/fault
 
 ## 4. 原始接口示例
 
-运行前在进程环境中设置已获准的 `SP_BASE_URL` 和 `SP_API_KEY`，核对示例顶部的店铺、Seller SKU 和站点。示例直接调用刊登服务，不经过 MCP 的读写开关、审批校验和幂等记录。
+运行前在进程环境或 `.env` 中设置已获准的 `SP_BASE_URL` 和 `SP_API_KEY`，两者都没有默认值，未设置时不会发出请求。核对示例顶部的店铺、Seller SKU 和站点。示例直接调用刊登服务，不经过 MCP 的读写开关、审批校验和幂等记录。
 
 - `test_query_item.py` 查询 Listing 详情和现价。
 - `test_modify_price_h1.py`、`test_modify_price_h4.py` 的仓库默认值为 `TO_STEP=1`，仅读价。**设为 2 或 3 会真实提交改价**，3 还会回查。执行前须获得明确授权并核对目标价。示例回查次数和间隔取自脚本内的 `POLL_TRIES` 和 `POLL_GAP`。

@@ -22,6 +22,7 @@ class AtomicClient:
 
     # ---------- 鉴权与响应解包 ----------
     def _headers(self) -> dict:
+        assert cfg.BASE_URL, 'config.BASE_URL 未配置(需设置环境变量或 .env 中的 SP_BASE_URL)'
         assert cfg.API_KEY, 'config.API_KEY 未配置(需管理员签发的服务凭证)'
         return {'X-API-Key': cfg.API_KEY}
 
